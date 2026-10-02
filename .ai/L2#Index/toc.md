@@ -83,6 +83,14 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
   - 生产 compose 文件是 `/opt/new-api/docker-compose.prod.yml`
   - 端口冲突、模板 compose 误用、健康检查和嵌套 git 仓库处理经验
 
+### Relay 对外错误隐私边界
+
+- `middleware/distributor.go`：首次渠道选择失败或无渠道时，对外仅返回模型和请求 ID；分组、选中分组及底层错误只写后台日志。
+- `controller/relay.go#getChannel`：重试渠道选择采用同样边界，保留原错误码和跳过重试语义。
+- `middleware/auth.go#TokenAuth`：分组权限和弃用错误不返回具体分组名，后台日志保留定位信息。
+- `i18n/locales/{en,zh-CN,zh-TW}.yaml`：渠道错误翻译不得包含分组或底层错误占位符。
+- 回归入口：`middleware/distributor_privacy_test.go`、`controller/relay_group_privacy_test.go`；覆盖无渠道和数据库失败、三种首次分发语言，以及客户端隐藏分组而后台日志保留分组。
+
 ### 🎯 核心概念
 
 #### 路径为王 (Path is King)
