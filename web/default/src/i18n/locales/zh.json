@@ -5680,6 +5680,19 @@
     "Robust interval": "稳健区间",
     "Outside": "区间外",
     "Inside": "区间内",
-    "No valid paired token data is available for this window.": "本窗口没有有效的配对 Token 数据。"
+    "No valid paired token data is available for this window.": "本窗口没有有效的配对 Token 数据。",
+    "Logo preview": "徽标预览",
+    "Choose a valid logo image": "请选择有效的徽标图片",
+    "Wait for the logo image to finish loading": "请等待徽标图片读取完成",
+    "Reading image...": "正在读取图片...",
+    "Replace image": "更换图片",
+    "Choose image": "选择图片",
+    "Choose logo image": "选择徽标图片",
+    "Remove": "移除",
+    "PNG, JPEG, WebP, or GIF. Maximum size: 256 KiB.": "支持 PNG、JPEG、WebP 或 GIF，最大 256 KiB。",
+    "The image file is empty": "图片文件不能为空",
+    "The logo image must be 256 KiB or smaller": "徽标图片不能超过 256 KiB",
+    "Choose a PNG, JPEG, WebP, or GIF image": "请选择 PNG、JPEG、WebP 或 GIF 图片",
+    "The logo dimensions must not exceed 4096 x 4096 pixels": "徽标尺寸不能超过 4096 x 4096 像素"
   }
 }

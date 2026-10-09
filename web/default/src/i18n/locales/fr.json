@@ -5243,6 +5243,19 @@
     "Zhipu V4": "Zhipu V4",
     "Zoom": "Zoom",
     "Azure Responses resource affinity protection": "Protection de l’affinité des ressources Azure Responses",
-    "Prioritizes routing requests with previous_response_id or item_reference back to the Azure resource that created that state, preventing 400 errors caused by a different Azure OpenAI resource. If the original resource is unavailable, the request fails safely instead of being routed randomly across resources.": "Associe en priorité les requêtes contenant previous_response_id ou item_reference à la ressource Azure qui a créé cet état, afin d’éviter les erreurs 400 causées par une autre ressource Azure OpenAI. Si la ressource d’origine est indisponible, la requête échoue de manière sûre au lieu de basculer aléatoirement vers une autre ressource."
+    "Prioritizes routing requests with previous_response_id or item_reference back to the Azure resource that created that state, preventing 400 errors caused by a different Azure OpenAI resource. If the original resource is unavailable, the request fails safely instead of being routed randomly across resources.": "Associe en priorité les requêtes contenant previous_response_id ou item_reference à la ressource Azure qui a créé cet état, afin d’éviter les erreurs 400 causées par une autre ressource Azure OpenAI. Si la ressource d’origine est indisponible, la requête échoue de manière sûre au lieu de basculer aléatoirement vers une autre ressource.",
+    "Logo preview": "Logo preview",
+    "Choose a valid logo image": "Choose a valid logo image",
+    "Wait for the logo image to finish loading": "Wait for the logo image to finish loading",
+    "Reading image...": "Reading image...",
+    "Replace image": "Replace image",
+    "Choose image": "Choose image",
+    "Choose logo image": "Choose logo image",
+    "Remove": "Remove",
+    "PNG, JPEG, WebP, or GIF. Maximum size: 256 KiB.": "PNG, JPEG, WebP, or GIF. Maximum size: 256 KiB.",
+    "The image file is empty": "The image file is empty",
+    "The logo image must be 256 KiB or smaller": "The logo image must be 256 KiB or smaller",
+    "Choose a PNG, JPEG, WebP, or GIF image": "Choose a PNG, JPEG, WebP, or GIF image",
+    "The logo dimensions must not exceed 4096 x 4096 pixels": "The logo dimensions must not exceed 4096 x 4096 pixels"
   }
 }
