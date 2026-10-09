@@ -489,6 +489,11 @@ type ClaudeErrorWithStatusCode struct {
 	LocalError bool
 }
 
+type ClaudeStopDetails struct {
+	Type        string `json:"type,omitempty"`
+	Explanation string `json:"explanation,omitempty"`
+}
+
 type ClaudeResponse struct {
 	Id           string               `json:"id,omitempty"`
 	Type         string               `json:"type"`
@@ -496,6 +501,7 @@ type ClaudeResponse struct {
 	Content      []ClaudeMediaMessage `json:"content,omitempty"`
 	Completion   string               `json:"completion,omitempty"`
 	StopReason   string               `json:"stop_reason,omitempty"`
+	StopDetails  *ClaudeStopDetails   `json:"stop_details,omitempty"`
 	Model        string               `json:"model,omitempty"`
 	Error        any                  `json:"error,omitempty"`
 	Usage        *ClaudeUsage         `json:"usage,omitempty"`

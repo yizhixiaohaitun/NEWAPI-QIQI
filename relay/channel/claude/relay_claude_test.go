@@ -1,17 +1,83 @@
 package claude
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service/relayconvert"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func commonPointer[T any](value T) *T {
 	return &value
+}
+
+func TestHandleClaudeResponseDataPreservesNonStreamRefusal(t *testing.T) {
+	const explanation = "Policy refusal:\nNo reverse engineering."
+	for _, tc := range []struct {
+		name          string
+		format        types.RelayFormat
+		data          []byte
+		wantContent   string
+		wantRefusal   *string
+		wantByteEqual bool
+	}{
+		{
+			name:          "native Claude bytes remain unchanged",
+			format:        types.RelayFormatClaude,
+			data:          []byte(`{"id":"msg_native","type":"message","role":"assistant","stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"Policy refusal:\nNo reverse engineering."},"model":"claude-test","usage":{"input_tokens":1,"output_tokens":0}}`),
+			wantByteEqual: true,
+		},
+		{
+			name:        "OpenAI exact empty refusal stays empty",
+			format:      types.RelayFormatOpenAI,
+			data:        []byte(`{"id":"msg_empty","type":"message","role":"assistant","stop_reason":"refusal","model":"claude-test","usage":{"input_tokens":1,"output_tokens":0}}`),
+			wantContent: "",
+		},
+		{
+			name:        "OpenAI explanation is visible verbatim",
+			format:      types.RelayFormatOpenAI,
+			data:        []byte(`{"id":"msg_explained","type":"message","role":"assistant","stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"Policy refusal:\nNo reverse engineering."},"model":"claude-test","usage":{"input_tokens":1,"output_tokens":0}}`),
+			wantContent: explanation,
+			wantRefusal: common.GetPointer(explanation),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:             tc.format,
+				FinalRequestRelayFormat: types.RelayFormatClaude,
+				ChannelMeta:             &relaycommon.ChannelMeta{UpstreamModelName: "claude-test"},
+			}
+			claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+			response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+
+			require.Nil(t, HandleClaudeResponseData(ctx, info, claudeInfo, response, tc.data))
+			if tc.wantByteEqual {
+				require.True(t, bytes.Equal(tc.data, recorder.Body.Bytes()))
+				return
+			}
+
+			var converted dto.OpenAITextResponse
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &converted))
+			require.Len(t, converted.Choices, 1)
+			choice := converted.Choices[0]
+			assert.Equal(t, tc.wantContent, choice.Message.Content)
+			assert.Equal(t, tc.wantRefusal, choice.Message.Refusal)
+			assert.Equal(t, "content_filter", choice.FinishReason)
+		})
+	}
 }
 
 func TestResponseOpenAI2ClaudeToolUseInputIsObject(t *testing.T) {
