@@ -265,8 +265,10 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 				})
 			} else {
 				common.SysLog("TokenAuthReadOnly GetTokenByKey database error: " + err.Error())
-				c.JSON(http.StatusInternalServerError, gin.H{
+				c.Header("Retry-After", "1")
+				c.JSON(http.StatusServiceUnavailable, gin.H{
 					"success": false,
+					"code":    "token_lookup_failed",
 					"message": common.TranslateMessage(c, i18n.MsgDatabaseError),
 				})
 			}
@@ -377,8 +379,9 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			if errors.Is(err, model.ErrDatabase) {
 				common.SysLog("TokenAuth ValidateUserToken database error: " + err.Error())
-				abortWithOpenAiMessage(c, http.StatusInternalServerError,
-					common.TranslateMessage(c, i18n.MsgDatabaseError))
+				c.Header("Retry-After", "1")
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable,
+					common.TranslateMessage(c, i18n.MsgDatabaseError), "token_lookup_failed")
 			} else {
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
 					common.TranslateMessage(c, i18n.MsgTokenInvalid))

@@ -186,3 +186,10 @@ API路径：/api/admin/users/config/levels
 - 回归：`dto/claude_thinking_test.go`、`relay/claude_thinking_test.go`（模型映射/override 后实际 loopback HTTP 捕获及可选 `NEWAPI_CLAUDE_ATTACHMENT` 附件回放）、`types/public_error_format_test.go`、`controller/relay_error_format_test.go`、`relay/helper/public_error_format_test.go`、`common/protocol_field_mask_test.go`。请求回放仅测试捕获端返回 400，不调用生产计费上游。同步运行 service/input 减免、Claude refusal、OpenAI、AWS、Vertex、relayconvert 包。新增 `dto/claude_disabled_test.go`（5.5 与 4.7/4.8 disabled 能力边界、effort/别名/精确数值/幂等）、`relay/claude_disabled_test.go`（流/非流 Claude/Chat 实际 loopback 出站、AWS/Vertex 参数覆盖后 marshal、Responses/Chat 转换）；精确附件回放按原 max_tokens 与可选字段断言，`NEWAPI_CLAUDE_CAPTURE` 可保存本地出站证据。错误回放验证 masked disabled+双 ID 的 HTTP/SSE 公开副本仅单一本层 ID、effort 可读、raw 不变；`status_code=%d` 在 `types/error.go` 本层只作日志包装，不逆向还原外部已脱敏路径、不扩大公开错误正则。
 
 **最后更新**：2026-10-13
+
+### 令牌查询内部错误契约（2026-10-13）
+
+- `model/token.go:ValidateUserToken` / `GetTokenByKey` 与 `model/token_cache.go`：Redis故障fallback SQL，缺行与数据库错误分开；不改变token缓存、额度、有效期语义。
+- `middleware/auth.go:TokenAuth` / `TokenAuthReadOnly`：查询内部故障503 + `token_lookup_failed` + `Retry-After: 1`；真实缺行401。线上efec063的readonly误报仅属于日志鉴权入口，不拿它解释模型401。
+- 回归：`middleware/token_lookup_error_test.go`（缺行、SQL timeout/连接/池错误，多语言、状态/code/header、不泄露）、`model/token_lookup_error_test.go`（真实Redis拒连+SQL fallback）。`go test ./middleware ./model ./common -count=1` 通过；baseline Go overlay负例失败。
+- 现场与限制：`.ai/L4#Changelog/2026-10-13-token-lookup-error-contract.md`；未部署、实际401根因未证实。
