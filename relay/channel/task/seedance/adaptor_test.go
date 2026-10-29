@@ -325,6 +325,8 @@ func TestSeedanceValidationBoundaries(t *testing.T) {
 		{name: "malformed duration", body: `{"model":"seedance-2.0","prompt":"x","input":{"duration":"five"}}`, message: "integer between 4 and 15"},
 		{name: "bad ratio", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"input":{"aspect_ratio":"bogus"}}`, message: "aspect_ratio"},
 		{name: "generate audio type", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"input":{"generate_audio":"false"}}`, message: "must be a boolean"},
+		{name: "unsupported output count", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"n":2}`, message: "n must be 1"},
+		{name: "nested output count", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"input":{"n":2}}`, message: "n must be 1"},
 		{name: "too many images", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"input":{"reference_images":["https://e.example/1","https://e.example/2","https://e.example/3","https://e.example/4","https://e.example/5"]}}`, message: "at most 4"},
 		{name: "too many videos", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"input":{"video_references":["https://e.example/1.mp4","https://e.example/2.mp4","https://e.example/3.mp4","https://e.example/4.mp4"]}}`, message: "at most 3"},
 		{name: "too many audios", body: `{"model":"seedance-2.0","prompt":"x","duration":5,"input":{"audio_references":["https://e.example/1.mp3","https://e.example/2.mp3"]}}`, message: "at most 1"},

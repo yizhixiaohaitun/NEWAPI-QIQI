@@ -759,6 +759,7 @@ type TaskSubmitReq struct {
 	Watermark      *bool                  `json:"watermark,omitempty"`
 	Duration       int                    `json:"duration,omitempty"`
 	Seconds        string                 `json:"seconds,omitempty"`
+	N              int                    `json:"n,omitempty"`
 	InputReference any                    `json:"input_reference,omitempty"`
 	Input          map[string]interface{} `json:"input,omitempty"`
 	Metadata       map[string]interface{} `json:"metadata,omitempty"`

@@ -605,6 +605,26 @@ func normalizePublicRequest(req *relaycommon.TaskSubmitReq) error {
 		input["audio"] = *audioValue
 	}
 	delete(input, "generate_audio")
+
+	outputCount := req.N
+	if nested, exists := input["n"]; exists {
+		value, ok := parseInteger(nested)
+		if !ok {
+			return fmt.Errorf("input.n must be the integer 1")
+		}
+		if outputCount != 0 && outputCount != value {
+			return fmt.Errorf("n conflicts with input.n")
+		}
+		outputCount = value
+	}
+	if outputCount == 0 {
+		outputCount = 1
+	}
+	if outputCount != 1 {
+		return fmt.Errorf("n must be 1")
+	}
+	req.N = outputCount
+	input["n"] = outputCount
 	return nil
 }
 
@@ -1180,6 +1200,13 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 				req.Input = make(map[string]any)
 			}
 			req.Input["audio"] = value
+		}
+		if values := form.Value["n"]; len(values) > 0 && strings.TrimSpace(values[0]) != "" {
+			value, parseErr := strconv.Atoi(strings.TrimSpace(values[0]))
+			if parseErr != nil {
+				return invalidRequest(fmt.Errorf("n must be the integer 1"))
+			}
+			req.N = value
 		}
 	}
 	if !isAsyncTaskRequest(c) {
