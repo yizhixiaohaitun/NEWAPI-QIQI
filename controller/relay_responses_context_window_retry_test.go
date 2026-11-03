@@ -24,11 +24,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// HTTP 200 + SSE invalid_request_error must honor the configured keyword even
-// though HTTP 400 is deliberately excluded from status-code retry policy.
+// HTTP 200 + SSE errors before real output use the stream retry budget, even
+// with no keywords and with ordinary HTTP 400 excluded from retry policy.
 func TestRelayHTTPResponsesContextWindowRetry(t *testing.T) {
+	runRelayHTTPResponsesEarlyErrorRetry(t, "Your input exceeds the context window of this model. Please adjust your input and try again.", "invalid_request_error", "context_length_exceeded", http.StatusBadRequest)
+}
+
+// Replay the exact overload text in supported synthetic SSE envelopes. No raw
+// event was supplied with the screenshot, so these are not a captured request.
+func TestRelayHTTPResponsesOverloadedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, errorType, errorCode string
+		status                     int
+	}{
+		{"server_error", "server_error", "server_error", http.StatusInternalServerError},
+		{"overloaded_error", "overloaded_error", "overloaded_error", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runRelayHTTPResponsesEarlyErrorRetry(t, "Our servers are currently overloaded. Please try again later.", tc.errorType, tc.errorCode, tc.status)
+		})
+	}
+}
+
+func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType, errorCode string, errorStatus int) {
+	t.Helper()
 	service.InitTokenEncoders()
-	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "unmatched_error", "budget_exhausted"} {
+	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "unmatched_error", "budget_exhausted"} {
 		t.Run(scenario, func(t *testing.T) {
 			oldMode := gin.Mode()
 			gin.SetMode(gin.TestMode)
@@ -75,7 +96,6 @@ func TestRelayHTTPResponsesContextWindowRetry(t *testing.T) {
 			require.NoError(t, db.Create(&model.User{Id: 891, Username: "context-window-http-user", Quota: 1000000, Status: common.UserStatusEnabled}).Error)
 			require.NoError(t, db.Create(&model.Token{Id: 892, UserId: 891, Key: "context-window-http-local-only", RemainQuota: 1000000, Status: common.TokenStatusEnabled}).Error)
 
-			const errorMessage = "Your input exceeds the context window of this model. Please adjust your input and try again."
 			const requestBody = `{"model":"gpt-6.1-terra","stream":true,"input":"hi"}`
 			var mu sync.Mutex
 			var calls, bodies []string
@@ -111,13 +131,19 @@ func TestRelayHTTPResponsesContextWindowRetry(t *testing.T) {
 							_, _ = fmt.Fprint(w, "data: {invalid-json}\n\n")
 							return
 						case "flat_error":
-							_, _ = fmt.Fprintf(w, "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\",\"message\":%q}\n\n", errorMessage)
+							_, _ = fmt.Fprintf(w, "data: {\"type\":\"error\",\"code\":%q,\"message\":%q}\n\n", errorCode, errorMessage)
+							return
+						case "response_error":
+							_, _ = fmt.Fprintf(w, "event: response.error\ndata: {\"type\":\"response.error\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}\n\n", errorType, errorCode, errorMessage)
+							return
+						case "response_failed":
+							_, _ = fmt.Fprintf(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}}\n\n", errorType, errorCode, errorMessage)
 							return
 						case "unmatched_error":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream could not produce output\"}}}\n\n")
 							return
 						}
-						_, _ = fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":%q}}\n\n", errorMessage)
+						_, _ = fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}\n\n", errorType, errorCode, errorMessage)
 					} else {
 						_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")
 						_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"attempt-B\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6}}}\n\n")
@@ -198,7 +224,7 @@ func TestRelayHTTPResponsesContextWindowRetry(t *testing.T) {
 			assert.Equal(t, []string{"893", "894"}, used)
 			assert.NotContains(t, body, "attempt-A", "failed attempt's buffered prelude must not leak")
 			if scenario == "budget_exhausted" {
-				assert.Equal(t, http.StatusBadRequest, response.StatusCode, body)
+				assert.Equal(t, errorStatus, response.StatusCode, body)
 				assert.Contains(t, body, errorMessage)
 				assert.NotContains(t, body, "hello")
 				return
