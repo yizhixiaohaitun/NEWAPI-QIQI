@@ -74,6 +74,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var usage = &dto.Usage{}
 	var responseTextBuilder strings.Builder
 	var streamErr *types.NewAPIError
+	partialFunctionCalls := make(responsesPartialFunctionCalls)
 	retryEnabled := operation_setting.IsResponsesStreamErrorRetryEnabled()
 	var retryWriter *upstreamStreamRetryWriter
 	if retryEnabled {
@@ -125,7 +126,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 
-		if retryWriter != nil && !retryWriter.committed && responsesStreamDataCommitsOutput(&streamResponse, data) {
+		if retryWriter != nil && !retryWriter.committed && !partialFunctionCalls.bufferEvent(data) && responsesStreamDataCommitsOutput(&streamResponse, data) {
 			// Commit time is the real first byte; keep the scanner's received count.
 			received := info.ReceivedResponseCount
 			info.ResetFirstResponseTime()

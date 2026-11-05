@@ -55,7 +55,7 @@ func TestRelayHTTPResponsesSafetyBlockRetry(t *testing.T) {
 func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType, errorCode string, errorStatus int) {
 	t.Helper()
 	service.InitTokenEncoders()
-	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "after_refusal", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "repeated_error", "unmatched_error", "budget_exhausted"} {
+	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "after_refusal", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "repeated_error", "partial_tool_moderation_error", "unmatched_error", "budget_exhausted"} {
 		t.Run(scenario, func(t *testing.T) {
 			oldMode := gin.Mode()
 			gin.SetMode(gin.TestMode)
@@ -128,6 +128,16 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n")
 						case "after_refusal":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refused\"}\n\n")
+						case "partial_tool_moderation_error":
+							// Synthetic sequence matching the real case's event shapes;
+							// no production prompt, arguments or moderation values are used.
+							_, _ = fmt.Fprint(w, `data: {"type":"response.in_progress","response":{"status":"in_progress"}}`+"\n\n")
+							_, _ = fmt.Fprint(w, `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"failed_item","call_id":"failed_call","name":"run","arguments":""}}`+"\n\n")
+							_, _ = fmt.Fprint(w, strings.Repeat(`data: {"type":"response.function_call_arguments.delta","item_id":"failed_item","output_index":0,"delta":"partial_args","obfuscation":"padding"}`+"\n\n", 6))
+							_, _ = fmt.Fprint(w, `data: {"type":"response.metadata","response_id":"failed_response","sequence_number":9,"metadata":{"openai_chatgpt_moderation_metadata":{"generation":{},"prompt":{"omnimod":{"outputs":[{}],"protection_type":"example"}},"tool_call":{},"tool_response":{}}}}`+"\n\n")
+							_, _ = fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}\n\n", errorType, errorCode, errorMessage)
+							_, _ = fmt.Fprintf(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}}\n\n", errorType, errorCode, errorMessage)
+							return
 						case "empty_delta_done":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\ndata: {\"type\":\"response.output_text.done\",\"text\":\"\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[]}}\n\n")
 						case "empty_completed":
@@ -236,6 +246,10 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 			assert.Equal(t, []string{"A", "B"}, actualCalls)
 			assert.Equal(t, []string{"893", "894"}, used)
 			assert.NotContains(t, body, "attempt-A", "failed attempt's buffered prelude must not leak")
+			if scenario == "partial_tool_moderation_error" {
+				assert.NotContains(t, body, "partial_args")
+				assert.NotContains(t, body, "failed_response")
+			}
 			if scenario == "budget_exhausted" {
 				assert.Equal(t, errorStatus, response.StatusCode, body)
 				assert.Contains(t, body, errorMessage)
