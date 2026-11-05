@@ -46,10 +46,16 @@ func TestRelayHTTPResponsesOverloadedRetry(t *testing.T) {
 	}
 }
 
+// Replay the exact screenshot text in synthetic Responses SSE envelopes. The
+// screenshot does not include the provider's raw SSE, so it is not a capture.
+func TestRelayHTTPResponsesSafetyBlockRetry(t *testing.T) {
+	runRelayHTTPResponsesEarlyErrorRetry(t, "This request was blocked by our safety systems. Reason: Potentially unintended activity.", "invalid_request_error", "safety_block", http.StatusBadRequest)
+}
+
 func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType, errorCode string, errorStatus int) {
 	t.Helper()
 	service.InitTokenEncoders()
-	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "unmatched_error", "budget_exhausted"} {
+	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "after_refusal", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "repeated_error", "unmatched_error", "budget_exhausted"} {
 		t.Run(scenario, func(t *testing.T) {
 			oldMode := gin.Mode()
 			gin.SetMode(gin.TestMode)
@@ -120,6 +126,8 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"call_1\",\"arguments\":\"{}\"}}\n\n")
 						case "after_reasoning":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n")
+						case "after_refusal":
+							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refused\"}\n\n")
 						case "empty_delta_done":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\ndata: {\"type\":\"response.output_text.done\",\"text\":\"\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[]}}\n\n")
 						case "empty_completed":
@@ -138,6 +146,9 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 							return
 						case "response_failed":
 							_, _ = fmt.Fprintf(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}}\n\n", errorType, errorCode, errorMessage)
+							return
+						case "repeated_error":
+							_, _ = fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":%q,\"code\":%q,\"message\":%q}}\n\n", errorType, errorCode, errorMessage+"\n"+errorMessage)
 							return
 						case "unmatched_error":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream could not produce output\"}}}\n\n")
@@ -204,7 +215,7 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 			for _, actual := range actualBodies {
 				assert.JSONEq(t, requestBody, actual, "failover must preserve the original input")
 			}
-			if scenario == "after_output" || scenario == "after_tool" || scenario == "after_reasoning" {
+			if scenario == "after_output" || scenario == "after_tool" || scenario == "after_reasoning" || scenario == "after_refusal" {
 				assert.Equal(t, http.StatusOK, response.StatusCode, body)
 				assert.Equal(t, []string{"A"}, actualCalls)
 				assert.Equal(t, []string{"893"}, used)
@@ -215,6 +226,8 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 					assert.Contains(t, body, "call_1")
 				case "after_reasoning":
 					assert.Contains(t, body, "thinking")
+				case "after_refusal":
+					assert.Contains(t, body, "refused")
 				}
 				assert.Contains(t, body, errorMessage)
 				assert.NotContains(t, body, "hello")
