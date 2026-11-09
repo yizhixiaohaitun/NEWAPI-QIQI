@@ -83,6 +83,12 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
   - 生产 compose 文件是 `/opt/new-api/docker-compose.prod.yml`
   - 端口冲突、模板 compose 误用、健康检查和嵌套 git 仓库处理经验
 
+### Fish Audio 语音测试与能力展示
+
+- `controller/channel-test.go`：Fish Audio 的 `s2.1-pro` / `s2-pro` 自动测试使用非流式语音合成，转换后的二进制音频不按聊天响应校验或记录；显式其他端点不改，流式测试明确拒绝。
+- `common/endpoint_type.go`、`common/endpoint_defaults.go`、`constant/endpoint_type.go`：这两个模型对外展示语音端点，其他 Fish 模型不猜测能力；渠道选择仍使用已配置的模型和分组。
+- 回归：`controller/channel_test_fishaudio_test.go` 使用本地模拟上游验证实际请求与展示；不验证真实 Fish 上游、转录或线上配置。
+
 ### Relay 对外错误隐私边界
 
 - `middleware/distributor.go`：首次渠道选择失败或无渠道时，对外仅返回模型和请求 ID；分组、选中分组及底层错误只写后台日志。
