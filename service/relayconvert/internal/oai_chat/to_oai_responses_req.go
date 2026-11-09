@@ -388,6 +388,9 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 		Store:             req.Store,
 		Metadata:          req.Metadata,
 	}
+	if req.PromptCacheKey != "" {
+		out.PromptCacheKey, _ = common.Marshal(req.PromptCacheKey)
+	}
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		out.MaxOutputTokens = lo.ToPtr(maxOutputTokens)
 	}
