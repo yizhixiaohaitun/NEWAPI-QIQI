@@ -108,7 +108,8 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
-		moderationFrame := streamDataContainsModerationMetadata(data)
+		bufferPartial := retryWriter != nil && !retryWriter.committed && partialFunctionCalls.bufferEvent(data)
+		moderationFrame := streamDataContainsModerationMetadata(data) && !bufferPartial
 		if moderationFrame {
 			c.Set("upstream_moderation_committed", true)
 			// Commit before error handling and forward the exact JSON. This frame
@@ -149,7 +150,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 
-		if retryWriter != nil && !retryWriter.committed && !partialFunctionCalls.bufferEvent(data) && responsesStreamDataCommitsOutput(&streamResponse, data) {
+		if retryWriter != nil && !retryWriter.committed && !bufferPartial && responsesStreamDataCommitsOutput(&streamResponse, data) {
 			// Commit time is the real first byte; keep the scanner's received count.
 			received := info.ReceivedResponseCount
 			info.ResetFirstResponseTime()
