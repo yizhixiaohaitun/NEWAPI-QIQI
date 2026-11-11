@@ -161,10 +161,10 @@ func TestClaudeSignatureRetryHTTP(t *testing.T) {
 				{name: "signature429 active turn", firstStatus: 429, message: signatureValidationMessage, active: true, expected: 2},
 				{name: "signature stops after one retry", firstStatus: 400, message: signatureValidationMessage, secondSignature: true, expected: 2},
 				{name: "mapped raw400 retries", firstStatus: 400, message: signatureValidationMessage, mapping: `{"400":"503"}`, expected: 2},
-				{name: "mapped non400 does not retry", firstStatus: 403, message: signatureValidationMessage, mapping: `{"403":"400"}`, expected: 1},
+				{name: "mapped non400 retries by keyword", firstStatus: 403, message: signatureValidationMessage, mapping: `{"403":"400"}`, expected: 2},
 				{name: "second failure remains real", firstStatus: 400, message: signatureValidationMessage, secondFailure: true, expected: 2},
 				{name: "other validation", firstStatus: 400, message: "other validation failure", expected: 1},
-				{name: "signature non400", firstStatus: 403, message: signatureValidationMessage, expected: 1},
+				{name: "signature non400 retries by keyword", firstStatus: 403, message: signatureValidationMessage, expected: 2},
 				{name: "disabled", firstStatus: 400, message: signatureValidationMessage, disabled: true, expected: 1},
 				{name: "raw", firstStatus: 400, message: signatureValidationMessage, raw: true, expected: 1},
 				{name: "cancel", firstStatus: 400, message: signatureValidationMessage, cancel: true, expected: 1},
@@ -185,7 +185,7 @@ func TestClaudeSignatureRetryHTTP(t *testing.T) {
 				{name: "active429 upstream canceled", firstStatus: 429, message: signatureValidationMessage, active: true, timeout: true, expected: 1},
 				{name: "active429 second signature stops", firstStatus: 429, message: signatureValidationMessage, active: true, secondSignature: true, expected: 2},
 				{name: "active429 mapped raw retries", firstStatus: 429, message: signatureValidationMessage, active: true, mapping: `{"429":"503"}`, expected: 2},
-				{name: "active403 mapped does not retry", firstStatus: 403, message: signatureValidationMessage, active: true, mapping: `{"403":"429"}`, expected: 1},
+				{name: "active403 mapped retries by keyword", firstStatus: 403, message: signatureValidationMessage, active: true, mapping: `{"403":"429"}`, expected: 2},
 			} {
 				name := "claude/"
 				if aws {

@@ -204,21 +204,23 @@ API路径：/api/admin/users/config/levels
 
 ### Claude 工具续聊签名有损恢复（2026-11-11）
 
-- `relay/claude_signature_tool_recovery.go` 在状态映射前仅识别 HTTP 400/429 中精确的 ``Invalid `signature` in `thinking` block``；普通限流不触发。`ClaudeHelper` 沿用 SK 兼容开启、非 raw、未输出/Flush、请求与上游上下文有效、同渠道最多一次的门槛；二次失败保留真实错误。
+- 关键词回归：`relay/claude_signature_keyword_test.go` 通过真实 ClaudeHelper + localhost 覆盖 HTTP500、HTTP200 SSE error 归500、历史/活动配对、普通500不触发、开关/raw/Flush/已流出开始帧/取消/二次拒绝/第二次不同错误及同渠道重入一次预算；不改变纯thinking空消息原子拒绝策略。本次447消息附件仍受历史纯thinking消息保护，不可用合成恢复成功冒充原附件已可恢复。AWS SDK内部重试是另一机制，未将其500自动重试当作兼容重试通过。
+
+- `relay/claude_signature_tool_recovery.go` 在状态映射前按上游错误精确文案识别、不再限制 HTTP 状态码（包括 HTTP500 与流内错误归一的500）： ``Invalid `signature` in `thinking` block``；普通限流不触发。`ClaudeHelper` 沿用 SK 兼容开启、非 raw、未输出/Flush、请求与上游上下文有效、同渠道最多一次的门槛；二次失败保留真实错误。
 - 用户明确选择优先恢复续聊：有活动 thinking 且最后真实输入后的纯客户端 `tool_use/tool_result` 完整配对时，删除所有 assistant 的 `thinking/redacted_thinking`，不留下依赖已修改前缀的签名。保留消息数量、正文、工具与结果顺序、thinking/output_config 和未知精确数值。这是有损最佳努力，不等价于正常工具轮次，不保证上游接受；不验签、不补造签名、不关闭新请求思考。
 - 混合用户输入、未知/服务器工具、重复或缺失 ID、未配对调用、助手预填、移除后空消息均不降级；无活动 thinking 时沿用历史清理。纯函数采用 RawMessage，字符串历史助手回复原样保留。
 - 事件 `QIQI-EC-006` / `claude_tool_thinking_signature_retry` / `strip_tool_turn_thinking_and_retry` / `retry_started` 与 EC005 历史清理分开；两主题管理员日志说明明确“有损、尝试、不保证接受”，不伪造成功或数量，普通用户 admin_info 隔离保留。令牌请求兼容说明及独立中英文/繁中翻译同步。
 - 回归：`relay/claude_signature_tool_recovery_test.go` 的独立删除 oracle、配对/保守边界与可选 `NEWAPI_CLAUDE_TOOL_SIGNATURE_ATTACHMENT`（57 消息、19 thinking，Claude/真实 AWS SDK 流/非流 localhost）；`claude_signature_http_test.go` 覆盖成功不变、400/429、映射前状态、一次重试、二次错误、SK/raw/输出/取消。模拟只证明转换与重试，不证明真实签名或真实上游接受；附件不入仓、不发付费模型。前端回归沿两主题 compatibility-reference 与 token-request-compatibility、默认 claude-signature-reference 测试。
 - 重试额度存于入站 Gin 请求上下文并按渠道 ID 分隔；控制器换同渠道其他 key、再次进入 helper 也不能再兼容重试。历史清理遇纯思考消息须整次放弃，不能先改前缀又留下签名。数值保真承诺仅为首次实际出站到二次；已有 DTO/SDK 首次 any 序列化不在本轮修复范围，新增 HTTP 大数工具参数测试覆盖此边界。
-- 末尾 `system` 不再拦截已结束轮次的历史恢复：只用于定位最后真实 user 时跨过，原文、内容形状、位置与消息数量不改。只新增允许真实 user 后仅有 system 的后缀；含 system 与任何 assistant/user 活动续轮的组合均拒绝（包括工具续轮没有 thinking），未知角色、混合输入、移除后空消息仍原子放弃；不扩大签名拒绝识别状态。
+- 末尾 `system` 不再拦截已结束轮次的历史恢复：只用于定位最后真实 user 时跨过，原文、内容形状、位置与消息数量不改。只新增允许真实 user 后仅有 system 的后缀；含 system 与任何 assistant/user 活动续轮的组合均拒绝（包括工具续轮没有 thinking），未知角色、混合输入、移除后空消息仍原子放弃；保留结构边界；签名拒绝识别现已独立改为按精确关键词、不限状态码。
 - 新回归：`relay/claude_signature_system_boundary_test.go` 覆盖 system 字符串/块数组及相对真实 user 的位置、活动工具/未知角色/空消息边界，并由真实 Helper × Claude/AWS × 流/非流 × HTTP400/429/成功/关闭/raw/输出/重复拒绝验证。`NEWAPI_CLAUDE_SYSTEM_SIGNATURE_ATTACHMENT` 可回放 SHA256 为 `21c5ebfd…b24c` 的完整39消息附件，检查首次出站 messages 与原件一致、重试仅删14个历史 thinking 并产生 EC005；不使用删 system 对照作为修复证据。
 - 本轮仅本地提交；禁止推送、构建线上镜像、更新或访问服务器。
 
-### Claude 历史 thinking 签名精确 400 兼容（2026-11-04）
+### Claude 历史 thinking 签名兼容（原 HTTP400，现按精确关键词）
 
-- `relay/claude_handler.go#ClaudeHelper`：仅 SK 请求兼容开启、非原始透传、客户端尚未写入或 Flush、请求与上游总上下文均未取消/超时，且状态码映射前确为 HTTP 400、错误含完整 ``Invalid `signature` in `thinking` block`` 时，同渠道最多重发一次。普通成功和其他错误不改；同时接住常规 `DoRequest` HTTP 错误与 AWS 在 `DoResponse` 中真正调用 SDK 后的错误。每次都重新 `DoRequest`，刷新 AWS 已组装请求；二次失败按真实错误走原有状态映射，不覆盖成首次签名错误，不关闭 thinking。
+- `relay/claude_handler.go#ClaudeHelper`：仅 SK 请求兼容开启、非原始透传、客户端尚未写入或 Flush、请求与上游总上下文均未取消/超时，且状态码映射前的上游错误含完整 ``Invalid `signature` in `thinking` block`` 时，同渠道最多重发一次。普通成功和其他错误不改；同时接住常规 `DoRequest` HTTP 错误与 AWS 在 `DoResponse` 中真正调用 SDK 后的错误。每次都重新 `DoRequest`，刷新 AWS 已组装请求；二次失败按真实错误走原有状态映射，不覆盖成首次签名错误，不关闭 thinking。
 - `relay/claude_signature_history.go#stripHistoricalClaudeThinking`：从最终转换/覆盖后的首次 JSON 保存副本，仅删除最后一个非纯 `tool_result` 用户输入之前的历史 assistant `thinking/redacted_thinking`，不转文本，不动消息数量、正文、工具调用与结果顺序、当前工具续轮或顶层 thinking/output_config。用 `json.RawMessage` 保留未知字段与数字文本；用户内容不明、工具结果与普通输入混合时不尝试，移除后会成为空消息的历史块保守保留。本轮不修已有 Claude/AWS `any` 首次序列化的数字边界，只保证首次实际出站到二次不新增改写。
-- 回归：`relay/claude_signature_history_test.go` 验证保守裁剪、活动工具轮次、未知字段及精确数值；`relay/claude_signature_http_test.go#TestClaudeSignatureRetryHTTP` 经 localhost mock 覆盖 Claude 与真实 AWS SDK 流/非流、成功不改、仅重发一次、第二次不同错误、开关关闭/raw/非目标400/非400/映射前状态/已输出/Flush/PING/开始帧/取消/上游总上下文终止不重发，比较首次实际出站与二次只有历史块差异。成功路径使用隔离内存库并关闭消费日志与 Redis，不触碰用户状态。
+- 回归：`relay/claude_signature_history_test.go` 验证保守裁剪、活动工具轮次、未知字段及精确数值；`relay/claude_signature_http_test.go#TestClaudeSignatureRetryHTTP` 经 localhost mock 覆盖 Claude 与真实 AWS SDK 流/非流、成功不改、仅重发一次、第二次不同错误、开关关闭/raw/非目标签名错误/按关键词不限状态/映射前状态/已输出/Flush/PING/开始帧/取消/上游总上下文终止不重发，比较首次实际出站与二次只有历史块差异。成功路径使用隔离内存库并关闭消费日志与 Redis，不触碰用户状态。
 - 本轮附件独立可选入口：设置 `NEWAPI_CLAUDE_SIGNATURE_ATTACHMENT` 后仅运行 `TestClaudeSignatureAttachmentReplay`，不复用旧 `TestClaudeAdaptiveAttachmentReplay` 的 high/无 display 断言；核对 54 条消息、12 个历史 thinking、`adaptive/display=summarized/effort=medium`，Claude/AWS 流式均只向 localhost 回放，附件内容不写进仓库或输出。
 - 签名兼容参考提示：复用 `service/relay_compatibility.go` 的请求级事件与既有成功/错误日志附加链，`QIQI-EC-005` / `claude_historical_thinking_signature_retry` 只在确实清理历史思考块并发起同渠道一次重试时记录；`retry_started` 仅说明已尝试，不证明真实上游恢复，且不记录签名或请求正文。默认主题沿用管理员使用日志“参考”列，由 `web/default/src/features/usage-logs/components/columns/compatibility-reference.tsx` 展示；经典主题由 `web/classic/src/hooks/usage-logs/useUsageLogsData.jsx` 调用同目录 `compatibility-reference.js` 在管理员日志详情展示同项。令牌编辑“请求兼容”附静态能力说明，无新增独立开关；无事件的请求及旧日志不补造触发记录，普通用户仍由既有 `admin_info` 过滤隔离。直接回归入口：`relay/claude_signature_http_test.go`、`service/relay_compatibility_test.go`（真实成功日志附加、事件去重、无事件不补造）、上述两主题提示实现的同名 `.test.tsx` / `.test.js`、两主题 `src/i18n/token-request-compatibility.test.*` 及 production build。
 

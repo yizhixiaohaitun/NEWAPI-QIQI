@@ -24,7 +24,7 @@ import { readFileSync } from 'node:fs';
 test('tool-turn explanation is visible and translated independently in Chinese and English', async () => {
   globalThis.window = { location: { search: '', hash: '', pathname: '/' } };
   const { tokenRequestCompatibilityTranslations: translations } = await import('./token-request-compatibility.js');
-  const explanation = Object.keys(translations.en).find((key) => key.startsWith('For a 400 or 429 with the exact'));
+  const explanation = Object.keys(translations.en).find((key) => key.startsWith('For an upstream rejection containing the exact'));
   assert.ok(explanation);
   const modal = readFileSync(new URL('../components/table/tokens/modals/EditTokenModal.jsx', import.meta.url), 'utf8');
   assert.ok(modal.includes(explanation));

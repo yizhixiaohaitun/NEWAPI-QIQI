@@ -2,7 +2,6 @@ package relay
 
 import (
 	"encoding/json"
-	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,12 +29,12 @@ func claimClaudeSignatureRetry(c *gin.Context, channelID int) bool {
 	return true
 }
 
-// Status is checked before channel mappings. A normal 429 is never a signal to
-// discard state. This is recovery from an explicit rejection, not validation of
-// a signature (which cannot be performed locally).
+// Only the explicit upstream signature-rejection message enables recovery.
+// The status may be 400, 429, 500, or a 500 produced while normalizing a
+// streamed error event; ordinary errors with the same status never qualify.
+// This identifies a rejection message, not whether a signature is valid.
 func isClaudeThinkingSignatureRejection(err *types.NewAPIError) bool {
-	return err != nil && (err.StatusCode == http.StatusBadRequest || err.StatusCode == http.StatusTooManyRequests) &&
-		strings.Contains(err.Error(), "Invalid `signature` in `thinking` block")
+	return err != nil && strings.Contains(err.Error(), "Invalid `signature` in `thinking` block")
 }
 
 // prepareClaudeSignatureRecovery keeps normal requests untouched. After an
