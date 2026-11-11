@@ -63,7 +63,9 @@ func prepareClaudeSignatureRecovery(body []byte) ([]byte, bool, bool) {
 			return body, false, false
 		}
 		switch msg.Role {
-		case "assistant":
+		case "assistant", "system":
+			// Preserve system messages in place. They do not establish a user
+			// boundary and must not block completed-turn history recovery.
 		case "user":
 			genuine, known := claudeGenuineUserContent(msg.Content)
 			if !known {
@@ -84,23 +86,39 @@ func prepareClaudeSignatureRecovery(body []byte) ([]byte, bool, bool) {
 	}
 	// With no active thinking, preserve the existing completed-turn policy.
 	activeThinking := false
+	hasSystem, hasContinuation := false, false
 	for _, raw := range messages[cutoff+1:] {
 		var msg struct {
-			Role    string `json:"role"`
-			Content []struct {
-				Type string `json:"type"`
-			} `json:"content"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
 		}
 		if common.Unmarshal(raw, &msg) != nil {
 			return body, false, false
 		}
-		if msg.Role == "assistant" {
-			for _, block := range msg.Content {
-				if block.Type == "thinking" || block.Type == "redacted_thinking" {
-					activeThinking = true
-				}
+		if msg.Role == "system" {
+			hasSystem = true
+			continue
+		}
+		hasContinuation = true
+		if msg.Role != "assistant" {
+			continue
+		}
+		var blocks []struct {
+			Type string `json:"type"`
+		}
+		if common.Unmarshal(msg.Content, &blocks) != nil {
+			return body, false, false
+		}
+		for _, block := range blocks {
+			if block.Type == "thinking" || block.Type == "redacted_thinking" {
+				activeThinking = true
 			}
 		}
+	}
+	// Only a system-only suffix is newly supported. Do not reinterpret a
+	// system interleaved with any active continuation, even without thinking.
+	if hasSystem && hasContinuation {
+		return body, false, false
 	}
 	if !activeThinking {
 		out, changed := stripHistoricalClaudeThinking(body)
