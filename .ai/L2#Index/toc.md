@@ -208,12 +208,13 @@ API路径：/api/admin/users/config/levels
 
 - `relay/claude_signature_tool_recovery.go` 在状态映射前按上游错误精确文案识别、不再限制 HTTP 状态码（包括 HTTP500 与流内错误归一的500）： ``Invalid `signature` in `thinking` block``；普通限流不触发。`ClaudeHelper` 沿用 SK 兼容开启、非 raw、未输出/Flush、请求与上游上下文有效、同渠道最多一次的门槛；二次失败保留真实错误。
 - 用户明确选择优先恢复续聊：有活动 thinking 且最后真实输入后的纯客户端 `tool_use/tool_result` 完整配对时，删除所有 assistant 的 `thinking/redacted_thinking`，不留下依赖已修改前缀的签名。保留消息数量、正文、工具与结果顺序、thinking/output_config 和未知精确数值。这是有损最佳努力，不等价于正常工具轮次，不保证上游接受；不验签、不补造签名、不关闭新请求思考。
-- 混合用户输入、未知/服务器工具、重复或缺失 ID、未配对调用、助手预填、移除后空消息均不降级；无活动 thinking 时沿用历史清理。纯函数采用 RawMessage，字符串历史助手回复原样保留。
+- 活动 thinking 的客户端工具续轮新增支持同一 user 内先 tool_result 后 text、以及续轮中字符串或 text 块数组 system：混合文本仍视为续轮，不当成新用户边界；system 只校验内容形状，不改变工具配对状态。仅在全部工具 ID 完整唯一配对、最终非 system 消息为结果 user 时有损移除全部 assistant thinking，所有文本/结果/system 原文及顺序保留。混合媒体、未知/服务器工具、结果前文本、重复或缺失 ID、未配对调用、助手预填、移除后空消息均不降级；无活动 thinking 时沿用严格历史清理。纯函数采用 RawMessage，字符串历史助手回复原样保留。
 - 事件 `QIQI-EC-006` / `claude_tool_thinking_signature_retry` / `strip_tool_turn_thinking_and_retry` / `retry_started` 与 EC005 历史清理分开；两主题管理员日志说明明确“有损、尝试、不保证接受”，不伪造成功或数量，普通用户 admin_info 隔离保留。令牌请求兼容说明及独立中英文/繁中翻译同步。
 - 回归：`relay/claude_signature_tool_recovery_test.go` 的独立删除 oracle、配对/保守边界与可选 `NEWAPI_CLAUDE_TOOL_SIGNATURE_ATTACHMENT`（57 消息、19 thinking，Claude/真实 AWS SDK 流/非流 localhost）；`claude_signature_http_test.go` 覆盖成功不变、400/429、映射前状态、一次重试、二次错误、SK/raw/输出/取消。模拟只证明转换与重试，不证明真实签名或真实上游接受；附件不入仓、不发付费模型。前端回归沿两主题 compatibility-reference 与 token-request-compatibility、默认 claude-signature-reference 测试。
 - 重试额度存于入站 Gin 请求上下文并按渠道 ID 分隔；控制器换同渠道其他 key、再次进入 helper 也不能再兼容重试。历史清理遇纯思考消息须整次放弃，不能先改前缀又留下签名。数值保真承诺仅为首次实际出站到二次；已有 DTO/SDK 首次 any 序列化不在本轮修复范围，新增 HTTP 大数工具参数测试覆盖此边界。
-- 末尾 `system` 不再拦截已结束轮次的历史恢复：只用于定位最后真实 user 时跨过，原文、内容形状、位置与消息数量不改。只新增允许真实 user 后仅有 system 的后缀；含 system 与任何 assistant/user 活动续轮的组合均拒绝（包括工具续轮没有 thinking），未知角色、混合输入、移除后空消息仍原子放弃；保留结构边界；签名拒绝识别现已独立改为按精确关键词、不限状态码。
+- 末尾 `system` 不拦截已结束轮次的历史恢复：定位最后真实 user 时跨过，原文、内容形状、位置与消息数量不改。无活动 thinking 时仍只允许 system-only 后缀，system 与无思考活动续轮组合拒绝；有活动 thinking 时使用上述完整工具配对及 system 形状校验进入 EC006 有损策略，不借用 EC005 历史清理。未知角色、混合媒体、移除后空消息仍原子放弃；签名拒绝按精确关键词、不限状态码。
 - 新回归：`relay/claude_signature_system_boundary_test.go` 覆盖 system 字符串/块数组及相对真实 user 的位置、活动工具/未知角色/空消息边界，并由真实 Helper × Claude/AWS × 流/非流 × HTTP400/429/成功/关闭/raw/输出/重复拒绝验证。`NEWAPI_CLAUDE_SYSTEM_SIGNATURE_ATTACHMENT` 可回放 SHA256 为 `21c5ebfd…b24c` 的完整39消息附件，检查首次出站 messages 与原件一致、重试仅删14个历史 thinking 并产生 EC005；不使用删 system 对照作为修复证据。
+- 新回归 `relay/claude_signature_mixed_continuation_test.go`：混合结果文本 × system 字符串/块数组 × 5个位置，独立仅删除 thinking oracle；未知内容/无配对/重复/媒体/预填/空system等反例，真实Helper HTTP400/429/500/HTTP200 SSE错误与禁用/raw/Flush/流已开始/二次拒绝/同渠道重入；`NEWAPI_CLAUDE_MIXED_SIGNATURE_ATTACHMENT` 回放SHA256 `0cce9eb1…aac0`完整5消息原件，Claude/AWS流非流及四错误路径，仅删1thinking并记EC006。大数仅保证首次实际出站到重试无新增变化，原件另核对首次messages不变。
 - 本轮仅本地提交；禁止推送、构建线上镜像、更新或访问服务器。
 
 ### Claude 历史 thinking 签名兼容（原 HTTP400，现按精确关键词）

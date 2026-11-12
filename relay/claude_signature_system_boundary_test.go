@@ -42,8 +42,6 @@ func TestClaudeSignatureSystemBoundary(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, body string }{
 		{"unknown trailing role", signatureHistoryRequest[:len(signatureHistoryRequest)-2] + `,{"role":"developer","content":"unknown"}]}`},
-		{"active tool with system", signatureToolRequest[:len(signatureToolRequest)-2] + `,{"role":"system","content":"do not reinterpret active turn"}]}`},
-		{"active thinking after system", `{"messages":[{"role":"user","content":"start"},{"role":"system","content":"keep"},{"role":"assistant","content":[{"type":"thinking","signature":"s"},{"type":"tool_use","id":"a"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a"}]}]}`},
 		{"unknown user content", `{"messages":[{"role":"assistant","content":[{"type":"thinking"},{"type":"text","text":"old"}]},{"role":"user","content":[{"type":"unknown"}]},{"role":"system","content":"keep"}]}`},
 		{"atomic thinking only", `{"messages":[{"role":"assistant","content":[{"type":"thinking"},{"type":"text","text":"old"}]},{"role":"assistant","content":[{"type":"thinking"}]},{"role":"user","content":"next"},{"role":"system","content":"keep"}]}`},
 	} {

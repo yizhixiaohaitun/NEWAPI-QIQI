@@ -66,7 +66,7 @@ func prepareClaudeSignatureRecovery(body []byte) ([]byte, bool, bool) {
 			// Preserve system messages in place. They do not establish a user
 			// boundary and must not block completed-turn history recovery.
 		case "user":
-			genuine, known := claudeGenuineUserContent(msg.Content)
+			genuine, known := claudeSignatureUserBoundary(msg.Content, true)
 			if !known {
 				return body, false, false
 			}
@@ -114,9 +114,10 @@ func prepareClaudeSignatureRecovery(body []byte) ([]byte, bool, bool) {
 			}
 		}
 	}
-	// Only a system-only suffix is newly supported. Do not reinterpret a
-	// system interleaved with any active continuation, even without thinking.
-	if hasSystem && hasContinuation {
+	// Without active thinking keep the historical policy strict. With active
+	// thinking, the full tool-pair validator below also checks opaque system
+	// messages and mixed tool-result/text continuations before any deletion.
+	if !activeThinking && hasSystem && hasContinuation {
 		return body, false, false
 	}
 	if !activeThinking {
@@ -195,18 +196,46 @@ func prepareClaudeSignatureRecovery(body []byte) ([]byte, bool, bool) {
 	return out, true, true
 }
 
-// Only known client tool calls/results are supported. No mixed user input,
-// server tools, duplicate IDs, unpaired results or assistant prefill recovery.
+// Only known, fully paired client tools are supported. Text alongside results
+// and text-only system messages stay opaque and in place, not new user turns.
+// Reject server tools, duplicate IDs, unpaired results and assistant prefill.
 func pairedClaudeToolContinuation(messages []json.RawMessage) bool {
 	pending, seen := map[string]bool{}, map[string]bool{}
 	lastRole := ""
 	for _, raw := range messages {
+		var envelope struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if common.Unmarshal(raw, &envelope) != nil {
+			return false
+		}
+		if envelope.Role == "system" {
+			var text string
+			if common.GetJsonType(envelope.Content) == "string" && common.Unmarshal(envelope.Content, &text) == nil {
+				continue
+			}
+			var blocks []struct {
+				Type string  `json:"type"`
+				Text *string `json:"text"`
+			}
+			if common.Unmarshal(envelope.Content, &blocks) != nil || len(blocks) == 0 {
+				return false
+			}
+			for _, block := range blocks {
+				if block.Type != "text" || block.Text == nil {
+					return false
+				}
+			}
+			continue
+		}
 		var msg struct {
 			Role    string `json:"role"`
 			Content []struct {
-				Type      string `json:"type"`
-				ID        string `json:"id"`
-				ToolUseID string `json:"tool_use_id"`
+				Type      string  `json:"type"`
+				ID        string  `json:"id"`
+				ToolUseID string  `json:"tool_use_id"`
+				Text      *string `json:"text"`
 			} `json:"content"`
 		}
 		if common.Unmarshal(raw, &msg) != nil || len(msg.Content) == 0 {
@@ -215,6 +244,7 @@ func pairedClaudeToolContinuation(messages []json.RawMessage) bool {
 		if msg.Role == "assistant" && lastRole == "user" && len(pending) != 0 {
 			return false
 		}
+		hasResult, hasText := false, false
 		for _, block := range msg.Content {
 			switch msg.Role {
 			case "assistant":
@@ -229,13 +259,27 @@ func pairedClaudeToolContinuation(messages []json.RawMessage) bool {
 					return false
 				}
 			case "user":
-				if block.Type != "tool_result" || !pending[block.ToolUseID] {
+				switch block.Type {
+				case "tool_result":
+					if hasText || !pending[block.ToolUseID] {
+						return false
+					}
+					delete(pending, block.ToolUseID)
+					hasResult = true
+				case "text":
+					if block.Text == nil {
+						return false
+					}
+					hasText = true
+				default:
 					return false
 				}
-				delete(pending, block.ToolUseID)
 			default:
 				return false
 			}
+		}
+		if msg.Role == "user" && !hasResult {
+			return false
 		}
 		lastRole = msg.Role
 	}

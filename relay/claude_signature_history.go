@@ -110,6 +110,12 @@ func stripHistoricalClaudeThinking(body []byte) ([]byte, bool) {
 // A user message that contains only tool results continues the active turn.
 // Unknown block kinds are ambiguous and must not shift the boundary.
 func claudeGenuineUserContent(content json.RawMessage) (bool, bool) {
+	return claudeSignatureUserBoundary(content, false)
+}
+
+// Mixed tool-result/text messages remain continuations, never new user turns.
+// Only the explicit-rejection recovery opts in; historical cleanup stays strict.
+func claudeSignatureUserBoundary(content json.RawMessage, allowMixedToolText bool) (bool, bool) {
 	var text string
 	if len(content) > 0 && content[0] == '"' && common.Unmarshal(content, &text) == nil {
 		return true, true
@@ -120,6 +126,7 @@ func claudeGenuineUserContent(content json.RawMessage) (bool, bool) {
 	}
 	genuine := false
 	hasToolResult := false
+	hasMedia := false
 	for _, block := range blocks {
 		var header struct {
 			Type string `json:"type"`
@@ -130,15 +137,19 @@ func claudeGenuineUserContent(content json.RawMessage) (bool, bool) {
 		switch header.Type {
 		case "tool_result":
 			hasToolResult = true
-		case "text", "image", "document", "video", "audio":
+		case "text":
 			genuine = true
+		case "image", "document", "video", "audio":
+			genuine, hasMedia = true, true
 		default:
 			return false, false
 		}
 	}
-	// Mixed tool results and user input are ambiguous: retain the whole turn.
+	// Mixed tool results and text continue the active turn. They are known for
+	// the explicit tool-recovery validator, but never become the cutoff/user
+	// boundary; the preceding assistant thinking must remain in that turn.
 	if genuine && hasToolResult {
-		return false, false
+		return false, allowMixedToolText && !hasMedia
 	}
 	return genuine, true
 }
