@@ -37,6 +37,8 @@ func TestRelayHTTPResponsesOverloadedRetry(t *testing.T) {
 		name, errorType, errorCode string
 		status                     int
 	}{
+		{"singular_capacity_code", "new_api_error", "server_is_overloaded", http.StatusBadGateway},
+		{"plural_capacity_code", "new_api_error", "servers_is_overloaded", http.StatusBadGateway},
 		{"server_error", "server_error", "server_error", http.StatusInternalServerError},
 		{"overloaded_error", "overloaded_error", "overloaded_error", http.StatusBadGateway},
 	} {
