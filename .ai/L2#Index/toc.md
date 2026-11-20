@@ -237,6 +237,8 @@ API路径：/api/admin/users/config/levels
 - 新回归 `relay/claude_signature_mixed_continuation_test.go`：混合结果文本 × system 字符串/块数组 × 5个位置，独立仅删除 thinking oracle；未知内容/无配对/重复/媒体/预填/空system等反例，真实Helper HTTP400/429/500/HTTP200 SSE错误与禁用/raw/Flush/流已开始/二次拒绝/同渠道重入；`NEWAPI_CLAUDE_MIXED_SIGNATURE_ATTACHMENT` 回放SHA256 `0cce9eb1…aac0`完整5消息原件，Claude/AWS流非流及四错误路径，仅删1thinking并记EC006。大数仅保证首次实际出站到重试无新增变化，原件另核对首次messages不变。
 - 本轮仅本地提交；禁止推送、构建线上镜像、更新或访问服务器。
 
+- 发布检查：`relay/claude_signature_release_test.go` 用带 system 通知的合成工具续轮和原生流式签名往返作镜像发布门槛；两项均实际通过才发布。`NEWAPI_CLAUDE_LONG_SIGNATURE_ATTACHMENT` 可本地回放 762 条消息的完整请求，模拟拒绝后仅删 143 个思考块，不把真实附件放入仓库。明确拒绝时 `ClaudeHelper` 只记录入站和传输前“正文非空、签名缺失”的数量，不记录思考正文或签名值；数量用于定位，不能验签或追溯客户端组装。
+
 ### Claude 历史 thinking 签名兼容（原 HTTP400，现按精确关键词）
 
 - `relay/claude_handler.go#ClaudeHelper`：仅 SK 请求兼容开启、非原始透传、客户端尚未写入或 Flush、请求与上游总上下文均未取消/超时，且状态码映射前的上游错误含完整 ``Invalid `signature` in `thinking` block`` 时，同渠道最多重发一次。普通成功和其他错误不改；同时接住常规 `DoRequest` HTTP 错误与 AWS 在 `DoResponse` 中真正调用 SDK 后的错误。每次都重新 `DoRequest`，刷新 AWS 已组装请求；二次失败按真实错误走原有状态映射，不覆盖成首次签名错误，不关闭 thinking。

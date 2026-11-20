@@ -23,6 +23,21 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      - name: Set up Go for release verification
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Claude signed tool continuations
+        shell: bash
+        run: |
+          # go test exits successfully when no tests match, so require both tests to run and pass.
+          set -o pipefail
+          report="$(mktemp)"
+          go test ./relay -count=1 -json -run '^TestClaudeSignature(ReleaseGate|NativeToolRoundTrip)$' | tee "$report"
+          grep -E '"Action":"pass".*"Test":"TestClaudeSignatureReleaseGate"' "$report"
+          grep -E '"Action":"pass".*"Test":"TestClaudeSignatureNativeToolRoundTrip"' "$report"
+
       - name: Resolve image version
         id: version
         run: |

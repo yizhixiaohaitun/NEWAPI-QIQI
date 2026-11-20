@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -35,6 +36,28 @@ func claimClaudeSignatureRetry(c *gin.Context, channelID int) bool {
 // This identifies a rejection message, not whether a signature is valid.
 func isClaudeThinkingSignatureRejection(err *types.NewAPIError) bool {
 	return err != nil && strings.Contains(err.Error(), "Invalid `signature` in `thinking` block")
+}
+
+// countClaudeUnsignedThinking diagnoses missing signatures without recording
+// opaque thinking text or signature bytes. It does not validate signatures.
+func countClaudeUnsignedThinking(messages []dto.ClaudeMessage) int {
+	count := 0
+	for i := range messages {
+		message := &messages[i]
+		if message.Role != "assistant" || message.IsStringContent() {
+			continue
+		}
+		blocks, err := message.ParseContent()
+		if err != nil {
+			continue
+		}
+		for _, block := range blocks {
+			if block.Type == "thinking" && block.Thinking != nil && *block.Thinking != "" && block.Signature == "" {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 // prepareClaudeSignatureRecovery keeps normal requests untouched. After an

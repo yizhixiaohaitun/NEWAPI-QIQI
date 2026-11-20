@@ -254,9 +254,18 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if newAPIError == nil {
 			break
 		}
-		if info.ClaimStreamOutput == nil && attempt == 0 && len(retrySource) > 0 && !c.Writer.Written() &&
-			c.Request.Context().Err() == nil && (info.UpstreamContext == nil || info.UpstreamContext.Err() == nil) &&
-			isClaudeThinkingSignatureRejection(newAPIError) {
+		signatureRejected := attempt == 0 && isClaudeThinkingSignatureRejection(newAPIError)
+		if signatureRejected && len(retrySource) > 0 {
+			// Counts only: never log signed blocks or the history. This compares
+			// ingress with the normalized payload before any SDK serialization.
+			var outbound struct{ Messages []dto.ClaudeMessage }
+			if common.Unmarshal(retrySource, &outbound) == nil && len(outbound.Messages) != 0 {
+				logger.LogWarn(c, fmt.Sprintf("Claude thinking signature rejected: channel=%d status=%d unsigned_ingress=%d unsigned_pre_transport=%d",
+					info.ChannelId, newAPIError.StatusCode, countClaudeUnsignedThinking(claudeReq.Messages), countClaudeUnsignedThinking(outbound.Messages)))
+			}
+		}
+		if info.ClaimStreamOutput == nil && signatureRejected && len(retrySource) > 0 && !c.Writer.Written() &&
+			c.Request.Context().Err() == nil && (info.UpstreamContext == nil || info.UpstreamContext.Err() == nil) {
 			if body, changed, toolRecovery := prepareClaudeSignatureRecovery(retrySource); changed && claimClaudeSignatureRetry(c, info.ChannelId) {
 				toolThinkingRecovery = toolRecovery
 				requestBody = bytes.NewReader(body)
