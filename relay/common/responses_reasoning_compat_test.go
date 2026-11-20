@@ -100,6 +100,42 @@ func TestRemoveUndecryptableResponsesReasoningItemsLeavesBodyWithoutEncryptedRea
 	require.Equal(t, body, normalized)
 }
 
+func TestRemoveForeignResponsesReasoningItemsPreservesInlineHistory(t *testing.T) {
+	const user = `{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}`
+	const call = `{"type":"function_call","call_id":"call_x","arguments":"{}","name":"lookup"}`
+	const result = `{"type":"function_call_output","call_id":"call_x","output":"result","unknown":9007199254740993}`
+	const plaintext = `{"type":"reasoning","id":"rs_plain","summary":[{"type":"summary_text","text":"keep"}]}`
+	const foreign = `{"type":"reasoning","id":"rs_foreign","encrypted_content":"fake-ciphertext"}`
+	body := []byte(`{"include":["reasoning.encrypted_content"],"input":[` + user + `,` + plaintext + `,` + foreign + `,` + call + `,` + result + `]}`)
+	normalized, removed, err := RemoveForeignResponsesReasoningItems(body)
+	require.NoError(t, err)
+	require.Equal(t, 1, removed)
+	require.JSONEq(t, `{"include":["reasoning.encrypted_content"],"input":[`+user+`,`+plaintext+`,`+call+`,`+result+`]}`, string(normalized))
+	require.Contains(t, string(normalized), `"unknown":9007199254740993`)
+}
+
+func TestRemoveForeignResponsesReasoningItemsRejectsStateReferencesAndMissingUserInput(t *testing.T) {
+	const start = `{"input":[{"type":"reasoning","id":"rs_x","encrypted_content":"fake-ciphertext"}`
+	const withUser = start + `,{"role":"user","content":"continue"}`
+	for _, tc := range []struct{ name, body string }{
+		{"previous response", withUser + `],"previous_response_id":"resp_x"}`},
+		{"conversation", withUser + `],"conversation":{"id":"conv_x"}}`},
+		{"item reference", withUser + `,{"type":"item_reference","id":"msg_x"}]}`},
+		{"compaction", withUser + `,{"type":"compaction","encrypted_content":"another value"}]}`},
+		{"empty reasoning reference", withUser + `,{"type":"reasoning","id":"rs_y","summary":[]}]}`},
+		{"no user", start + `,{"role":"system","content":"instructions"}]}`},
+		{"empty user", start + `,{"role":"user","content":[]}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			normalized, removed, err := RemoveForeignResponsesReasoningItems(body)
+			require.NoError(t, err)
+			require.Zero(t, removed)
+			require.Equal(t, body, normalized)
+		})
+	}
+}
+
 func TestRemoveMissingResponsesReasoningItemsRejectsInvalidJSON(t *testing.T) {
 	body := []byte(`{"input":`)
 	normalized, removed, err := RemoveMissingResponsesReasoningItems(body, "rs_missing")

@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -137,7 +138,14 @@ func retryUndecryptableResponsesReasoningContent(
 	upstreamError *types.NewAPIError,
 	doRequest responsesRetryRequestFunc,
 ) (any, *types.NewAPIError, bool) {
-	if c == nil || info == nil || source == nil || doRequest == nil || !isEncryptedContentVerificationError(upstreamError) {
+	foreignResource := service.IsResponsesStateResourceMismatchError(upstreamError)
+	if c == nil || info == nil || source == nil || doRequest == nil ||
+		(!foreignResource && !isEncryptedContentVerificationError(upstreamError)) {
+		return nil, nil, false
+	}
+	if foreignResource && (info.RelayMode == relayconstant.RelayModeResponsesCompact ||
+		(c.Request != nil && c.Request.Context().Err() != nil) ||
+		(c.Writer != nil && c.Writer.Written())) {
 		return nil, nil, false
 	}
 	if retried, _ := c.Get(ginKeyResponsesEncryptedContentRetried); retried == true {
@@ -149,7 +157,13 @@ func retryUndecryptableResponsesReasoningContent(
 		logger.LogError(c, fmt.Sprintf("responses encrypted-content recovery could not read retry body: %v", err))
 		return nil, nil, false
 	}
-	normalized, removed, err := relaycommon.RemoveUndecryptableResponsesReasoningItems(jsonData)
+	removeItems := relaycommon.RemoveUndecryptableResponsesReasoningItems
+	action := "remove_encrypted_reasoning_items_and_retry_same_channel_once"
+	if foreignResource {
+		removeItems = relaycommon.RemoveForeignResponsesReasoningItems
+		action = "remove_foreign_encrypted_reasoning_and_retry_same_channel_once"
+	}
+	normalized, removed, err := removeItems(jsonData)
 	if err != nil {
 		logger.LogError(c, fmt.Sprintf("responses encrypted-content recovery could not normalize retry body: %v", err))
 		return nil, nil, false
@@ -184,7 +198,7 @@ func retryUndecryptableResponsesReasoningContent(
 		service.ResponsesEncryptedContentRecoveryRule,
 		service.RelayCompatibilityEventTypeApplied,
 	)
-	event.Action = "remove_encrypted_reasoning_items_and_retry_same_channel_once"
+	event.Action = action
 	event.Outcome = outcome
 	event.Count = removed
 	event.Retried = true

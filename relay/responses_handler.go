@@ -176,6 +176,7 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 				}
 			}
 			if newAPIError != nil {
+				foreignResource := service.IsResponsesStateResourceMismatchError(newAPIError)
 				retryResp, retryError, retried = retryUndecryptableResponsesReasoningContent(
 					c,
 					info,
@@ -184,6 +185,14 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 					doResponsesRequest,
 				)
 				if retried {
+					if foreignResource {
+						// Failover would resend the original body with foreign state.
+						defer func() {
+							if newAPIError != nil {
+								types.ErrOptionWithSkipRetry()(newAPIError)
+							}
+						}()
+					}
 					if retryError != nil {
 						return retryError
 					}
