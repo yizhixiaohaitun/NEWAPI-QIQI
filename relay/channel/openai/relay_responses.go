@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -76,14 +78,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var streamErr *types.NewAPIError
 	partialFunctionCalls := make(responsesPartialFunctionCalls)
 	retryEnabled := operation_setting.IsResponsesStreamErrorRetryEnabled()
+	originalWriter := c.Writer
+	cancelValue, _ := common.GetContextKey(c, constant.ContextKeyUpstreamCancel)
+	cancelUpstream, _ := cancelValue.(context.CancelFunc)
+	delivery := &responsesDeliveryWriter{ResponseWriter: originalWriter, cancelUpstream: cancelUpstream}
+	c.Writer = delivery
+	defer func() { c.Writer = originalWriter }()
 	var retryWriter *upstreamStreamRetryWriter
 	if retryEnabled {
-		originalWriter := c.Writer
-		retryWriter = newUpstreamStreamRetryWriter(originalWriter)
+		retryWriter = newUpstreamStreamRetryWriter(delivery)
 		c.Writer = retryWriter
-		defer func() {
-			c.Writer = originalWriter
-		}()
 	}
 	var affinityAliases []string
 	addAffinityAliases := func(values ...string) {
@@ -94,10 +98,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-
-		// 检查当前数据是否包含 completed 状态和 usage 信息
+		if delivery.err != nil {
+			sr.Stop(delivery.err)
+			return
+		}
 		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+		if err := common.UnmarshalUseNumber(common.StringToByteSlice(data), &streamResponse); err != nil {
 			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
 			if retryWriter != nil && !retryWriter.committed {
 				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
@@ -108,73 +114,64 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
-		// A compatible upstream may put the terminal kind on the SSE header
-		// and send a flat error object as data. Do not let a contradictory
-		// header replace a normal Responses event carrying actual output.
-		kind := strings.ToLower(strings.TrimSpace(streamResponse.Type))
-		if !strings.HasPrefix(kind, "response.") && kind != "error" && kind != "ping" && kind != "keepalive" {
-			switch header := strings.ToLower(strings.TrimSpace(sr.EventName())); header {
-			case "error", "response.error", "response.failed":
-				streamResponse.Type = header
-			}
+		inferredEvent := inferResponsesTerminalEvent(sr.EventName(), &streamResponse, data)
+		if inferredEvent != "" {
+			streamResponse.Type = inferredEvent
 		}
 		bufferPartial := retryWriter != nil && !retryWriter.committed && partialFunctionCalls.bufferEvent(data)
 		moderationFrame := streamDataContainsModerationMetadata(data) && !bufferPartial
 		if moderationFrame {
 			c.Set("upstream_moderation_committed", true)
-			// Commit before error handling and forward the exact JSON. This frame
-			// is meaningful output even when it has no visible text; it must not
-			// be lost by a retry or rebuilt through a DTO.
-			if retryWriter != nil && !retryWriter.committed {
-				if err := retryWriter.Commit(); err != nil {
-					streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
-					sr.Stop(streamErr)
-					return
-				}
-			}
-			if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
-				sr.Error(err)
-				return
-			}
 		}
-
 		upstreamStreamErr := responsesStreamEventError(&streamResponse, data)
 		if upstreamStreamErr != nil {
 			info.StreamStatus.RecordUpstreamError(upstreamStreamErr)
-			if !retryEnabled {
-				recordResponsesStreamRetryRecommendation(c)
-			} else if retryWriter != nil && !retryWriter.committed {
+			// A frame with audit metadata is meaningful even if it also carries
+			// a terminal error. Publish it once rather than retrying that attempt.
+			if retryWriter != nil && !retryWriter.committed && !moderationFrame {
 				streamErr = upstreamStreamErr
 				markResponsesStreamErrorBeforeCommit(c, info)
 				sr.Stop(streamErr)
 				return
 			}
-			if !moderationFrame {
-				sendResponsesStreamData(c, info, streamResponse, data)
-			}
-			// The provider already ended the stream. Keep committed output and
-			// its usage on this connection instead of replaying or waiting for EOF.
-			sr.Stop(upstreamStreamErr)
-			return
 		}
 
-		if retryWriter != nil && !retryWriter.committed && !bufferPartial && responsesStreamDataCommitsOutput(&streamResponse, data) {
-			// Commit time is the real first byte; keep the scanner's received count.
-			received := info.ReceivedResponseCount
-			info.ResetFirstResponseTime()
-			info.ReceivedResponseCount = received
-			info.SetFirstResponseTime()
+		if retryWriter != nil && !retryWriter.committed && (moderationFrame || (!bufferPartial && responsesStreamDataCommitsOutput(&streamResponse, data))) {
+			if !moderationFrame {
+				// Commit time is the real first byte; keep the scanner's received count.
+				received := info.ReceivedResponseCount
+				info.ResetFirstResponseTime()
+				info.ReceivedResponseCount = received
+				info.SetFirstResponseTime()
+			}
 			if err := retryWriter.Commit(); err != nil {
-				// Commit can fail after a partial downstream write. This is a local
-				// delivery failure, not an upstream error that can be replayed.
-				streamErr = types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
-				sr.Stop(streamErr)
+				sr.Stop(err)
 				return
 			}
 		}
 
-		if !moderationFrame {
-			sendResponsesStreamData(c, info, streamResponse, data)
+		if !moderationFrame && streamResponse.Response != nil && streamResponse.Response.Usage != nil {
+			data = patchResponsesUsageForClient(data, info, streamResponse.Response.Usage, true)
+		}
+		err := helper.NativeResponsesChunkData(c, streamResponse.Type, inferredEvent, data)
+		if delivery.err != nil {
+			sr.Stop(delivery.err)
+			return
+		}
+		// A context check can prevent the renderer from attempting any write.
+		// Leave that on the existing cancellation path, not the write-error path.
+		if err != nil && moderationFrame && upstreamStreamErr == nil {
+			sr.Error(err)
+			return
+		}
+		if upstreamStreamErr != nil {
+			if !retryEnabled {
+				recordResponsesStreamRetryRecommendation(c)
+			}
+			// A delivered terminal event ends the stream without replay and
+			// without discarding the usage of output that was already delivered.
+			sr.Stop(upstreamStreamErr)
+			return
 		}
 		addResponseAffinityAliases(streamResponse.Response)
 		if streamResponse.Item != nil {
@@ -213,6 +210,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 		}
 	})
+	if delivery.err != nil {
+		return nil, types.NewDownstreamWriteError(delivery.err)
+	}
 	if streamErr != nil {
 		return nil, streamErr
 	}
@@ -242,49 +242,63 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	return usage, nil
 }
 
-func responsesStreamEventError(streamResponse *dto.ResponsesStreamResponse, rawData string) *types.NewAPIError {
-	eventType := strings.ToLower(strings.TrimSpace(streamResponse.Type))
-	if eventType != "error" && eventType != "response.error" && eventType != "response.failed" &&
-		streamResponse.Error == nil && (streamResponse.Response == nil || streamResponse.Response.Error == nil) {
+// The SSE header is a fallback, never an override of a JSON type (including
+// explicit empty or null). No other protocol consumes the scanner's event name.
+func inferResponsesTerminalEvent(eventName string, event *dto.ResponsesStreamResponse, data string) string {
+	if event.Type != "" || !types.IsResponsesTerminalEvent(eventName) {
+		return ""
+	}
+	var header struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if common.UnmarshalJsonStr(data, &header) == nil && header.Type == nil && strings.HasPrefix(strings.TrimSpace(data), "{") {
+		return eventName
+	}
+	return ""
+}
+
+func responsesStreamEventError(streamResponse *dto.ResponsesStreamResponse, rawData ...string) *types.NewAPIError {
+	if streamResponse == nil {
 		return nil
 	}
-
-	// Prefer response.error, then error. Decode only the error frame again
-	// so numeric provider codes do not get rounded through float64.
-	body := []byte(rawData)
-	var envelope struct {
-		Response struct {
-			Error any `json:"error"`
-		} `json:"response"`
-		Error any `json:"error"`
+	var openAIError *types.OpenAIError
+	if streamResponse.Response != nil {
+		openAIError = streamResponse.Response.GetOpenAIError()
 	}
-	if common.UnmarshalUseNumber(body, &envelope) == nil {
-		for _, field := range []any{envelope.Response.Error, envelope.Error} {
-			if providerError := dto.GetOpenAIError(field); providerError != nil &&
-				(providerError.Type != "" || providerError.Message != "" || responsesStreamErrorHasCode(providerError.Code)) {
-				return types.WithOpenAIError(*providerError, responsesStreamErrorStatus(providerError))
-			}
+	eventType := strings.ToLower(strings.TrimSpace(streamResponse.Type))
+	if !types.IsResponsesTerminalEvent(eventType) && streamResponse.Error == nil && openAIError == nil {
+		return nil
+	}
+	if !responsesStreamErrorHasDetails(openAIError) {
+		openAIError = dto.GetOpenAIError(streamResponse.Error)
+	}
+	// Responses errors can carry code and message directly on the event.
+	if !responsesStreamErrorHasDetails(openAIError) && len(rawData) > 0 {
+		var direct types.OpenAIError
+		if common.UnmarshalUseNumber(common.StringToByteSlice(rawData[0]), &direct) == nil && (direct.Message != "" || responsesStreamErrorHasCode(direct.Code)) {
+			openAIError = &direct
 		}
 	}
-	// Only classify flat fields once the frame is known to be an error.
-	// A JSON type such as response.failed names the event, not an error detail.
-	var direct types.OpenAIError
-	if common.UnmarshalUseNumber(body, &direct) == nil && (direct.Message != "" || responsesStreamErrorHasCode(direct.Code)) {
-		return types.WithOpenAIError(direct, responsesStreamErrorStatus(&direct))
+	if !responsesStreamErrorHasDetails(openAIError) {
+		return types.NewOpenAIError(
+			fmt.Errorf("upstream Responses stream returned %s", streamResponse.Type),
+			types.ErrorCodeBadResponse,
+			http.StatusBadGateway,
+		)
 	}
-	return types.NewOpenAIError(
-		fmt.Errorf("upstream Responses stream returned %s", streamResponse.Type),
-		types.ErrorCodeBadResponse,
-		http.StatusBadGateway,
-	)
+	return types.WithOpenAIError(*openAIError, responsesStreamErrorStatus(openAIError))
+}
+
+func responsesStreamErrorHasDetails(err *types.OpenAIError) bool {
+	return err != nil && (err.Type != "" || err.Message != "" || responsesStreamErrorHasCode(err.Code))
 }
 
 func responsesStreamErrorHasCode(code any) bool {
 	switch value := code.(type) {
-	case string:
-		return strings.TrimSpace(value) != ""
-	case float64, json.Number:
+	case json.Number:
 		return true
+	case string:
+		return value != ""
 	default:
 		return false
 	}
@@ -298,7 +312,7 @@ func responsesStreamErrorStatus(openAIError *types.OpenAIError) int {
 	errorCode := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", openAIError.Code)))
 	if code, ok := openAIError.Code.(json.Number); ok {
 		if numeric, err := code.Float64(); err == nil && numeric == http.StatusTooManyRequests {
-			// Keep the original numeric spelling in the error, not the status mapping.
+			// Interpret a numeric 429 as before without changing its wire form.
 			errorCode = "429"
 		}
 	}

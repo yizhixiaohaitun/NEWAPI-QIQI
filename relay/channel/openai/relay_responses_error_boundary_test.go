@@ -21,7 +21,7 @@ func TestOaiResponsesStreamHandlerPreservesExplicitErrorDetails(t *testing.T) {
 		status                     int
 	}{
 		{"sse_header_only", "event: error\n: comment\ndata: {\"code\":\"rate_limit_exceeded\",\"message\":\"provider says wait\"}\n\n", "rate_limit_exceeded", "provider says wait", http.StatusTooManyRequests},
-		{"sse_header_provider_type_and_numeric_code", "event: response.error\r\ndata: {\"type\":\"rate_limit_error\",\"code\":429}\r\n\r\n", "429", "", http.StatusTooManyRequests},
+		{"sse_header_with_nested_provider_type_and_numeric_code", "event: response.error\r\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"code\":429}}\r\n\r\n", "429", "", http.StatusTooManyRequests},
 		{"sse_header_code_only", "event: response.failed\ndata: {\"code\":\"context_length_exceeded\"}\n\n", "context_length_exceeded", "", http.StatusBadRequest},
 		{"nested_code_only", `data: {"type":"response.failed","response":{"error":{"code":"context_window_exceeded"}},"error":{"message":"wrapper failed"}}` + "\n", "context_window_exceeded", "", http.StatusBadRequest},
 		{"empty_nested_error_does_not_mask_code", `data: {"type":"response.error","response":{"error":{}},"error":{"code":"rate_limit_exceeded"}}` + "\n", "rate_limit_exceeded", "", http.StatusTooManyRequests},
@@ -47,10 +47,11 @@ func TestOaiResponsesStreamHandlerPreservesExplicitErrorDetails(t *testing.T) {
 func TestOaiResponsesStreamHandlerDoesNotInferErrorOrEmptyOutputFromNotice(t *testing.T) {
 	const notice = `data: {"code":"rate_limit_exceeded","message":"ordinary provider notice"}` + "\n"
 	for name, prelude := range map[string]string{
-		"non_terminal_header": "event: response.in_progress\n",
-		"orphan_header":       "event: error\n\n",
-		"single_use_header":   "event: error\ndata: {\"type\":\"response.in_progress\"}\n",
-		"empty_data_line":     "event: error\ndata:\n",
+		"non_terminal_header":       "event: response.in_progress\n",
+		"orphan_header":             "event: error\n\n",
+		"single_use_header":         "event: error\ndata: {\"type\":\"response.in_progress\"}\n",
+		"empty_data_line":           "event: error\ndata:\n",
+		"conflicting_provider_type": "event: response.error\ndata: {\"type\":\"rate_limit_error\",\"code\":429}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			enableResponsesStreamRetryForTest(t)
