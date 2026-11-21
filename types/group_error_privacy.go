@@ -116,8 +116,17 @@ func (e *NewAPIError) CopyWithPublicMessage(message string) *NewAPIError {
 // SanitizeGroupErrorStreamData only rewrites structured error envelopes. A
 // normal completion containing the same words remains byte-for-byte unchanged.
 func SanitizeGroupErrorStreamData(data string) (string, bool) {
+	return SanitizeGroupErrorStreamEventData("", data)
+}
+
+// SanitizeGroupErrorStreamEventData also recognizes a terminal Responses event
+// whose name is present only in the SSE header, without rewriting ordinary data.
+func SanitizeGroupErrorStreamEventData(eventName, data string) (string, bool) {
 	var envelope map[string]any
-	if err := common.Unmarshal([]byte(data), &envelope); err != nil || !isErrorEnvelope(envelope) {
+	if err := common.Unmarshal([]byte(data), &envelope); err != nil || envelope == nil {
+		return data, false
+	}
+	if !isErrorEnvelope(envelope) && !isTerminalErrorEvent(eventName) {
 		return data, false
 	}
 
@@ -133,6 +142,9 @@ func SanitizeGroupErrorStreamData(data string) (string, bool) {
 	}
 
 	envelope = rebuildPublicErrorEnvelope(envelope, kind)
+	if envelope["type"] == nil && isTerminalErrorEvent(eventName) {
+		envelope["type"] = eventName
+	}
 	encoded, err := common.Marshal(envelope)
 	if err != nil {
 		return data, false
@@ -145,12 +157,19 @@ func isErrorEnvelope(envelope map[string]any) bool {
 		return true
 	}
 	eventType, _ := envelope["type"].(string)
-	switch strings.ToLower(strings.TrimSpace(eventType)) {
-	case "error", "response.error", "response.failed":
+	if isTerminalErrorEvent(eventType) {
 		return true
 	}
 	if response, ok := envelope["response"].(map[string]any); ok {
 		return response["error"] != nil
+	}
+	return false
+}
+
+func isTerminalErrorEvent(eventType string) bool {
+	switch strings.ToLower(strings.TrimSpace(eventType)) {
+	case "error", "response.error", "response.failed":
+		return true
 	}
 	return false
 }

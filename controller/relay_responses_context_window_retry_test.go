@@ -54,10 +54,38 @@ func TestRelayHTTPResponsesSafetyBlockRetry(t *testing.T) {
 	runRelayHTTPResponsesEarlyErrorRetry(t, "This request was blocked by our safety systems. Reason: Potentially unintended activity.", "invalid_request_error", "safety_block", http.StatusBadRequest)
 }
 
-func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType, errorCode string, errorStatus int) {
+func TestRelayHTTPResponsesSSEErrorBoundary(t *testing.T) {
+	runRelayHTTPResponsesEarlyErrorRetry(t, "provider says wait", "rate_limit_error", "rate_limit_exceeded", http.StatusTooManyRequests,
+		"error_header_only", "code_only_budget_exhausted", "commit_write_failed")
+}
+
+const responsesTestCommitPrefix = "event: response."
+const responsesTestCommitError = "simulated partial downstream write"
+
+type responsesFailBufferedCommitWriter struct {
+	gin.ResponseWriter
+}
+
+func (w *responsesFailBufferedCommitWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), `"id":"attempt-A"`) {
+		// Send real bytes through Gin, then fail this buffered write without
+		// also canceling the request (which independently prevents retry).
+		n, err := w.ResponseWriter.Write(p[:len(responsesTestCommitPrefix)])
+		if err != nil {
+			return n, err
+		}
+		return n, fmt.Errorf(responsesTestCommitError)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType, errorCode string, errorStatus int, scenarios ...string) {
 	t.Helper()
 	service.InitTokenEncoders()
-	for _, scenario := range []string{"before_output", "after_output", "after_tool", "after_reasoning", "after_refusal", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "repeated_error", "partial_tool_moderation_error", "unmatched_error", "budget_exhausted"} {
+	if len(scenarios) == 0 {
+		scenarios = []string{"before_output", "after_output", "after_tool", "after_reasoning", "after_refusal", "empty_delta_done", "empty_completed", "empty_eof", "malformed", "flat_error", "response_error", "response_failed", "repeated_error", "partial_tool_moderation_error", "unmatched_error", "budget_exhausted"}
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			oldMode := gin.Mode()
 			gin.SetMode(gin.TestMode)
@@ -97,6 +125,10 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 			operation_setting.GetGeneralSetting().PingIntervalEnabled = false
 			operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 429, End: 429}}
 			operation_setting.AutomaticRetryKeywordsFromString("") // Stream failures must not depend on configured error text.
+			if scenario == "commit_write_failed" {
+				common.RetryTimes = 1
+				operation_setting.AutomaticRetryKeywordsFromString(responsesTestCommitError)
+			}
 			qiqi.ResponsesStreamErrorRetryEnabled = true
 			qiqi.ResponsesStreamErrorRetryTimes = 1
 			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"context-window-http":1}`))
@@ -124,6 +156,15 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 							_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
 						}
 						switch scenario {
+						case "error_header_only":
+							_, _ = fmt.Fprintf(w, "event: error\ndata: {\"code\":%q,\"message\":%q}\n\n", errorCode, errorMessage)
+							return
+						case "code_only_budget_exhausted":
+							_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":%q}}}\n\n", errorCode)
+							return
+						case "commit_write_failed":
+							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"primary-output\"}\n\n")
+							return
 						case "after_tool":
 							_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"call_1\",\"arguments\":\"{}\"}}\n\n")
 						case "after_reasoning":
@@ -174,7 +215,7 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 					w.(http.Flusher).Flush()
 				}))
 			}
-			a, b := upstream("A", true), upstream("B", scenario == "budget_exhausted")
+			a, b := upstream("A", true), upstream("B", scenario == "budget_exhausted" || scenario == "code_only_budget_exhausted")
 			defer a.Close()
 			defer b.Close()
 			baseA, baseB := a.URL, b.URL
@@ -201,6 +242,9 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 				common.SetContextKey(c, common.RequestIdKey, "context-window-http")
 				c.Next()
 			}, middleware.Distribute(), func(c *gin.Context) {
+				if scenario == "commit_write_failed" {
+					c.Writer = &responsesFailBufferedCommitWriter{ResponseWriter: c.Writer}
+				}
 				defer func() { finished <- append([]string(nil), c.GetStringSlice("use_channel")...) }()
 				Relay(c, types.RelayFormatOpenAIResponses)
 			})
@@ -227,6 +271,13 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 			for _, actual := range actualBodies {
 				assert.JSONEq(t, requestBody, actual, "failover must preserve the original input")
 			}
+			if scenario == "commit_write_failed" {
+				assert.Equal(t, http.StatusOK, response.StatusCode)
+				assert.Equal(t, responsesTestCommitPrefix, body, "do not append another response after partial delivery")
+				assert.Equal(t, []string{"A"}, actualCalls)
+				assert.Equal(t, []string{"893"}, used)
+				return
+			}
 			if scenario == "after_output" || scenario == "after_tool" || scenario == "after_reasoning" || scenario == "after_refusal" {
 				assert.Equal(t, http.StatusOK, response.StatusCode, body)
 				assert.Equal(t, []string{"A"}, actualCalls)
@@ -248,6 +299,12 @@ func runRelayHTTPResponsesEarlyErrorRetry(t *testing.T, errorMessage, errorType,
 			assert.Equal(t, []string{"A", "B"}, actualCalls)
 			assert.Equal(t, []string{"893", "894"}, used)
 			assert.NotContains(t, body, "attempt-A", "failed attempt's buffered prelude must not leak")
+			if scenario == "code_only_budget_exhausted" {
+				assert.Equal(t, errorStatus, response.StatusCode, body)
+				assert.Contains(t, body, fmt.Sprintf(`"code":%q`, errorCode))
+				assert.NotContains(t, body, "hello")
+				return
+			}
 			if scenario == "partial_tool_moderation_error" {
 				assert.NotContains(t, body, "partial_args")
 				assert.NotContains(t, body, "failed_response")

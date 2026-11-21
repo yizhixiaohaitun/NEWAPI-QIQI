@@ -66,7 +66,11 @@ func ResetEventStreamHeaders(c *gin.Context) {
 }
 
 func sanitizePublicStreamData(c *gin.Context, data string) string {
-	sanitized, changed := types.SanitizeGroupErrorStreamData(data)
+	return sanitizePublicStreamEventData(c, "", data)
+}
+
+func sanitizePublicStreamEventData(c *gin.Context, eventName, data string) string {
+	sanitized, changed := types.SanitizeGroupErrorStreamEventData(eventName, data)
 	if changed {
 		logger.LogError(c, "upstream stream group error: "+common.LocalLogPreview(data))
 		data = sanitized
@@ -109,7 +113,7 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 	}
 
 	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s", sanitizePublicStreamData(c, data))})
+	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s", sanitizePublicStreamEventData(c, resp.Type, data))})
 	return FlushWriter(c)
 }
 

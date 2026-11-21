@@ -108,6 +108,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
+		// A compatible upstream may put the terminal kind on the SSE header
+		// and send a flat error object as data. Do not let a contradictory
+		// header replace a normal Responses event carrying actual output.
+		kind := strings.ToLower(strings.TrimSpace(streamResponse.Type))
+		if !strings.HasPrefix(kind, "response.") && kind != "error" && kind != "ping" && kind != "keepalive" {
+			switch header := strings.ToLower(strings.TrimSpace(sr.EventName())); header {
+			case "error", "response.error", "response.failed":
+				streamResponse.Type = header
+			}
+		}
 		bufferPartial := retryWriter != nil && !retryWriter.committed && partialFunctionCalls.bufferEvent(data)
 		moderationFrame := streamDataContainsModerationMetadata(data) && !bufferPartial
 		if moderationFrame {
@@ -133,21 +143,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			info.StreamStatus.RecordUpstreamError(upstreamStreamErr)
 			if !retryEnabled {
 				recordResponsesStreamRetryRecommendation(c)
-				if !moderationFrame {
-					sendResponsesStreamData(c, info, streamResponse, data)
-				}
-				return
-			}
-			if retryWriter != nil && !retryWriter.committed {
+			} else if retryWriter != nil && !retryWriter.committed {
 				streamErr = upstreamStreamErr
 				markResponsesStreamErrorBeforeCommit(c, info)
 				sr.Stop(streamErr)
 				return
 			}
-			sr.Error(upstreamStreamErr)
 			if !moderationFrame {
 				sendResponsesStreamData(c, info, streamResponse, data)
 			}
+			// The provider already ended the stream. Keep committed output and
+			// its usage on this connection instead of replaying or waiting for EOF.
+			sr.Stop(upstreamStreamErr)
 			return
 		}
 
@@ -158,7 +165,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			info.ReceivedResponseCount = received
 			info.SetFirstResponseTime()
 			if err := retryWriter.Commit(); err != nil {
-				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+				// Commit can fail after a partial downstream write. This is a local
+				// delivery failure, not an upstream error that can be replayed.
+				streamErr = types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 				sr.Stop(streamErr)
 				return
 			}
@@ -233,38 +242,52 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	return usage, nil
 }
 
-func responsesStreamEventError(streamResponse *dto.ResponsesStreamResponse, rawData ...string) *types.NewAPIError {
-	if streamResponse == nil {
-		return nil
-	}
+func responsesStreamEventError(streamResponse *dto.ResponsesStreamResponse, rawData string) *types.NewAPIError {
 	eventType := strings.ToLower(strings.TrimSpace(streamResponse.Type))
-	if eventType != "error" && eventType != "response.error" && eventType != "response.failed" && streamResponse.Error == nil && (streamResponse.Response == nil || streamResponse.Response.GetOpenAIError() == nil) {
+	if eventType != "error" && eventType != "response.error" && eventType != "response.failed" &&
+		streamResponse.Error == nil && (streamResponse.Response == nil || streamResponse.Response.Error == nil) {
 		return nil
 	}
 
-	var openAIError *types.OpenAIError
-	if streamResponse.Response != nil {
-		openAIError = streamResponse.Response.GetOpenAIError()
+	// Prefer response.error, then error. Decode only the error frame again
+	// so numeric provider codes do not get rounded through float64.
+	body := []byte(rawData)
+	var envelope struct {
+		Response struct {
+			Error any `json:"error"`
+		} `json:"response"`
+		Error any `json:"error"`
 	}
-	if openAIError == nil {
-		openAIError = dto.GetOpenAIError(streamResponse.Error)
-	}
-	// Responses error events also carry code/message directly on the event.
-	// Keep that original error instead of replacing it with a generic message.
-	if (openAIError == nil || (openAIError.Type == "" && openAIError.Message == "")) && len(rawData) > 0 {
-		var direct types.OpenAIError
-		if common.UnmarshalJsonStr(rawData[0], &direct) == nil && direct.Message != "" {
-			openAIError = &direct
+	if common.UnmarshalUseNumber(body, &envelope) == nil {
+		for _, field := range []any{envelope.Response.Error, envelope.Error} {
+			if providerError := dto.GetOpenAIError(field); providerError != nil &&
+				(providerError.Type != "" || providerError.Message != "" || responsesStreamErrorHasCode(providerError.Code)) {
+				return types.WithOpenAIError(*providerError, responsesStreamErrorStatus(providerError))
+			}
 		}
 	}
-	if openAIError == nil || (openAIError.Type == "" && openAIError.Message == "") {
-		return types.NewOpenAIError(
-			fmt.Errorf("upstream Responses stream returned %s", streamResponse.Type),
-			types.ErrorCodeBadResponse,
-			http.StatusBadGateway,
-		)
+	// Only classify flat fields once the frame is known to be an error.
+	// A JSON type such as response.failed names the event, not an error detail.
+	var direct types.OpenAIError
+	if common.UnmarshalUseNumber(body, &direct) == nil && (direct.Message != "" || responsesStreamErrorHasCode(direct.Code)) {
+		return types.WithOpenAIError(direct, responsesStreamErrorStatus(&direct))
 	}
-	return types.WithOpenAIError(*openAIError, responsesStreamErrorStatus(openAIError))
+	return types.NewOpenAIError(
+		fmt.Errorf("upstream Responses stream returned %s", streamResponse.Type),
+		types.ErrorCodeBadResponse,
+		http.StatusBadGateway,
+	)
+}
+
+func responsesStreamErrorHasCode(code any) bool {
+	switch value := code.(type) {
+	case string:
+		return strings.TrimSpace(value) != ""
+	case float64, json.Number:
+		return true
+	default:
+		return false
+	}
 }
 
 func responsesStreamErrorStatus(openAIError *types.OpenAIError) int {
@@ -273,6 +296,12 @@ func responsesStreamErrorStatus(openAIError *types.OpenAIError) int {
 	}
 	errorType := strings.ToLower(strings.TrimSpace(openAIError.Type))
 	errorCode := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", openAIError.Code)))
+	if code, ok := openAIError.Code.(json.Number); ok {
+		if numeric, err := code.Float64(); err == nil && numeric == http.StatusTooManyRequests {
+			// Keep the original numeric spelling in the error, not the status mapping.
+			errorCode = "429"
+		}
+	}
 	switch {
 	case errorType == "too_many_requests", errorType == "rate_limit_error", errorType == "rate_limit_exceeded",
 		errorCode == "rate_limit_exceeded", errorCode == "429",
