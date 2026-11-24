@@ -129,7 +129,12 @@ type RelayInfo struct {
 	FirstByteWatch           *FirstByteWatch
 	// ClaimStreamOutput is set only for isolated stream race attempts. The
 	// adapter calls it before writing its first effective protocol frame.
-	ClaimStreamOutput func() bool
+	ClaimStreamOutput            func() bool
+	EffectiveStreamOutputClaimed bool
+	// ClaudeEmptyStreamReplaySafe is checked against the actual outbound request.
+	ClaudeEmptyStreamReplaySafe bool
+	// RequireClaudeEmptyReplaySafe limits all retries after an empty completion.
+	RequireClaudeEmptyReplaySafe bool
 	// DeferStreamSettlement hands settlement to the request controller, which
 	// runs it once with the winning RelayInfo and original billing session.
 	DeferStreamSettlement func(func(*RelayInfo))

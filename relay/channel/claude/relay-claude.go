@@ -147,15 +147,159 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 	return relayconvert.FormatClaudeResponseInfo(claudeResponse, oaiResponse, claudeInfo)
 }
 
+func claudeStreamStillPrivate(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if c.Writer.Written() || info.EffectiveStreamOutputClaimed || c.GetBool("upstream_moderation_committed") {
+		return false
+	}
+	if writer := helper.GetBufferedStreamWriter(c); writer != nil {
+		return !writer.Committed() && !writer.ResponseWriter.Written()
+	}
+	return info.ClaimStreamOutput != nil
+}
+
+func claudeEmptyStreamError() *types.NewAPIError {
+	return types.NewErrorWithStatusCode(relaycommon.ErrClaudeStreamEndedWithoutOutput, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+}
+
+// claimClaudeStreamFrame commits both layers when a race also owns the writer.
+// Committing the inner first-output buffer alone does not choose a winner.
+func claimClaudeStreamFrame(c *gin.Context, info *relaycommon.RelayInfo, unsafe bool) *types.NewAPIError {
+	if unsafe {
+		c.Set("upstream_moderation_committed", true)
+	}
+	if info.ClaimStreamOutput != nil && !info.EffectiveStreamOutputClaimed {
+		if !info.ClaimStreamOutput() {
+			return types.NewError(relaycommon.ErrStreamRaceLost, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+		}
+		// Claude's scanner already records the first upstream frame time.
+		info.EffectiveStreamOutputClaimed = true
+	}
+	if err := helper.CommitBufferedStream(c); err != nil {
+		return types.NewDownstreamWriteError(err)
+	}
+	return nil
+}
+
+// A provider can report hosted-tool work inside usage without emitting a tool
+// block. Unknown counter shapes are protected too; an all-zero record is not work.
+func claudeFrameHasProtectedSignal(value any) bool {
+	switch node := value.(type) {
+	case map[string]any:
+		for key, child := range node {
+			switch key {
+			case "safeguards", "safeguard_results", "prompt_filter_results", "content_filter_results", "safety_ratings":
+				return true
+			case "stop_details":
+				if child != nil {
+					return true
+				}
+			case "server_tool_use":
+				if child == nil {
+					continue
+				}
+				counters, ok := child.(map[string]any)
+				if !ok {
+					return true
+				}
+				for _, count := range counters {
+					if n, ok := count.(float64); !ok || n != 0 {
+						return true
+					}
+				}
+			}
+			if claudeFrameHasProtectedSignal(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range node {
+			if claudeFrameHasProtectedSignal(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func claudeStreamFrameUnsafe(response *dto.ClaudeResponse, data string) bool {
+	var raw any
+	if response == nil || common.UnmarshalJsonStr(data, &raw) != nil || claudeFrameHasProtectedSignal(raw) {
+		return true
+	}
+	for _, block := range []*dto.ClaudeMediaMessage{response.ContentBlock, response.Delta} {
+		if block != nil && (block.Type == "server_tool_use" || block.Type == "tool_use") && (block.Id == "" || block.Name == "") {
+			// An incomplete tool frame doesn't prove that no tool started.
+			return true
+		}
+	}
+	switch response.Type {
+	case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "ping", "error":
+		return false
+	default:
+		return true
+	}
+}
+
+func preserveClaudeStreamError(c *gin.Context, info *relaycommon.RelayInfo, response dto.ClaudeResponse, data string) {
+	if !info.EffectiveStreamOutputClaimed &&
+		!c.GetBool("upstream_moderation_committed") && (!info.ClaudeEmptyStreamReplaySafe || !c.Writer.Written()) {
+		return
+	}
+	if err := helper.CommitBufferedStream(c); err != nil {
+		return
+	}
+	c.Set("upstream_moderation_committed", true)
+	if info.RelayFormat == types.RelayFormatClaude {
+		helper.ClaudeChunkData(c, response, data)
+	}
+}
+
 func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
+	managedStream := info.ClaudeEmptyStreamReplaySafe || info.ClaimStreamOutput != nil
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
 	if err != nil {
 		common.SysLog("error unmarshalling stream response: " + err.Error())
+		if managedStream {
+			return types.NewError(err, types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry())
+		}
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	unsafeFrame := managedStream && claudeStreamFrameUnsafe(&claudeResponse, data)
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
-		return types.WithClaudeError(*claudeError, types.ClaudeErrorStatus(claudeError.Type))
+		status := types.ClaudeErrorStatus(claudeError.Type)
+		// Keep existing provider errors on the usual error path before commit.
+		// An error carrying audit data must stay visible.
+		if !managedStream || !unsafeFrame && claudeStreamStillPrivate(c, info) {
+			// Buffering is only for local empty completions. Once a provider
+			// sends its own error, don't discard a serial preamble that the old
+			// path would have sent or let signature recovery replay that stream.
+			if writer := helper.GetBufferedStreamWriter(c); writer != nil && !writer.Committed() && writer.Size() > 0 {
+				if err := writer.Commit(); err != nil {
+					return types.NewDownstreamWriteError(err)
+				}
+				return types.WithClaudeError(*claudeError, status, types.ErrOptionWithSkipRetry())
+			}
+			return types.WithClaudeError(*claudeError, status)
+		}
+		if unsafeFrame && managedStream {
+			if claimErr := claimClaudeStreamFrame(c, info, true); claimErr != nil {
+				return claimErr
+			}
+		}
+		preserveClaudeStreamError(c, info, claudeResponse, data)
+		return types.WithClaudeError(*claudeError, status, types.ErrOptionWithSkipRetry())
+	}
+	if managedStream && claudeResponse.Type == "error" && !unsafeFrame && claudeStreamStillPrivate(c, info) {
+		return types.NewErrorWithStatusCode(errors.New("invalid upstream stream error frame"), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+	}
+	switch {
+	case managedStream && (unsafeFrame || claudeStreamHasOutput(&claudeResponse) || claudeStreamHasHiddenThinkingProgress(&claudeResponse, data)):
+		if !info.EffectiveStreamOutputClaimed || unsafeFrame {
+			if claimErr := claimClaudeStreamFrame(c, info, unsafeFrame); claimErr != nil {
+				return claimErr
+			}
+		}
 	}
 	if claudeResponse.StopReason != "" {
 		maybeMarkClaudeRefusal(c, claudeResponse.StopReason)
@@ -163,17 +307,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason)
 	}
-	if info.ClaimStreamOutput != nil && !c.Writer.Written() {
-		switch {
-		case claudeResponse.Type == "error":
-			return types.NewErrorWithStatusCode(errors.New("invalid upstream stream error frame"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
-		case claudeStreamHasOutput(&claudeResponse):
-			if !info.ClaimStreamOutput() {
-				return types.NewError(relaycommon.ErrStreamRaceLost, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
-			}
-		case claudeResponse.Type == "message_stop":
-			return types.NewErrorWithStatusCode(errors.New("upstream stream ended before effective output"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	if managedStream && claudeResponse.Type == "message_stop" && claudeStreamStillPrivate(c, info) {
+		if info.ClaudeEmptyStreamReplaySafe {
+			return claudeEmptyStreamError()
 		}
+		return types.NewErrorWithStatusCode(errors.New(relaycommon.ErrClaudeStreamEndedWithoutOutput.Error()), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
@@ -227,8 +365,28 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 // Usage, structural frames and signatures alone cannot win. Preserve refusal
 // and new block/delta types conservatively rather than silently replaying them.
 func claudeStreamHasOutput(event *dto.ClaudeResponse) bool {
-	if event.StopDetails != nil || event.StopReason == "refusal" || (event.Delta != nil && event.Delta.StopReason != nil && *event.Delta.StopReason == "refusal") {
+	if event.Completion != "" || len(event.Content) != 0 || event.StopDetails != nil || meaningfulClaudeStop(event.StopReason) {
 		return true
+	}
+	for _, part := range []*dto.ClaudeMediaMessage{event.Delta, event.Message} {
+		if part != nil && part.StopReason != nil && meaningfulClaudeStop(*part.StopReason) {
+			return true
+		}
+	}
+	if event.Message != nil {
+		switch content := event.Message.Content.(type) {
+		case nil:
+		case []any:
+			if len(content) != 0 {
+				return true
+			}
+		case string:
+			if content != "" {
+				return true
+			}
+		default:
+			return true
+		}
 	}
 	var block *dto.ClaudeMediaMessage
 	switch event.Type {
@@ -255,6 +413,30 @@ func claudeStreamHasOutput(event *dto.ClaudeResponse) bool {
 		return false
 	default:
 		return block.Type != ""
+	}
+}
+
+func claudeStreamHasHiddenThinkingProgress(event *dto.ClaudeResponse, data string) bool {
+	if event.Type != "content_block_delta" || event.Delta == nil || event.Delta.Type != "thinking_delta" {
+		return false
+	}
+	// A provider can report token progress with thinking.display=omitted.
+	// Do not mistake that for a run which generated nothing.
+	var progress struct {
+		Delta struct {
+			EstimatedTokens int64 `json:"estimated_tokens"`
+		} `json:"delta"`
+	}
+	return common.UnmarshalJsonStr(data, &progress) == nil && progress.Delta.EstimatedTokens > 0
+}
+
+func meaningfulClaudeStop(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "", "end_turn":
+		return false
+	default:
+		// Preserve explicit length/stop boundaries, refusal, tools and new reasons.
+		return true
 	}
 }
 
@@ -301,6 +483,19 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 }
 
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
+	if info.ClaudeEmptyStreamReplaySafe && info.ClaimStreamOutput == nil && !c.Writer.Written() {
+		originalWriter := c.Writer
+		bufferedWriter := helper.NewBufferedStreamWriter(originalWriter)
+		c.Writer = bufferedWriter
+		defer func() {
+			if !bufferedWriter.Committed() {
+				bufferedWriter.Discard()
+				helper.ResetEventStreamHeaders(c)
+			}
+			c.Writer = originalWriter
+		}()
+	}
+
 	claudeInfo := &ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
 		Created:      common.GetTimestamp(),
@@ -323,6 +518,21 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	// 让上层 shouldRetry/换渠道逻辑接管。
 	if emptyErr := helper.StreamAbnormalEmptyError(c, info); emptyErr != nil {
 		return nil, emptyErr
+	}
+	if info.ClaudeEmptyStreamReplaySafe && claudeStreamStillPrivate(c, info) {
+		if info.UpstreamContext != nil && info.UpstreamContext.Err() != nil {
+			return nil, types.NewErrorWithStatusCode(info.UpstreamContext.Err(), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		// Only a clean EOF after actual (non-effective) protocol frames is
+		// equivalent to an empty message_stop. A zero-data transport loss
+		// already took the non-retryable path above.
+		if info.ReceivedResponseCount > 0 && info.StreamStatus != nil &&
+			info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF && !info.StreamStatus.HasErrors() {
+			return nil, claudeEmptyStreamError()
+		}
+	}
+	if err := helper.CommitBufferedStream(c); err != nil {
+		return nil, types.NewDownstreamWriteError(err)
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

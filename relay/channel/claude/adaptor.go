@@ -123,6 +123,13 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+	if info.ClaudeEmptyStreamReplaySafe {
+		// Do not let a gateway heartbeat commit the stream before the adapter can
+		// distinguish a useful response from an empty completion.
+		previous := info.DeferStreamHeadersUntilResponse
+		info.DeferStreamHeadersUntilResponse = true
+		defer func() { info.DeferStreamHeadersUntilResponse = previous }()
+	}
 	return channel.DoApiRequest(a, c, info, requestBody)
 }
 

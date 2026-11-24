@@ -222,14 +222,31 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.AdaptiveTransportDispatched = false
 		c.Set("upstream_first_byte_timeout", false)
 		c.Set("upstream_stream_error_before_commit", false)
+		previousError := newAPIError
+		// Selection copies the visited set. A candidate skipped before dispatch
+		// must not consume an auto group or another retry slot.
+		visitedGroups, _ := common.GetContextKey(c, constant.ContextKeyAutoGroupVisited)
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
-			newAPIError = channelErr
+			if relayInfo.RequireClaudeEmptyReplaySafe && channelErr.GetErrorCode() == types.ErrorCodeChannelNoAvailableKey {
+				if id := common.GetContextKeyInt(c, constant.ContextKeyChannelId); id > 0 {
+					common.SetContextKey(c, constant.ContextKeyAutoGroupVisited, visitedGroups)
+					service.MarkChannelFailed(c, id)
+					continue
+				}
+			}
+			// If no replacement can be selected, keep the last real empty-stream
+			// response rather than replacing its mapped status with a local 500.
+			if !errors.Is(newAPIError, relaycommon.ErrClaudeStreamEndedWithoutOutput) || channelErr.GetErrorCode() != types.ErrorCodeGetChannelFailed {
+				newAPIError = channelErr
+			}
 			break
 		}
 
-		addUsedChannel(c, channel.Id)
+		if !relayInfo.RequireClaudeEmptyReplaySafe {
+			addUsedChannel(c, channel.Id)
+		}
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
@@ -257,6 +274,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		var upstreamContextErr error
 		var firstByteTimedOut bool
+		var settleClaudeReplay func(*relaycommon.RelayInfo)
 		if attempt != nil {
 			channel, newAPIError = attempt.channel, attempt.err
 			upstreamContextErr = attempt.contextErr
@@ -269,7 +287,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			case types.RelayFormatOpenAIRealtime:
 				newAPIError = relay.WssHelper(c, relayInfo)
 			case types.RelayFormatClaude:
+				if relayInfo.RequireClaudeEmptyReplaySafe {
+					relayInfo.DeferStreamSettlement = func(settle func(*relaycommon.RelayInfo)) { settleClaudeReplay = settle }
+				}
 				newAPIError = relay.ClaudeHelper(c, relayInfo)
+				relayInfo.DeferStreamSettlement = nil
 			case types.RelayFormatGemini:
 				newAPIError = geminiRelayHandler(c, relayInfo)
 			default:
@@ -278,6 +300,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			upstreamContextErr = upstreamCtx.Err()
 			firstByteTimedOut = relayInfo.FirstByteWatch != nil && relayInfo.FirstByteWatch.Finish()
 			cancelUpstream()
+		}
+		if errors.Is(newAPIError, relaycommon.ErrClaudeEmptyReplayTargetUnsafe) {
+			common.SetContextKey(c, constant.ContextKeyAutoGroupVisited, visitedGroups)
+			service.MarkChannelFailed(c, channel.Id) // request-local, also for multi-key
+			c.Set(string(constant.ContextKeyUpstreamCancel), context.CancelFunc(nil))
+			newAPIError = previousError
+			continue
+		}
+		if relayInfo.RequireClaudeEmptyReplaySafe && relayInfo.AdaptiveTransportDispatched {
+			addUsedChannel(c, channel.Id)
 		}
 		if newAPIError.IsDownstreamWriteError() {
 			// The failure is local even if canceling the upstream woke a timer.
@@ -306,6 +338,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// A completed handler may finish billing after the client has read the
 		// response and closed its connection. Do not turn success into a 499.
 		if newAPIError == nil && !firstByteTimedOut {
+			if settleClaudeReplay != nil {
+				settleClaudeReplay(relayInfo)
+			}
 			relayInfo.LastError = nil
 			return
 		}
@@ -343,8 +378,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				markChannelFailedForRetry(c, backup)
 			}
 		}
-		if attempt != nil {
-			// Buffered frames from a failed lane were never sent downstream.
+		if errors.Is(newAPIError, relaycommon.ErrClaudeStreamEndedWithoutOutput) {
+			relayInfo.RequireClaudeEmptyReplaySafe = true
+		}
+		if attempt != nil || relayInfo.RequireClaudeEmptyReplaySafe {
+			// The failed attempt's preamble was never sent downstream. Its frame
+			// count must not affect the next upstream response.
 			relayInfo.ResetFirstResponseTime()
 		}
 		if !retryParam.IncreaseRetry() {
@@ -502,10 +541,15 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if openaiErr.GetErrorCode() == types.ErrorCodeStreamOutputTimeout {
 		return c != nil && c.Writer != nil && !c.Writer.Written()
 	}
+	claudeEmptyStream := errors.Is(openaiErr, relaycommon.ErrClaudeStreamEndedWithoutOutput)
+	if claudeEmptyStream && (c == nil || c.Writer == nil || c.Writer.Written() ||
+		operation_setting.IsAlwaysSkipRetryStatusCode(openaiErr.StatusCode)) {
+		return false
+	}
 	// A stream failure caught before any downstream output is safe to retry
 	// under the dedicated switch/budget, regardless of provider status/text.
-	// All cancellation, affinity, explicit-channel and budget stops above win.
-	if c != nil && c.GetBool("upstream_stream_error_before_commit") &&
+	// Claude empty completions instead obey the normal channel policy below.
+	if !claudeEmptyStream && c != nil && c.GetBool("upstream_stream_error_before_commit") &&
 		operation_setting.IsResponsesStreamErrorRetryEnabled() && c.Writer != nil && !c.Writer.Written() {
 		return true
 	}
@@ -527,10 +571,12 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if types.IsChannelError(openaiErr) {
 		return true
 	}
+	// Keep the bad-body protection for all other errors, including an upstream
+	// error that happens to use the same code or message as this local cause.
+	skipCode := !claudeEmptyStream && operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode())
 	// JSON policy overrides only ordinary error rules, never the dedicated
 	// timeout/stream/channel paths above or a response already sent downstream.
-	if c != nil && c.Writer != nil && !c.Writer.Written() &&
-		!operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) &&
+	if c != nil && c.Writer != nil && !c.Writer.Written() && !skipCode &&
 		!operation_setting.IsAlwaysSkipRetryStatusCode(openaiErr.StatusCode) {
 		if retry, matched := operation_setting.MatchChannelRetryPolicy(
 			common.GetContextKeyInt(c, constant.ContextKeyChannelId), openaiErr.StatusCode,
@@ -560,7 +606,7 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if code < 100 || code > 599 {
 		return true
 	}
-	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) {
+	if skipCode {
 		return false
 	}
 	return operation_setting.ShouldRetryByStatusCode(code)

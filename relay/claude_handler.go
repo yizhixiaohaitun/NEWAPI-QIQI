@@ -27,6 +27,12 @@ import (
 func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 
 	info.InitChannelMeta(c)
+	info.ClaudeEmptyStreamReplaySafe = false
+	checkEmptyStreamReplay := info.IsStream && info.RelayFormat == types.RelayFormatClaude &&
+		info.ChannelType == constant.ChannelTypeAnthropic && c.Request.URL.Path == "/v1/messages" && !info.PurityDetectionRequest
+	if info.RequireClaudeEmptyReplaySafe && !checkEmptyStreamReplay {
+		return rejectClaudeEmptyReplayTarget()
+	}
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
@@ -155,6 +161,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	if !rawPassThrough &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
+		if info.RequireClaudeEmptyReplaySafe {
+			return rejectClaudeEmptyReplayTarget()
+		}
 		result, convErr := service.ConvertRequest(c, info, types.RelayFormatOpenAI, request)
 		if convErr != nil {
 			return types.NewError(convErr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -181,6 +190,13 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 		info.UpstreamRequestBodySize = storage.Size()
+		// Avoid materializing a disk-backed or large pass-through body just to
+		// decide whether it can be retried. When in doubt do not replay it.
+		if checkEmptyStreamReplay && !storage.IsDisk() && storage.Size() <= 1<<20 {
+			if raw, readErr := storage.Bytes(); readErr == nil {
+				info.ClaudeEmptyStreamReplaySafe = canReplayEmptyClaudeStream(raw)
+			}
+		}
 		requestBody = common.ReaderOnly(storage)
 	} else {
 		convertedRequest, err := adaptor.ConvertClaudeRequest(c, info, request)
@@ -217,6 +233,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			outbound := gjson.ParseBytes(jsonData)
 			info.AdaptClaudeResponseFormat = !outbound.Get("diagnostics").Exists() && !outbound.Get("safeguards").Exists()
 		}
+		if checkEmptyStreamReplay {
+			info.ClaudeEmptyStreamReplaySafe = canReplayEmptyClaudeStream(jsonData)
+		}
 		if info.IsRequestCompatibilityEnabled() {
 			retrySource = bytes.Clone(jsonData)
 		}
@@ -231,6 +250,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		requestBody = body
 	}
 
+	if info.RequireClaudeEmptyReplaySafe && !info.ClaudeEmptyStreamReplaySafe {
+		return rejectClaudeEmptyReplayTarget()
+	}
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 	var usage any
 	toolThinkingRecovery := false
@@ -279,9 +301,13 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 		if info.ClaimStreamOutput == nil && signatureRejected && len(retrySource) > 0 && !c.Writer.Written() &&
 			c.Request.Context().Err() == nil && (info.UpstreamContext == nil || info.UpstreamContext.Err() == nil) {
-			if body, changed, toolRecovery := prepareClaudeSignatureRecovery(retrySource); changed && claimClaudeSignatureRetry(c, info.ChannelId) {
+			if body, changed, toolRecovery := prepareClaudeSignatureRecovery(retrySource); changed &&
+				(!info.RequireClaudeEmptyReplaySafe || canReplayEmptyClaudeStream(body)) && claimClaudeSignatureRetry(c, info.ChannelId) {
 				toolThinkingRecovery = toolRecovery
 				requestBody = bytes.NewReader(body)
+				if checkEmptyStreamReplay {
+					info.ClaudeEmptyStreamReplaySafe = canReplayEmptyClaudeStream(body)
+				}
 				info.UpstreamRequestBodySize = int64(len(body))
 				continue
 			}
@@ -296,4 +322,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	}
 	return nil
+}
+
+func rejectClaudeEmptyReplayTarget() *types.NewAPIError {
+	return types.NewError(relaycommon.ErrClaudeEmptyReplayTargetUnsafe, types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry())
 }

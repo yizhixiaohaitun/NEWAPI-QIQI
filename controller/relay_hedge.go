@@ -379,6 +379,12 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 	for _, attempt := range attempts[1:r.started] {
 		backups = append(backups, attempt.channel)
 		addUsedChannel(c, attempt.channel.Id)
+		if r.winner == 0 && errors.Is(result.err, relaycommon.ErrClaudeStreamEndedWithoutOutput) &&
+			(!attempt.info.ClaudeEmptyStreamReplaySafe || attempt.c.GetBool("upstream_moderation_committed")) {
+			// The primary's empty result cannot vouch for another lane's
+			// provider-side tools, unknown data or unpublished audit frames.
+			types.ErrOptionWithSkipRetry()(result.err)
+		}
 	}
 	if len(backups) != 0 {
 		addUsed := c.GetStringSlice("use_channel")

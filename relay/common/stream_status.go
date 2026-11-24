@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -8,6 +9,14 @@ import (
 
 	"github.com/QuantumNous/new-api/types"
 )
+
+// ErrClaudeStreamEndedWithoutOutput is set by the native adapter only for a
+// pre-commit empty completion. Keep the public error code and message stable.
+var ErrClaudeStreamEndedWithoutOutput = errors.New("upstream stream ended before effective output")
+
+// ErrClaudeEmptyReplayTargetUnsafe is local routing control. It proves the
+// candidate was rejected before any upstream call; never expose it to clients.
+var ErrClaudeEmptyReplayTargetUnsafe = errors.New("channel cannot safely replay this empty Claude stream")
 
 type StreamEndReason string
 
