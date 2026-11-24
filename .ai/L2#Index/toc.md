@@ -108,7 +108,7 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
 ### Relay 完成、断连和超时回归
 
 - `controller/relay_completion_context_http_test.go`：通过本地模拟上游覆盖响应写出后断连仍成功、上游执行中真实取消返回 499、请求总时限返回上游超时；成功场景检查未记录错误日志。
-- `controller/relay_first_byte_timeout_test.go`：覆盖首字节超时、重试及流式输出边界；固定关闭自动转换以匹配聊天模拟上游，测试结束恢复设置。
+- `controller/relay_first_byte_timeout_test.go`：覆盖首字节超时按预算重试、额度用尽及已提交的流不重放。`controller/relay_error_format.go#writeRelayHTTPError` 只在最终对客 HTTP 响应把 504 写成 498，错误体、站内重试和日志保留原值；回归 `controller/relay_http_error_test.go`。
 
 ### Relay 对外错误隐私边界
 
@@ -146,6 +146,8 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
 - `controller/relay.go`：初始并行阶段未提交时，普通可重试错误和单路有效输出等待超时可以在剩余预算内继续换渠道，排除该阶段已尝试的单 key 渠道；上游真实 HTTP 504、请求总超时、亲和及指定渠道仍沿用原有停止策略。已提交不重放。回归 `controller/relay_hedge_test.go`。
 
 - Claude 原生空流重试：`relay/claude_handler.go` 按实际出站请求排除服务端工具、有状态内容及无法安全检查的直通请求；`relay/channel/claude/relay-claude.go` 在安全前导仍未发给客户端时识别空 `message_stop`、仅结构帧后正常 EOF。确认的空流仍用原错误文案与 `bad_response_body`，但由 `controller/relay.go` 交给既有渠道规则和映射后的状态码判定。没有备选时返回原错误；零数据断流、已提交内容、审核与特殊终止、取消和预算停止条件不放宽。回归 `controller/relay_claude_empty_retry_http_test.go`。
+
+- `relay/channel/claude/relay-claude.go#HandleStreamFinalResponse`：上游没有完整用量时，已有输出的估算同步进结算读取的 Anthropic 用量，保留缓存和完整的原报用量；真空回复仍可自动回退。回归 `relay/channel/claude/stream_billing_usage_test.go`、`controller/relay_claude_hedge_settlement_test.go`，后一项使用本地 HTTP 断开胜出流并对账，确认只结算一次。
 
 ### 分组与渠道重试选择链路
 
