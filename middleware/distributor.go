@@ -54,6 +54,10 @@ func Distribute() func(c *gin.Context) {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
 				return
 			}
+			if usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup); usingGroup != "" &&
+				usingGroup != "auto" && slices.Contains(channel.GetGroups(), usingGroup) {
+				common.SetContextKey(c, constant.ContextKeySpecificChannelRoutingGroup, usingGroup)
+			}
 		} else {
 			// Select a channel for the user
 			// check token model mapping

@@ -250,6 +250,7 @@ export type ModelSettings = {
 }
 
 export type BillingSettings = {
+  ClaudeResponseFormatGroups: string
   QuotaForNewUser: number
   PreConsumedQuota: number
   QuotaForInviter: number

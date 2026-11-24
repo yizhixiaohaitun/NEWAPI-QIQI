@@ -113,6 +113,8 @@ type TokenCountMeta struct {
 type RelayInfo struct {
 	// Nil keeps legacy SK requests compatible; explicit false disables the collection.
 	RequestCompatibilityEnabled *bool
+	// Set for the actual Claude routing attempt after resolving raw mode and group.
+	AdaptClaudeResponseFormat bool
 
 	TokenId                  int
 	TokenKey                 string

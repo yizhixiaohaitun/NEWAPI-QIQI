@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Code2, Eye, HelpCircle } from 'lucide-react'
-import { memo, useCallback, useMemo, useState, type ReactNode } from 'react'
+import { memo, useCallback, useId, useMemo, useState, type ReactNode } from 'react'
 import type { UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -26,6 +26,7 @@ import {
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
+import { MultiSelect } from '@/components/multi-select'
 import {
   Accordion,
   AccordionContent,
@@ -59,6 +60,7 @@ import {
 } from '../components/settings-form-layout'
 import { SettingsPageActionsPortal } from '../components/settings-page-context'
 import { safeJsonParse } from '../utils/json-parser'
+import { isClaudeResponseFormatGroup } from './claude-response-format'
 import { GroupRatioVisualEditor } from './group-ratio-visual-editor'
 import { GroupSpecialUsableRulesEditor } from './group-special-usable-editor'
 
@@ -68,6 +70,7 @@ type GroupFormValues = {
   UserUsableGroups: string
   GroupGroupRatio: string
   AutoGroups: string
+  ClaudeResponseFormatGroups: string
   DefaultUseAutoGroup: boolean
   GroupSpecialUsableGroup: string
 }
@@ -86,6 +89,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
   const { t } = useTranslation()
   const [editMode, setEditMode] = useState<'visual' | 'json'>('visual')
   const [guideOpen, setGuideOpen] = useState(false)
+  const claudeGroupsId = useId()
 
   const handleFieldChange = useCallback(
     (field: keyof GroupFormValues, value: string) => {
@@ -104,6 +108,8 @@ export const GroupRatioForm = memo(function GroupRatioForm({
   const watchedGroupRatio = form.watch('GroupRatio')
   const watchedUserUsableGroups = form.watch('UserUsableGroups')
   const watchedTopupGroupRatio = form.watch('TopupGroupRatio')
+  const watchedAutoGroups = form.watch('AutoGroups')
+  const watchedClaudeGroups = form.watch('ClaudeResponseFormatGroups')
   const groupNames = useMemo(() => {
     const ratioMap = safeJsonParse<Record<string, number>>(watchedGroupRatio, {
       fallback: {},
@@ -125,6 +131,22 @@ export const GroupRatioForm = memo(function GroupRatioForm({
       ]),
     ]
   }, [watchedGroupRatio, watchedUserUsableGroups, watchedTopupGroupRatio])
+
+  const selectedClaudeGroups = useMemo(() => {
+    const parsed = safeJsonParse(watchedClaudeGroups, { silent: true })
+    return Array.isArray(parsed)
+      ? [...new Set(parsed.filter(isClaudeResponseFormatGroup))]
+      : []
+  }, [watchedClaudeGroups])
+  const claudeGroupOptions = useMemo(() => {
+    const autoGroups = safeJsonParse(watchedAutoGroups, { silent: true })
+    const groups = [
+      ...groupNames,
+      ...(Array.isArray(autoGroups) ? autoGroups : []),
+      ...selectedClaudeGroups,
+    ].filter(isClaudeResponseFormatGroup)
+    return [...new Set(groups)].map((group) => ({ label: group, value: group }))
+  }, [groupNames, watchedAutoGroups, selectedClaudeGroups])
 
   return (
     <div className='space-y-6'>
@@ -161,6 +183,31 @@ export const GroupRatioForm = memo(function GroupRatioForm({
             {isSaving ? t('Saving...') : t('Save group ratios')}
           </Button>
         </SettingsPageActionsPortal>
+        <FormField
+          control={form.control}
+          name='ClaudeResponseFormatGroups'
+          render={({ field }) => (
+            <FormItem className='max-w-lg'>
+              <FormLabel htmlFor={claudeGroupsId}>
+                {t('Claude response format compatibility')}
+              </FormLabel>
+              <FormDescription>
+                {t(
+                  'Applies only to the selected routing groups. Leave empty to disable. Billing and non-empty safety results are unchanged.'
+                )}
+              </FormDescription>
+              <MultiSelect
+                id={claudeGroupsId}
+                options={claudeGroupOptions}
+                selected={selectedClaudeGroups}
+                onChange={(values) => field.onChange(JSON.stringify(values))}
+                placeholder={t('Select groups to enable')}
+                disabled={isSaving}
+              />
+              <FormMessage />
+            </FormItem>
+          )}
+        />
         {editMode === 'visual' ? (
           <div className='space-y-6'>
             <GroupRatioVisualEditor

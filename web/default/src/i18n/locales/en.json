@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Claude response format compatibility": "Claude response format compatibility",
+    "Applies only to the selected routing groups. Leave empty to disable. Billing and non-empty safety results are unchanged.": "Applies only to the selected routing groups. Leave empty to disable. Billing and non-empty safety results are unchanged.",
+    "Select groups to enable": "Select groups to enable",
     "Hide mapped upstream target names": "Hide mapped upstream target names",
     "Hide upstream target names on the right side of Model Mapping from user-facing model lists and keep the client aliases on the left visible. Disabled by default.": "Hide upstream target names on the right side of Model Mapping from user-facing model lists and keep the client aliases on the left visible. Disabled by default.",
     "360": "360",

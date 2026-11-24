@@ -2,6 +2,9 @@
   "Automatically convert compatible chat requests": "自动转换兼容的聊天请求",
   "Automatically convert compatible text-only requests for OpenAI channels. Existing custom conversion rules remain independent.": "仅自动转换 OpenAI 渠道中兼容的纯文本请求，不影响已有的自定义转换规则。",
   "translation": {
+    "Claude response format compatibility": "Claude 回包格式适配",
+    "Applies only to the selected routing groups. Leave empty to disable. Billing and non-empty safety results are unchanged.": "仅对选中的实际路由分组生效，留空关闭。不改变计费或非空的安全检查结果",
+    "Select groups to enable": "选择要开启的分组",
     "Hide mapped upstream target names": "隐藏映射后的上游目标名称",
     "Hide upstream target names on the right side of Model Mapping from user-facing model lists and keep the client aliases on the left visible. Disabled by default.": "在面向用户的模型列表中隐藏模型映射右侧的上游目标名称，并保留左侧的客户端别名。默认关闭。",
     "360": "360",

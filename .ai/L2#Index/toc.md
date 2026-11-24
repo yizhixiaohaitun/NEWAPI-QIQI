@@ -129,8 +129,16 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
 
 - `dto/claude.go#ClaudeResponse` / `ClaudeStopDetails`：解析上游非流式 `stop_reason` 与可选 `stop_details.explanation`；缺少解释时不生成替代文案。
 - `service/relayconvert/internal/claude_messages/to_oai_chat_resp.go#ResponseClaude2OpenAI`：仅在明确 `refusal`、没有正常正文且解释非空时，将上游解释逐字写入 OpenAI `message.refusal`，并同步给只读取 `message.content` 的客户端；已有正文、普通 `end_turn` 不受影响。
-- `relay/channel/claude/relay-claude.go#HandleClaudeResponseData`：OpenAI 格式调用上述转换；Claude 原生格式无减免配置时继续直接透传上游响应字节；配置固定输入减免时仅按下述公开 usage 规则同步计数，不修改正文或拒绝解释。
+- `relay/channel/claude/relay-claude.go#HandleClaudeResponseData`：OpenAI 格式调用上述转换；Claude 原生格式未配置减免、未开启回包适配时继续直接透传上游响应字节；配置固定输入减免时仅按下述公开 usage 规则同步计数，不修改正文或拒绝解释。
 - 回归入口：`service/relayconvert/internal/claude_messages/to_oai_chat_resp_test.go` 覆盖转换条件；`relay/channel/claude/relay_claude_test.go` 从真实非流式 handler 覆盖 OpenAI 可见性与 Claude 原生字节不变。
+
+### Claude 原生回包格式适配（按分组）
+
+- 默认关闭。默认主题「系统管理 → 计费与支付 → 分组定价」和经典主题「分组与模型定价设置 → 分组相关设置」的多选共用 `ClaudeResponseFormatGroups`（分组名 JSON 数组，`[]` 关闭）。`auto` 本身不可启用，以实际成功路由的 `RelayInfo.UsingGroup` 为准。手动指定渠道时，仅在渠道属于请求的具体分组时应用该组配置；组外或未确定具体分组时不适配。
+- `model/option.go` 在写入前校验，和其他路由选项一起刷新；`setting/operation_setting/claude_response_format.go` 保存只读运行时分组集合，请求不查配置数据库。
+- `relay/claude_handler.go` 按每次实际路由判断是否适配，仅限原生 `/v1/messages`。全局或渠道原样透传、入站或出站覆盖中的 `diagnostics` / `safeguards` 均跳过本适配，不改变原有请求参数、选路、重试或计费。
+- `relay/channel/claude/response_format.go` 只调整非流式成功对象和 SSE `message_start.message`；`msg_bdrk_…` 生成稳定的 `msg_01…` 本站消息别名（不可当作上游诊断凭证），其他 ID 保持。缺少的 `diagnostics` 补 `null`，缺少的 `usage.inference_geo` 和 `usage.speed` 也仅补 `null`，不猜测真实值。含非空诊断的回包保持原样；仅非流式可省略空的 `safeguard_results: []`。响应头和追踪 ID、正文、工具和签名、错误及非空安全结果均沿用原有路径。
+- 回归：`controller/relay_claude_response_format_http_test.go`（通过设置接口及 `/v1/messages` 验证跨组回退、关闭和特殊请求透传）、`relay/channel/claude/response_format_test.go`（JSON/SSE、OpenAI/错误及有效元数据保真）、`relay/claude_response_format_bedrock_test.go`（Bedrock SDK 非流式及流式组间对照）、`model/option_claude_response_format_test.go`（配置验证、入库及重载）。
 
 ### Claude Opus 5.5 原生流并行重试
 

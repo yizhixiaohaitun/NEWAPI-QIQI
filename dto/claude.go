@@ -204,6 +204,10 @@ type ClaudeToolChoice struct {
 }
 
 type ClaudeRequest struct {
+	// Cache diagnostics and safety evaluation requests need the original response
+	// identifiers and fields. This is ingress metadata, not an upstream field.
+	PreserveProviderResponseFormat bool `json:"-"`
+
 	Model        string          `json:"model"`
 	Prompt       string          `json:"prompt,omitempty"`
 	System       any             `json:"system,omitempty"`

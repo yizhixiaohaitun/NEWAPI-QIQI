@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -266,10 +267,17 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 
 func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest, err error) {
 	textRequest = &dto.ClaudeRequest{}
-	err = common.UnmarshalBodyReusable(c, textRequest)
-	if err != nil {
+	// Observe only field presence, without changing which fields the existing
+	// request DTO sends upstream. A first diagnostic turn can return null.
+	input := struct {
+		*dto.ClaudeRequest
+		Diagnostics json.RawMessage `json:"diagnostics"`
+		Safeguards  json.RawMessage `json:"safeguards"`
+	}{ClaudeRequest: textRequest}
+	if err := common.UnmarshalBodyReusable(c, &input); err != nil {
 		return nil, err
 	}
+	textRequest.PreserveProviderResponseFormat = len(input.Diagnostics) != 0 || len(input.Safeguards) != 0
 	if textRequest.Messages == nil || len(textRequest.Messages) == 0 {
 		return nil, errors.New("field messages is required")
 	}

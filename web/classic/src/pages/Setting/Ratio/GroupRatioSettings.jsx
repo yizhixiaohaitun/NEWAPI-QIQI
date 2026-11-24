@@ -26,6 +26,7 @@ import {
   Radio,
   RadioGroup,
   Row,
+  Select,
   SideSheet,
   Spin,
   Switch,
@@ -56,6 +57,7 @@ const OPTION_KEYS = [
   'GroupGroupRatio',
   'group_ratio_setting.group_special_usable_group',
   'AutoGroups',
+  'ClaudeResponseFormatGroups',
   'DefaultUseAutoGroup',
 ];
 
@@ -80,6 +82,7 @@ export default function GroupRatioSettings(props) {
     GroupGroupRatio: '',
     'group_ratio_setting.group_special_usable_group': '',
     AutoGroups: '',
+    ClaudeResponseFormatGroups: '[]',
     DefaultUseAutoGroup: false,
   });
   const refForm = useRef();
@@ -90,6 +93,40 @@ export default function GroupRatioSettings(props) {
     const ratioMap = parseJSONSafe(inputs.GroupRatio, {});
     return Object.keys(ratioMap);
   }, [inputs.GroupRatio]);
+
+  const { selectedClaudeGroups, claudeGroupOptions } = useMemo(() => {
+    const isRoutingGroup = (name) =>
+      typeof name === 'string' &&
+      name !== '' &&
+      name === name.trim() &&
+      name !== 'auto';
+    const selected = parseJSONSafe(inputs.ClaudeResponseFormatGroups, []);
+    const auto = parseJSONSafe(inputs.AutoGroups, []);
+    const usable = parseJSONSafe(inputs.UserUsableGroups, {}) ?? {};
+    const selectedClaudeGroups = Array.isArray(selected)
+      ? [...new Set(selected.filter(isRoutingGroup))]
+      : [];
+    const groupOptions = new Set(
+      [
+        ...groupNames,
+        ...Object.keys(usable),
+        ...(Array.isArray(auto) ? auto : []),
+        ...selectedClaudeGroups,
+      ].filter(isRoutingGroup),
+    );
+    return {
+      selectedClaudeGroups,
+      claudeGroupOptions: [...groupOptions].map((name) => ({
+        label: name,
+        value: name,
+      })),
+    };
+  }, [
+    groupNames,
+    inputs.UserUsableGroups,
+    inputs.AutoGroups,
+    inputs.ClaudeResponseFormatGroups,
+  ]);
 
   async function onSubmit() {
     if (editMode === 'manual') {
@@ -747,6 +784,28 @@ export default function GroupRatioSettings(props) {
             {t('使用说明')}
           </Button>
         </div>
+        <section className='mb-4 space-y-2' aria-label={t('Claude 回包格式适配')}>
+          <Text strong>{t('Claude 回包格式适配')}</Text>
+          <Text type='tertiary' size='small' style={{ display: 'block' }}>
+            {t('仅对选中的实际路由分组生效，留空关闭。不改变计费或非空的安全检查结果')}
+          </Text>
+          <Select
+            aria-label={t('Claude 回包格式适配')}
+            multiple
+            filter
+            showClear
+            value={selectedClaudeGroups}
+            optionList={claudeGroupOptions}
+            onChange={(values) =>
+              setInputs((prev) => ({
+                ...prev,
+                ClaudeResponseFormatGroups: JSON.stringify(values ?? []),
+              }))
+            }
+            placeholder={t('选择要开启的分组')}
+            style={{ width: '100%', maxWidth: 480 }}
+          />
+        </section>
         {editMode === 'visual' ? renderVisualMode() : renderManualMode()}
       </div>
       <Button size='default' onClick={onSubmit}>

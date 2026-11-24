@@ -44,6 +44,7 @@ const RatioSetting = () => {
     AudioRatio: '',
     AudioCompletionRatio: '',
     AutoGroups: '',
+    ClaudeResponseFormatGroups: '[]',
     DefaultUseAutoGroup: false,
     ExposeRatioEnabled: false,
     UserUsableGroups: '',

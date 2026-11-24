@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -51,10 +50,6 @@ func TestClaudeResponseFormatPreservesProtocolAndBilling(t *testing.T) {
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 5
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
-	require.NoError(t, operation_setting.SetClaudeResponseFormatGroups(`["format-enabled"]`))
-	t.Cleanup(func() {
-		require.NoError(t, operation_setting.SetClaudeResponseFormatGroups(operation_setting.DefaultClaudeResponseFormatGroups))
-	})
 	const id = "msg_bdrk_streamfixture"
 	const raw = `{"type":"message","role":"assistant","id":"` + id + `","model":"claude-opus-5-5","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":18,"output_tokens":4},"safeguard_results":[]}`
 	const start = `{"type":"message_start","safeguard_results":[],"message":{"type":"message","role":"assistant","id":"` + id + `","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":18,"output_tokens":1},"safeguard_results":[]}}`
@@ -63,7 +58,7 @@ func TestClaudeResponseFormatPreservesProtocolAndBilling(t *testing.T) {
 	const blockStop = `{"type":"content_block_stop","index":0}`
 	const lastUsage = `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":18,"output_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}`
 	const end = `{"type":"message_stop"}`
-	testStream := func(group string) (string, *dto.Usage) {
+	testStream := func(enabled bool) (string, *dto.Usage) {
 		t.Helper()
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
@@ -74,13 +69,13 @@ func TestClaudeResponseFormatPreservesProtocolAndBilling(t *testing.T) {
 		}
 		response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(events.String()))}
 		usage, relayErr := ClaudeStreamHandler(c, response, &relaycommon.RelayInfo{
-			RelayFormat: types.RelayFormatClaude, UsingGroup: group, IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{},
+			RelayFormat: types.RelayFormatClaude, AdaptClaudeResponseFormat: enabled, IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{},
 		})
 		require.Nil(t, relayErr)
 		return recorder.Body.String(), usage
 	}
-	original, billingBefore := testStream("format-off")
-	adapted, billingAfter := testStream("format-enabled")
+	original, billingBefore := testStream(false)
+	adapted, billingAfter := testStream(true)
 	assert.Contains(t, original, "data: "+start)
 	assert.Equal(t, billingBefore, billingAfter)
 	assert.Equal(t, 18, billingAfter.PromptTokens)
@@ -115,7 +110,7 @@ func TestClaudeResponseFormatPreservesProtocolAndBilling(t *testing.T) {
 		if !tc.shape {
 			response = &http.Response{StatusCode: tc.status}
 		}
-		info := &relaycommon.RelayInfo{RelayFormat: tc.format, UsingGroup: "format-enabled", ChannelMeta: &relaycommon.ChannelMeta{}}
+		info := &relaycommon.RelayInfo{RelayFormat: tc.format, AdaptClaudeResponseFormat: true, ChannelMeta: &relaycommon.ChannelMeta{}}
 		originalUsage := &ClaudeResponseInfo{}
 		require.Nil(t, HandleClaudeResponseData(c, info, originalUsage, response, []byte(raw)))
 		assert.Equal(t, tc.status, recorder.Code)

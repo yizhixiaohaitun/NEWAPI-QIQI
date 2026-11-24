@@ -16,10 +16,12 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
@@ -55,6 +57,12 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	// Decide raw passthrough before any collection rewrite, including model suffixes.
 	rawPassThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
+	responseFormatGroup := info.UsingGroup
+	if _, pinned := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId); pinned {
+		responseFormatGroup = common.GetContextKeyString(c, constant.ContextKeySpecificChannelRoutingGroup)
+	}
+	info.AdaptClaudeResponseFormat = !rawPassThrough && !claudeReq.PreserveProviderResponseFormat &&
+		c.Request.URL.Path == "/v1/messages" && operation_setting.ClaudeResponseFormatEnabledForGroup(responseFormatGroup)
 	if !rawPassThrough && info.IsRequestCompatibilityEnabled() {
 		if dto.ClaudeRequiresAdaptiveThinking(request.Model) {
 			if err := dto.NormalizeClaudeAdaptiveThinking(request, ""); err != nil {
@@ -204,6 +212,11 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 
+		if info.AdaptClaudeResponseFormat {
+			// An override can add these fields even when absent at ingress.
+			outbound := gjson.ParseBytes(jsonData)
+			info.AdaptClaudeResponseFormat = !outbound.Get("diagnostics").Exists() && !outbound.Get("safeguards").Exists()
+		}
 		if info.IsRequestCompatibilityEnabled() {
 			retrySource = bytes.Clone(jsonData)
 		}

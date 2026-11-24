@@ -114,8 +114,13 @@ func TestRelayClaudeResponseFormatUsesWinningGroupAndAdminSetting(t *testing.T) 
 	router := gin.New()
 	router.PUT("/api/option/", UpdateOption)
 	router.POST("/v1/messages", func(c *gin.Context) {
-		common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
-		common.SetContextKey(c, constant.ContextKeyTokenGroup, "auto")
+		group := "auto"
+		if pinnedGroup := c.GetHeader("X-Test-Pinned-Group"); pinnedGroup != "" {
+			group = pinnedGroup
+			common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, "582")
+		}
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, group)
 		common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, true)
 		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{AcceptUnsetRatioModel: true})
 		common.SetContextKey(c, constant.ContextKeyUserId, 1)
@@ -126,6 +131,7 @@ func TestRelayClaudeResponseFormatUsesWinningGroupAndAdminSetting(t *testing.T) 
 	}, middleware.Distribute(), func(c *gin.Context) {
 		Relay(c, types.RelayFormatClaude)
 		usedChannels = append([]string(nil), c.GetStringSlice("use_channel")...)
+		common.CleanupBodyStorage(c)
 	})
 
 	save := func(value string, wantSuccess bool) {
@@ -140,36 +146,45 @@ func TestRelayClaudeResponseFormatUsesWinningGroupAndAdminSetting(t *testing.T) 
 		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 		require.Equal(t, wantSuccess, result.Success, response.Body.String())
 	}
-	messages := func() string {
+	const prompt = `{"model":"claude-opus-5-5","max_tokens":256,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Reply with exactly OK."}]}`
+	requestMessages := func(body, pinnedGroup string, wantChannelIDs ...string) string {
 		t.Helper()
-		request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-opus-5-5","max_tokens":256,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Reply with exactly OK."}]}`))
+		request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 		request.Header.Set("Content-Type", "application/json")
+		if pinnedGroup != "" {
+			request.Header.Set("X-Test-Pinned-Group", pinnedGroup)
+		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, request)
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-		require.Equal(t, []string{"581", "582"}, usedChannels)
+		require.Equal(t, wantChannelIDs, usedChannels)
 		assert.Equal(t, "upstream-fixture-request", response.Header().Get("Request-Id"))
 		assert.Equal(t, "local-fixture-request", response.Header().Get(common.RequestIdKey))
 		assert.Equal(t, strconv.Itoa(response.Body.Len()), response.Header().Get("Content-Length"))
 		return response.Body.String()
 	}
 
-	assert.Equal(t, providerMessage, messages(), "default off must keep the source bytes")
+	messages := func(body string) string {
+		t.Helper()
+		return requestMessages(body, "", "581", "582")
+	}
+
+	assert.Equal(t, providerMessage, messages(prompt), "default off must keep the source bytes")
 	save(`["shape-first"]`, true)
-	assert.Equal(t, providerMessage, messages(), "the losing group must not enable the format")
+	assert.Equal(t, providerMessage, messages(prompt), "the losing group must not enable the format")
 	save(`["shape-final"]`, true)
 	save(`["auto"]`, false)
 	var persisted model.Option
 	require.NoError(t, db.First(&persisted, "key = ?", key).Error)
 	assert.Equal(t, `["shape-final"]`, persisted.Value)
-	adapted := messages()
+	adapted := messages(prompt)
 	var public map[string]json.RawMessage
 	require.NoError(t, common.UnmarshalJsonStr(adapted, &public))
 	alias := common.JsonRawMessageToString(public["id"])
 	assert.Regexp(t, `^msg_01[0-9A-Za-z]{22}$`, alias)
 	assert.JSONEq(t, `{"model":"claude-opus-5-5","id":"`+alias+`","type":"message","role":"assistant","content":[{"type":"text","text":"OK"}],"container":null,"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"usage":{"input_tokens":18,"output_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":0},"service_tier":"standard","inference_geo":null,"speed":null},"diagnostics":null}`, adapted)
 	save(`[]`, true)
-	assert.Equal(t, providerMessage, messages(), "disabling the group must immediately restore the original response")
+	assert.Equal(t, providerMessage, messages(prompt), "disabling the group must immediately restore the original response")
 	callsMu.Lock()
 	outbound := append([]string(nil), successfulRequests...)
 	callsMu.Unlock()
@@ -177,4 +192,37 @@ func TestRelayClaudeResponseFormatUsesWinningGroupAndAdminSetting(t *testing.T) 
 	for _, request := range outbound[1:] {
 		assert.JSONEq(t, outbound[0], request, "response format must not alter the outbound request")
 	}
+
+	save(`["shape-first"]`, true)
+	assert.Equal(t, providerMessage, requestMessages(prompt, "shape-first", "582"),
+		"a pinned channel outside the token group must not inherit that group's response format")
+	save(`["shape-final"]`, true)
+	assert.Equal(t, adapted, requestMessages(prompt, "shape-final", "582"),
+		"a same-group pinned channel still uses that group's response format")
+	assert.Equal(t, providerMessage, requestMessages(prompt, "auto", "582"),
+		"a pinned auto request has not selected a concrete routing group")
+
+	assert.Equal(t, providerMessage, messages(strings.TrimSuffix(prompt, "}")+`,"diagnostics":{"previous_message_id":null}}`),
+		"the original message ID must survive a first diagnostics turn")
+	assert.Equal(t, providerMessage, messages(strings.TrimSuffix(prompt, "}")+`,"safeguards":[]}`),
+		"a safety evaluation request must retain the provider envelope")
+	assert.Equal(t, adapted, messages(prompt), "a later ordinary call must still adapt")
+
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 582).Update("param_override", `{"diagnostics":{"previous_message_id":null}}`).Error)
+	model.InitChannelCache()
+	assert.Equal(t, providerMessage, messages(prompt), "a diagnostic requested by an override must retain the original envelope")
+	callsMu.Lock()
+	overridden := successfulRequests[len(successfulRequests)-1]
+	callsMu.Unlock()
+	assert.Contains(t, overridden, `"diagnostics":{"previous_message_id":null}`)
+
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 582).Updates(map[string]any{
+		"param_override": nil, "setting": `{"pass_through_body_enabled":true}`,
+	}).Error)
+	model.InitChannelCache()
+	assert.Equal(t, providerMessage, messages(prompt), "raw passthrough must retain the original envelope")
+	callsMu.Lock()
+	raw := successfulRequests[len(successfulRequests)-1]
+	callsMu.Unlock()
+	assert.Equal(t, prompt, raw, "raw passthrough must retain the original request bytes")
 }

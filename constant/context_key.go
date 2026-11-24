@@ -43,6 +43,10 @@ const (
 	ContextKeyChannelMultiKeyIndex     ContextKey = "channel_multi_key_index"
 	ContextKeyChannelKey               ContextKey = "channel_key"
 
+	// A specific channel request bypasses normal routing. This records the
+	// request's concrete group only when the chosen channel belongs to it.
+	ContextKeySpecificChannelRoutingGroup ContextKey = "specific_channel_routing_group"
+
 	ContextKeyAutoGroup           ContextKey = "auto_group"
 	ContextKeyAutoGroupIndex      ContextKey = "auto_group_index"
 	ContextKeyAutoGroupRetryIndex ContextKey = "auto_group_retry_index"

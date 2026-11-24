@@ -1,5 +1,8 @@
 {
   "translation": {
+    "Claude response format compatibility": "Claude 回應格式相容",
+    "Applies only to the selected routing groups. Leave empty to disable. Billing and non-empty safety results are unchanged.": "僅對選取的實際路由群組生效，留空則關閉。不改變計費或非空的安全檢查結果",
+    "Select groups to enable": "選取要啟用的群組",
     "Hide mapped upstream target names": "隱藏映射後的上游目標名稱",
     "Hide upstream target names on the right side of Model Mapping from user-facing model lists and keep the client aliases on the left visible. Disabled by default.": "在面向使用者的模型清單中隱藏模型映射右側的上游目標名稱，並保留左側的用戶端別名。預設關閉。",
     "360": "360",
