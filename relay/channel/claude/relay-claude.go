@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/relayconvert"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -205,6 +206,9 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 				data = patchClaudeResponseUsageForClient(data, info, claudeResponse.Usage, false)
 			}
 		}
+		if claudeResponse.Type == "message_start" && operation_setting.ClaudeResponseFormatEnabledForGroup(info.UsingGroup) {
+			data = adaptClaudeMessageFormat(data, true)
+		}
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		response := StreamResponseClaude2OpenAI(&claudeResponse)
@@ -365,7 +369,12 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
-		responseData = []byte(patchClaudeResponseUsageForClient(string(data), info, claudeResponse.Usage, false))
+		publicResponse := patchClaudeResponseUsageForClient(string(data), info, claudeResponse.Usage, false)
+		if claudeResponse.Type == "message" && (httpResp == nil || httpResp.StatusCode == http.StatusOK) &&
+			operation_setting.ClaudeResponseFormatEnabledForGroup(info.UsingGroup) {
+			publicResponse = adaptClaudeMessageFormat(publicResponse, false)
+		}
+		responseData = []byte(publicResponse)
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {

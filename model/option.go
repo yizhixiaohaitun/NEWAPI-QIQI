@@ -30,8 +30,8 @@ func ParseRetryTimes(value string) (int, error) {
 	return retryTimes, nil
 }
 
-// Keep policy writes and the periodic database snapshot ordered in this process.
-var channelRetryPolicyUpdateMu sync.Mutex
+// Keep routing option writes and the periodic database snapshot ordered in this process.
+var routingOptionsUpdateMu sync.Mutex
 
 func AllOption() ([]*Option, error) {
 	var options []*Option
@@ -132,6 +132,7 @@ func InitOptionMap() {
 	common.OptionMap["TopupGroupRatio"] = common.TopupGroupRatio2JSONString()
 	common.OptionMap["Chats"] = setting.Chats2JsonString()
 	common.OptionMap["AutoGroups"] = setting.AutoGroups2JsonString()
+	common.OptionMap[operation_setting.ClaudeResponseFormatGroupsOption] = operation_setting.DefaultClaudeResponseFormatGroups
 	common.OptionMap["DefaultUseAutoGroup"] = strconv.FormatBool(setting.DefaultUseAutoGroup)
 	common.OptionMap["PayMethods"] = operation_setting.PayMethods2JsonString()
 	common.OptionMap["GitHubClientId"] = ""
@@ -202,23 +203,27 @@ func InitOptionMap() {
 }
 
 func loadOptionsFromDatabase() {
-	channelRetryPolicyUpdateMu.Lock()
+	routingOptionsUpdateMu.Lock()
 	options, err := AllOption()
 	if err == nil {
-		policy := operation_setting.DefaultChannelRetryPolicy
+		routingOptions := map[string]string{
+			operation_setting.ChannelRetryPolicyOption:         operation_setting.DefaultChannelRetryPolicy,
+			operation_setting.ClaudeResponseFormatGroupsOption: operation_setting.DefaultClaudeResponseFormatGroups,
+		}
 		for _, option := range options {
-			if option.Key == operation_setting.ChannelRetryPolicyOption {
-				policy = option.Value
-				break
+			if _, ok := routingOptions[option.Key]; ok {
+				routingOptions[option.Key] = option.Value
 			}
 		}
-		if err := updateOptionMap(operation_setting.ChannelRetryPolicyOption, policy); err != nil {
-			common.SysLog("failed to update option map: " + err.Error())
+		for key, value := range routingOptions {
+			if err := updateOptionMap(key, value); err != nil {
+				common.SysLog("failed to update option map: " + err.Error())
+			}
 		}
 	}
-	channelRetryPolicyUpdateMu.Unlock()
+	routingOptionsUpdateMu.Unlock()
 	for _, option := range options {
-		if option.Key == operation_setting.ChannelRetryPolicyOption {
+		if option.Key == operation_setting.ChannelRetryPolicyOption || option.Key == operation_setting.ClaudeResponseFormatGroupsOption {
 			continue
 		}
 		err := updateOptionMap(option.Key, option.Value)
@@ -237,12 +242,19 @@ func SyncOptions(frequency int) {
 }
 
 func UpdateOption(key string, value string) error {
-	if key == operation_setting.ChannelRetryPolicyOption {
+	switch key {
+	case operation_setting.ClaudeResponseFormatGroupsOption:
+		if err := operation_setting.ValidateClaudeResponseFormatGroups(value); err != nil {
+			return err
+		}
+	case operation_setting.ChannelRetryPolicyOption:
 		if err := operation_setting.ValidateChannelRetryPolicy(value); err != nil {
 			return err
 		}
-		channelRetryPolicyUpdateMu.Lock()
-		defer channelRetryPolicyUpdateMu.Unlock()
+	}
+	if key == operation_setting.ChannelRetryPolicyOption || key == operation_setting.ClaudeResponseFormatGroupsOption {
+		routingOptionsUpdateMu.Lock()
+		defer routingOptionsUpdateMu.Unlock()
 	}
 	if key == "RetryTimes" {
 		if _, err := ParseRetryTimes(value); err != nil {
@@ -274,12 +286,21 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if len(values) == 0 {
 		return nil
 	}
-	if value, ok := values[operation_setting.ChannelRetryPolicyOption]; ok {
-		if err := operation_setting.ValidateChannelRetryPolicy(value); err != nil {
+	formatGroups, hasFormatGroups := values[operation_setting.ClaudeResponseFormatGroupsOption]
+	if hasFormatGroups {
+		if err := operation_setting.ValidateClaudeResponseFormatGroups(formatGroups); err != nil {
 			return err
 		}
-		channelRetryPolicyUpdateMu.Lock()
-		defer channelRetryPolicyUpdateMu.Unlock()
+	}
+	retryPolicy, hasRetryPolicy := values[operation_setting.ChannelRetryPolicyOption]
+	if hasRetryPolicy {
+		if err := operation_setting.ValidateChannelRetryPolicy(retryPolicy); err != nil {
+			return err
+		}
+	}
+	if hasFormatGroups || hasRetryPolicy {
+		routingOptionsUpdateMu.Lock()
+		defer routingOptionsUpdateMu.Unlock()
 	}
 	if value, ok := values["RetryTimes"]; ok {
 		if _, err := ParseRetryTimes(value); err != nil {
@@ -322,6 +343,13 @@ func updateOptionMap(key string, value string) (err error) {
 
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == operation_setting.ClaudeResponseFormatGroupsOption {
+		if err := operation_setting.SetClaudeResponseFormatGroups(value); err != nil {
+			return err
+		}
+		common.OptionMap[key] = value
+		return nil
+	}
 	if key == operation_setting.ChannelRetryPolicyOption {
 		if err := operation_setting.SetChannelRetryPolicy(value); err != nil {
 			return err
