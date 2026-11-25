@@ -132,6 +132,8 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 		{"request_deadline_cancels_both", 0, true, 500, false},
 		{"upstream_gateway_timeout", 0, false, 504, false},
 		{"json_same_channel_wins", 2, true, 200, false},
+		{"json_same_channel_wins_large_body", 2, true, 200, false},
+		{"json_capped_large_body", 1, false, 200, false},
 		{"json_next_channel_wins", 3, true, 200, true},
 		{"json_budget_only_allows_same_channel", 1, true, 200, false},
 		{"json_zero_disables_startup_setting", 1, false, 200, false},
@@ -147,6 +149,11 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 				modelName = fable
 			}
 			payload := `{"model":"` + modelName + `","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"replayed body"}]}`
+			largeBody := strings.Contains(tc.name, "large_body")
+			if largeBody {
+				// Just over the old fixed 1 MiB guard, like the reported 1.3 MB request.
+				payload = strings.Replace(payload, "replayed body", "replayed body "+strings.Repeat("x", 1300000), 1)
+			}
 			sameChannel := strings.HasPrefix(tc.name, "json_") && tc.backup
 			var primaryRequests atomic.Int32
 			var calls [3]atomic.Int32
@@ -208,7 +215,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 						}
 					}
 					switch tc.name {
-					case "json_same_channel_wins":
+					case "json_same_channel_wins", "json_same_channel_wins_large_body":
 						if lane == 0 {
 							<-r.Context().Done()
 							close(canceled[lane])
@@ -235,7 +242,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 							close(canceled[lane])
 							return
 						}
-					case "json_zero_disables_startup_setting", "json_opus_excluded", "legacy_fable_not_enabled":
+					case "json_zero_disables_startup_setting", "json_opus_excluded", "legacy_fable_not_enabled", "json_capped_large_body":
 						select {
 						case <-time.After(140 * time.Millisecond):
 						case <-r.Context().Done():
@@ -340,6 +347,9 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 				policy = `[{"stream_hedge":{"delay_ms":0}}]`
 			case "json_fable_included", "json_opus_excluded":
 				policy = `[{"stream_hedge":{"delay_ms":70,"retry_same_channel_first":true,"models":["claude-fable-5-2"]}}]`
+			case "json_capped_large_body":
+				// An explicit 1 MB cap restores the old behaviour for larger bodies.
+				policy = `[{"stream_hedge":{"delay_ms":70,"retry_same_channel_first":true,"max_body_mb":1}}]`
 			}
 			require.NoError(t, db.Exec("DELETE FROM channels").Error)
 			require.NoError(t, db.Exec("DELETE FROM abilities").Error)
@@ -408,6 +418,9 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			require.Equal(t, tc.status, out.Code, out.Body.String())
 			require.EqualValues(t, 1, calls[0].Load())
 			require.Contains(t, *bodies[0].Load(), "replayed body")
+			if largeBody {
+				require.Greater(t, len(*bodies[0].Load()), 1<<20)
+			}
 			if tc.backup {
 				require.EqualValues(t, 1, calls[1].Load())
 				require.JSONEq(t, *bodies[0].Load(), *bodies[1].Load())
@@ -432,7 +445,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			case "client_cancels", "request_deadline_cancels_both":
 				waitCanceled(0)
 				waitCanceled(1)
-			case "backup_wins", "primary_output_timeout_backup_rate_limit", "json_same_channel_wins", "json_fable_included":
+			case "backup_wins", "primary_output_timeout_backup_rate_limit", "json_same_channel_wins", "json_same_channel_wins_large_body", "json_fable_included":
 				waitCanceled(0)
 			case "json_next_channel_wins", "json_fable_without_model_list":
 				waitCanceled(0)
