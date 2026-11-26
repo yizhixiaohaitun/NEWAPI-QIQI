@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
@@ -36,6 +37,36 @@ func TestStreamRaceFirstEffectiveOutputWins(t *testing.T) {
 	require.ErrorIs(t, context.Cause(primaryCtx), relaycommon.ErrStreamRaceLost)
 	require.Nil(t, context.Cause(backupCtx))
 	require.False(t, r.claim(1))
+}
+
+func TestStreamRaceClaudeSignatureRetryBudgetSharedByChannel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lane1, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+	lane2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+	c := &gin.Context{}
+	r := &streamRace{
+		ctx: ctx, started: 2, lanes: [maxStreamRaceLanes]context.Context{lane1, lane2},
+		claimSignatureRetry: relay.ClaudeSignatureRetryClaimer(c),
+	}
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	for _, lane := range []int{1, 2} {
+		go func() {
+			<-start
+			results <- r.claimClaudeSignatureRetry(lane, 983)
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	require.NotEqual(t, first, second, "same-channel retry budget must be atomic across lanes")
+	require.False(t, relay.ClaudeSignatureRetryClaimer(c)(983), "later serial key selection must share the race budget")
+	require.True(t, r.claimClaudeSignatureRetry(2, 984), "different channels retain independent retry budgets")
+	cancel1()
+	require.False(t, r.claimClaudeSignatureRetry(1, 985), "canceled lane cannot consume the budget")
+	require.True(t, r.claimClaudeSignatureRetry(2, 985))
 }
 
 func TestStreamRaceBackupCanWinAfterPrimaryFinished(t *testing.T) {
@@ -141,6 +172,8 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 		{"json_fable_without_model_list", 3, true, 200, true},
 		{"json_opus_excluded", 1, false, 200, false},
 		{"legacy_fable_not_enabled", 1, false, 200, false},
+		{"fable_signature_retry_before_output", 1, false, 200, false},
+		{"fable_signature_sse_no_replay", 0, false, 400, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const primaryID, backupID, fallbackID = 983, 984, 985
@@ -149,6 +182,13 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 				modelName = fable
 			}
 			payload := `{"model":"` + modelName + `","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"replayed body"}]}`
+			const rejectedSignature = "***.***.content.0: Invalid `signature` in `thinking` block"
+			const oldReasoning = `{"type":"thinking","thinking":"synthetic thought","signature":"old-synthetic-signature"}`
+			sigHTTP := tc.name == "fable_signature_retry_before_output"
+			sigSSE := tc.name == "fable_signature_sse_no_replay"
+			if sigHTTP || sigSSE {
+				payload = strings.Replace(payload, `"messages":[`, `"messages":[{"role":"user","content":"old question"},{"role":"assistant","content":[`+oldReasoning+`,{"type":"text","text":"old answer"}]},`, 1)
+			}
 			largeBody := strings.Contains(tc.name, "large_body")
 			if largeBody {
 				// Just over the old fixed 1 MiB guard, like the reported 1.3 MB request.
@@ -158,6 +198,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			var primaryRequests atomic.Int32
 			var calls [3]atomic.Int32
 			var bodies [3]atomic.Pointer[string]
+			var retryBody atomic.Pointer[string]
 			started := [3]chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
 			finished := [3]chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
 			canceled := [3]chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
@@ -172,14 +213,27 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 					if sameChannel && endpoint == 1 {
 						lane = 2
 					}
-					if calls[lane].Add(1) != 1 {
+					attempt := calls[lane].Add(1)
+					if attempt != 1 && !(lane == 0 && attempt == 2 && sigHTTP) {
 						w.WriteHeader(500)
 						return
 					}
-					defer close(finished[lane])
 					body, _ := io.ReadAll(r.Body)
 					text := string(body)
-					bodies[lane].Store(&text)
+					if sigHTTP && lane == 0 && attempt == 1 {
+						bodies[lane].Store(&text)
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set(common.RequestIdKey, "rejected-request-id")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"`+rejectedSignature+`"}}`)
+						return
+					}
+					defer close(finished[lane])
+					if attempt == 2 {
+						retryBody.Store(&text)
+					} else {
+						bodies[lane].Store(&text)
+					}
 					label := []string{"primary", "backup", "fallback"}[lane]
 					if tc.name == "json_fable_included" && lane == 0 {
 						// Match the reported failure: the original upstream never sends headers.
@@ -205,6 +259,10 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 					send := func(data string) { _, _ = io.WriteString(w, "data: "+data+"\r\n\r\n"); w.(http.Flusher).Flush() }
 					send(`{"type":"message_start","message":{"id":"` + label + `-preamble","model":"` + modelName + `","usage":{"input_tokens":10,"output_tokens":1}}}`)
 					send(`{"type":"ping"}`)
+					if sigSSE {
+						send(`{"type":"error","error":{"type":"invalid_request_error","message":"` + rejectedSignature + `"}}`)
+						return
+					}
 					send(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 					close(started[lane])
 					wait := func(ch <-chan struct{}) {
@@ -327,7 +385,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 				constant.StreamingTimeout = 1
 			case "disabled":
 				constant.StreamHedgeDelayMS = 0
-			case "effective_before_threshold", "primary_empty_before_threshold", "primary_rate_limit_before_threshold", "committed_error", "upstream_gateway_timeout":
+			case "effective_before_threshold", "primary_empty_before_threshold", "primary_rate_limit_before_threshold", "committed_error", "upstream_gateway_timeout", "fable_signature_retry_before_output", "fable_signature_sse_no_replay":
 				constant.StreamHedgeDelayMS = 2000
 			case "retry_budget_spent_by_backup", "empty_backups_spend_retry_budget":
 				common.RetryTimes = 1
@@ -345,6 +403,8 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			switch tc.name {
 			case "json_zero_disables_startup_setting":
 				policy = `[{"stream_hedge":{"delay_ms":0}}]`
+			case "fable_signature_retry_before_output", "fable_signature_sse_no_replay":
+				policy = `[{"stream_hedge":{"delay_ms":2000,"retry_same_channel_first":true,"models":["claude-fable-5-2"]}}]`
 			case "json_fable_included", "json_opus_excluded":
 				policy = `[{"stream_hedge":{"delay_ms":70,"retry_same_channel_first":true,"models":["claude-fable-5-2"]}}]`
 			case "json_capped_large_body":
@@ -416,7 +476,24 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			out := httptest.NewRecorder()
 			router.ServeHTTP(out, req)
 			require.Equal(t, tc.status, out.Code, out.Body.String())
-			require.EqualValues(t, 1, calls[0].Load())
+			if sigHTTP {
+				require.EqualValues(t, 2, calls[0].Load())
+				require.NotNil(t, retryBody.Load())
+				var before, after struct{ Messages []struct{ Content any } }
+				require.NoError(t, common.Unmarshal([]byte(*bodies[0].Load()), &before))
+				require.NoError(t, common.Unmarshal([]byte(*retryBody.Load()), &after))
+				require.Len(t, before.Messages, 3)
+				require.Len(t, after.Messages, 3)
+				beforeBlocks := before.Messages[1].Content.([]any)
+				require.Len(t, beforeBlocks, 2)
+				firstBlock, err := common.Marshal(beforeBlocks[0])
+				require.NoError(t, err)
+				require.JSONEq(t, oldReasoning, string(firstBlock))
+				before.Messages[1].Content = beforeBlocks[1:]
+				require.Equal(t, before, after)
+			} else {
+				require.EqualValues(t, 1, calls[0].Load())
+			}
 			require.Contains(t, *bodies[0].Load(), "replayed body")
 			if largeBody {
 				require.Greater(t, len(*bodies[0].Load()), 1<<20)

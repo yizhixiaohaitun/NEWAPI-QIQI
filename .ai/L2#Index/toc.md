@@ -248,7 +248,9 @@ API路径：/api/admin/users/config/levels
 - 末尾 `system` 不拦截已结束轮次的历史恢复：定位最后真实 user 时跨过，原文、内容形状、位置与消息数量不改。无活动 thinking 时仍只允许 system-only 后缀，system 与无思考活动续轮组合拒绝；有活动 thinking 时使用上述完整工具配对及 system 形状校验进入 EC006 有损策略，不借用 EC005 历史清理。未知角色、混合媒体、移除后空消息仍原子放弃；签名拒绝按精确关键词、不限状态码。
 - 新回归：`relay/claude_signature_system_boundary_test.go` 覆盖 system 字符串/块数组及相对真实 user 的位置、活动工具/未知角色/空消息边界，并由真实 Helper × Claude/AWS × 流/非流 × HTTP400/429/成功/关闭/raw/输出/重复拒绝验证。`NEWAPI_CLAUDE_SYSTEM_SIGNATURE_ATTACHMENT` 可回放 SHA256 为 `21c5ebfd…b24c` 的完整39消息附件，检查首次出站 messages 与原件一致、重试仅删14个历史 thinking 并产生 EC005；不使用删 system 对照作为修复证据。
 - 新回归 `relay/claude_signature_mixed_continuation_test.go`：混合结果文本 × system 字符串/块数组 × 5个位置，独立仅删除 thinking oracle；未知内容/无配对/重复/媒体/预填/空system等反例，真实Helper HTTP400/429/500/HTTP200 SSE错误与禁用/raw/Flush/流已开始/二次拒绝/同渠道重入；`NEWAPI_CLAUDE_MIXED_SIGNATURE_ATTACHMENT` 回放SHA256 `0cce9eb1…aac0`完整5消息原件，Claude/AWS流非流及四错误路径，仅删1thinking并记EC006。大数仅保证首次实际出站到重试无新增变化，原件另核对首次messages不变。
-- 本轮仅本地提交；禁止推送、构建线上镜像、更新或访问服务器。
+- 2026-11-11 当轮仅本地提交；当轮不推送、构建线上镜像、更新或访问服务器。
+
+- 2026-11-26 补强：`controller/relay_hedge.go` 把同渠道一次恢复额度跨并行流与串行换 key 共享，仍只允许获胜流输出和结算。并行流只在上游 HTTP 错误且尚未选出输出时恢复，不从已进入 HTTP 200 的流复制前导帧；原有串行流恢复门槛不变。显式签名拒绝后，允许移除仅含已知 thinking/redacted_thinking、无附带字段的已完成助手消息；活动/未知/带元数据的空消息仍原子放弃。混合 tool_result 后文本、穿插纯文本 system 的无思考工具续轮，仅在完整配对后允许历史恢复。正常签名不改，兼容关闭/raw 不改。回归：`controller/relay_hedge_test.go`（并行预算、Fable HTTP 400 恢复、HTTP 200 流内错误不回放），`relay/claude_signature_history_recovery_test.go`（已拒绝的纯思考历史、system/混合续轮，出站前后独立比对）。上面 11 月 11 日小节描述当时的严格边界。
 
 - 发布检查：`relay/claude_signature_release_test.go` 用带 system 通知的合成工具续轮和原生流式签名往返作镜像发布门槛；两项均实际通过才发布。`NEWAPI_CLAUDE_LONG_SIGNATURE_ATTACHMENT` 可本地回放 762 条消息的完整请求，模拟拒绝后仅删 143 个思考块，不把真实附件放入仓库。明确拒绝时 `ClaudeHelper` 只记录入站和传输前“正文非空、签名缺失”的数量，不记录思考正文或签名值；数量用于定位，不能验签或追溯客户端组装。
 

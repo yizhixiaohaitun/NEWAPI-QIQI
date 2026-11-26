@@ -129,7 +129,10 @@ type RelayInfo struct {
 	FirstByteWatch           *FirstByteWatch
 	// ClaimStreamOutput is set only for isolated stream race attempts. The
 	// adapter calls it before writing its first effective protocol frame.
-	ClaimStreamOutput            func() bool
+	ClaimStreamOutput func() bool
+	// ClaimClaudeSignatureRetry keeps pre-response compatibility retries gated
+	// by the stream race and shares the per-channel budget between attempts.
+	ClaimClaudeSignatureRetry    func(channelID int) bool
 	EffectiveStreamOutputClaimed bool
 	// ClaudeEmptyStreamReplaySafe is checked against the actual outbound request.
 	ClaudeEmptyStreamReplaySafe bool

@@ -61,8 +61,8 @@ func TestClaudeSignatureSystemUnsignedToolBoundary(t *testing.T) {
 	} {
 		for position := 0; position < 3; position++ {
 			t.Run(fmt.Sprintf("position=%d/system=%s", position, system), func(t *testing.T) {
-				// Completed historical thinking exists, but this active tool pair
-				// has none. It must not bypass the system/continuation boundary.
+				// The complete unsigned pair and the text-only system message stay
+				// in place. Only completed reasoning is removed after rejection.
 				tail := []string{
 					`{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"local","input":{}}]}`,
 					`{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}`,
@@ -76,9 +76,9 @@ func TestClaudeSignatureSystemUnsignedToolBoundary(t *testing.T) {
 				}
 				body = append(body, []byte("]}")...)
 				out, changed, lossy := prepareClaudeSignatureRecovery(body)
-				require.False(t, changed)
+				require.True(t, changed)
 				require.False(t, lossy)
-				require.Equal(t, body, out)
+				assertOnlyThinkingRemoved(t, body, out, 2)
 			})
 		}
 	}

@@ -299,16 +299,22 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 					info.ChannelId, newAPIError.StatusCode, countClaudeUnsignedThinking(claudeReq.Messages), countClaudeUnsignedThinking(outbound.Messages)))
 			}
 		}
-		if info.ClaimStreamOutput == nil && signatureRejected && len(retrySource) > 0 && !c.Writer.Written() &&
+		// A race lane may already have private protocol frames after an HTTP 200,
+		// even when Written() is false. Only an HTTP error before that stream
+		// starts can be replayed in the race. Keep the existing serial policy.
+		canRetrySignatureOnPath := info.ClaimStreamOutput == nil || (httpResp != nil && httpResp.StatusCode >= http.StatusBadRequest)
+		if canRetrySignatureOnPath && signatureRejected && len(retrySource) > 0 && !c.Writer.Written() &&
 			c.Request.Context().Err() == nil && (info.UpstreamContext == nil || info.UpstreamContext.Err() == nil) {
 			if body, changed, toolRecovery := prepareClaudeSignatureRecovery(retrySource); changed &&
-				(!info.RequireClaudeEmptyReplaySafe || canReplayEmptyClaudeStream(body)) && claimClaudeSignatureRetry(c, info.ChannelId) {
+				(!info.RequireClaudeEmptyReplaySafe || canReplayEmptyClaudeStream(body)) && claimClaudeSignatureRetry(c, info) {
 				toolThinkingRecovery = toolRecovery
 				requestBody = bytes.NewReader(body)
 				if checkEmptyStreamReplay {
 					info.ClaudeEmptyStreamReplaySafe = canReplayEmptyClaudeStream(body)
 				}
 				info.UpstreamRequestBodySize = int64(len(body))
+				// The retry may not return an upstream ID. Keep only its own ID.
+				c.Set(common.UpstreamRequestIdKey, "")
 				continue
 			}
 		}
