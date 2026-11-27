@@ -10,8 +10,10 @@
 
 - `setting/operation_setting/adaptive_routing_setting.go` 注册 `adaptive_routing_setting.enabled`，默认关闭；关闭保留旧选路，开启只在现有同优先级候选池内调整有效权重，不写回手动配置，不新增重试或后台探测请求。
 - `model/adaptive_routing.go` 管理本进程内、按渠道及原始模型隔离的最近20次可归因结果，至少5次才降流；有效权重为基础权重乘成功比例，系数最低5%，不代表固定5%流量。仅成功探测逐次恢复；24小时无样本、进程重启或有界存储淘汰后视为冷启动。
-- `model/channel_cache.go` / `model/ability.go` 在已有分组、模型/路径过滤、优先级和请求内失败排除之后调用同一选择器。全零权重池仍按等权池处理，混合池的零权重不被自动放大；亲和与指定渠道机制维持既有约束。
-- `service/adaptive_routing_observe.go` 对同步每次上游尝试三态归因，`controller/relay.go` / `controller/seedance_asset.go` 在取消前采样；用户取消、请求总预算超时、普通参数/内容拒绝及本地错误不记失败。异步任务提交不采样；HTTP200流内不确定软错误不误记成功。每次重试清理上一尝试流状态。
+- `model/channel_cache.go` / `model/ability.go` 分别保留缓存和数据库选择器的候选池语义，并与 `model/routing_weights.go` 共用候选池和出票计算。开启自适应时，同层全零仅把基础权重记为一，健康倍率不同仍不等概率；混合池里的零权重不出票。亲和与指定渠道机制维持既有约束。
+- 默认与经典主题左侧「路由权重」调用 `GET /api/channel/routing_weights`，选择实际分组、原始模型、请求路径和重试条件，展示当前节点的理论池内中签率（精确比为有效票数除以总票数），不测实流量或抽签旁路；旧数据库模式保留原来只按权重排序的查询，等权时按本次查询返回顺序计首末渠道的边界票差。窗口只统计已入样的分类，不保留原始错误或未入样原因；资产请求失败不一定来自上游。`PUT` 使用现有渠道写权限和旧值比较，只调整渠道级手工权重与优先级，更新该渠道所有现有能力记录并刷新本机缓存，不影响其他字段。
+- 路由面板回归入口：`model/routing_weights_test.go`、`controller/routing_weights_test.go`、`router/channel_router_test.go`，分别验证逐票概率及两种选择器、真实 HTTP 只读、写入与冲突、管理权限，并验证自动禁用不覆盖改权、并发缓存不回退。`controller/adaptive_routing_http_test.go` 使用本地上游验证实际入样与页面诊断口径。
+- `service/adaptive_routing_observe.go` 对同步每次上游尝试三态归因，`controller/relay.go` / `controller/seedance_asset.go` 在取消前采样；普通 Relay 中，用户取消、请求总预算超时和已识别的本地或普通参数/内容错误不记失败。异步任务提交和轮询不采样；竞速只归因归入主流程的那条尝试；HTTP 200流内可识别的上游错误可记败，不确定软错误不误记成功。每次重试清理上一尝试流状态。
 - 默认主题模型与路由 → 路由可靠性、经典主题监控设置提供 `自动分流` 开关；`routing-reliability-form.ts` 为默认主题表单映射/校验契约，独立翻译模块避免改大词库。
 - 回归入口：`model/adaptive_routing_test.go`、`model/adaptive_routing_distribution_test.go`、`service/adaptive_routing_observe_test.go`、`controller/adaptive_routing_http_test.go`，覆盖关闭、降流与回流、探测票数、模型隔离、容量/过期、并发、极端权重、两种选择路径及优先级和失败排除。真实Relay入口验证故障及恢复实际写入健康状态；前端表单测试与本地Chrome验证开关保存和刷新。
 

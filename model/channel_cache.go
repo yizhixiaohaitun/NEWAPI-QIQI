@@ -24,25 +24,42 @@ var channelsIDM map[int]*Channel                     // all channels include dis
 var channel2advancedCustomConfig map[int]*dto.AdvancedCustomConfig
 var channelSyncLock sync.RWMutex
 
+// Serialize the database read through publication, not just publication.
+// A refresh started earlier must not overwrite a later refresh's values.
+var channelRebuildLock sync.Mutex
+
 func InitChannelCache() {
-	if !common.MemoryCacheEnabled {
-		InvalidatePricingCache()
+	if common.MemoryCacheEnabled && !rebuildChannelCache() {
 		return
 	}
+	// Invalidation acquires updatePricingLock, which may nest channelSyncLock
+	// via GetPricing. Do not hold any channel cache lock while invalidating.
+	InvalidatePricingCache()
+}
+
+func rebuildChannelCache() bool {
+	channelRebuildLock.Lock()
+	defer channelRebuildLock.Unlock()
 	newChannelId2channel := make(map[int]*Channel)
 	newChannel2advancedCustomConfig := make(map[int]*dto.AdvancedCustomConfig)
 	var channels []*Channel
-	DB.Find(&channels)
+	if err := DB.Find(&channels).Error; err != nil {
+		common.SysLog(fmt.Sprintf("failed to load channels for cache: %v", err))
+		return false
+	}
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
 		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
+			if config := channel.routingAdvancedCustomConfig(); config != nil {
 				newChannel2advancedCustomConfig[channel.Id] = config
 			}
 		}
 	}
 	var abilities []*Ability
-	DB.Find(&abilities)
+	if err := DB.Find(&abilities).Error; err != nil {
+		common.SysLog(fmt.Sprintf("failed to load abilities for channel cache: %v", err))
+		return false
+	}
 	groups := make(map[string]bool)
 	for _, ability := range abilities {
 		groups[ability.Group] = true
@@ -57,6 +74,9 @@ func InitChannelCache() {
 		}
 		groups := strings.Split(channel.Group, ",")
 		for _, group := range groups {
+			if newGroup2model2channels[group] == nil {
+				newGroup2model2channels[group] = make(map[string][]int)
+			}
 			models := strings.Split(channel.Models, ",")
 			for _, model := range models {
 				if _, ok := newGroup2model2channels[group][model]; !ok {
@@ -96,12 +116,8 @@ func InitChannelCache() {
 	channelsIDM = newChannelId2channel
 	channel2advancedCustomConfig = newChannel2advancedCustomConfig
 	channelSyncLock.Unlock()
-	// Lock ordering: InvalidatePricingCache acquires updatePricingLock, and
-	// GetPricing (holding updatePricingLock) nests channelSyncLock.RLock via
-	// loadPricingAdvancedCustomConfigs. channelSyncLock MUST be released before
-	// invalidating the pricing cache, otherwise the reversed order deadlocks.
-	InvalidatePricingCache()
 	common.SysLog("channels synced from database")
+	return true
 }
 
 func SyncChannelCache(frequency int) {
@@ -128,126 +144,114 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
-	// First, try to find channels with the exact model name.
-	channels := filterChannelsByRequestPathAndModel(group2model2channels[group][model], requestPath, model)
-
-	// If no channels found, try to find channels with the normalized model name.
-	if len(channels) == 0 {
-		normalizedModel := ratio_setting.FormatMatchingModelName(model)
-		channels = filterChannelsByRequestPathAndModel(group2model2channels[group][normalizedModel], requestPath, model)
+	targetChannels, _, err := cachedRoutingPool(group, model, retry, requestPath, excluded)
+	if err != nil || len(targetChannels) == 0 {
+		return nil, err
 	}
-	if len(excluded) > 0 {
-		candidates := make([]int, 0, len(channels))
-		for _, channelID := range channels {
-			if !excluded[channelID] {
-				candidates = append(candidates, channelID)
-			}
-		}
-		channels = candidates
-	}
-
-	if len(channels) == 0 {
-		return nil, nil
-	}
-
-	// Retry indexes priority tiers among the candidates that remain after
-	// request-local failures are excluded. Start again at the highest still
-	// available tier so cache and DB paths cannot skip an untried priority.
-	if len(excluded) > 0 {
-		retry = 0
-	}
-
-	if len(channels) == 1 && !adaptiveEnabled {
-		if channel, ok := channelsIDM[channels[0]]; ok {
-			return channel, nil
-		}
-		return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channels[0])
-	}
-
-	uniquePriorities := make(map[int]bool)
-	for _, channelId := range channels {
-		if channel, ok := channelsIDM[channelId]; ok {
-			uniquePriorities[int(channel.GetPriority())] = true
-		} else {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
-		}
-	}
-	var sortedUniquePriorities []int
-	for priority := range uniquePriorities {
-		sortedUniquePriorities = append(sortedUniquePriorities, priority)
-	}
-	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
-
-	if retry >= len(uniquePriorities) {
-		retry = len(uniquePriorities) - 1
-	}
-	targetPriority := int64(sortedUniquePriorities[retry])
-
-	// get the priority for the given retry number
-	var sumWeight = 0
-	var targetChannels []*Channel
-	for _, channelId := range channels {
-		if channel, ok := channelsIDM[channelId]; ok {
-			if channel.GetPriority() == targetPriority {
-				if !adaptiveEnabled {
-					sumWeight += channel.GetWeight()
-				}
-				targetChannels = append(targetChannels, channel)
-			}
-		} else {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
-		}
-	}
-
-	if len(targetChannels) == 0 {
-		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
-	}
-
 	if adaptiveEnabled {
-		candidates := make([]adaptiveCandidate, 0, len(targetChannels))
-		for _, channel := range targetChannels {
-			var weight uint
-			if channel.Weight != nil {
-				weight = *channel.Weight
-			}
-			candidates = append(candidates, adaptiveCandidate{id: channel.Id, weight: weight})
-		}
-		id := selectAdaptiveCandidate(candidates, model, time.Now())
+		id := selectAdaptiveCandidate(cacheRoutingCandidates(targetChannels), model, time.Now())
 		if id == 0 {
 			return nil, nil
 		}
 		return channelsIDM[id], nil
 	}
-
-	// smoothing factor and adjustment
-	smoothingFactor := 1
-	smoothingAdjustment := 0
-
-	if sumWeight == 0 {
-		// when all channels have weight 0, set sumWeight to the number of channels and set smoothing adjustment to 100
-		// each channel's effective weight = 100
-		sumWeight = len(targetChannels) * 100
-		smoothingAdjustment = 100
-	} else if sumWeight/len(targetChannels) < 10 {
-		// when the average weight is less than 10, set smoothing factor to 100
-		smoothingFactor = 100
+	if len(targetChannels) == 1 {
+		return targetChannels[0], nil
 	}
-
-	// Calculate the total weight of all channels up to endIdx
-	totalWeight := sumWeight * smoothingFactor
-
-	// Generate a random value in the range [0, totalWeight)
-	randomWeight := rand.Intn(totalWeight)
-
-	// Find a channel based on its weight
+	factor, adjustment, total := legacyCacheRoutingWeights(targetChannels)
+	draw := rand.Intn(total)
 	for _, channel := range targetChannels {
-		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
-		if randomWeight < 0 {
+		draw -= channel.GetWeight()*factor + adjustment
+		if draw < 0 {
 			return channel, nil
 		}
 	}
-	// return null if no channel is not found
 	return nil, errors.New("channel not found")
+}
+
+// cachedRoutingPool is used by both the actual draw and the inspector. Caller
+// holds channelSyncLock. Model fallback is decided before request exclusions.
+func cachedRoutingPool(group, model string, retry int, requestPath string, excluded map[int]bool) ([]*Channel, string, error) {
+	matchedModel := model
+	channels := filterChannelsByRequestPathAndModel(group2model2channels[group][model], requestPath, model)
+	if len(channels) == 0 {
+		normalized := ratio_setting.FormatMatchingModelName(model)
+		if normalized != model {
+			channels = filterChannelsByRequestPathAndModel(group2model2channels[group][normalized], requestPath, model)
+			if len(channels) > 0 {
+				matchedModel = normalized
+			}
+		}
+	}
+	if len(excluded) > 0 {
+		candidates := make([]int, 0, len(channels))
+		for _, id := range channels {
+			if !excluded[id] {
+				candidates = append(candidates, id)
+			}
+		}
+		channels = candidates
+		retry = 0
+	}
+	if len(channels) == 0 {
+		return nil, matchedModel, nil
+	}
+	if len(channels) == 1 {
+		if ch, ok := channelsIDM[channels[0]]; ok {
+			return []*Channel{ch}, matchedModel, nil
+		}
+		return nil, matchedModel, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channels[0])
+	}
+	uniquePriorities := make(map[int64]bool)
+	priorities := make([]int64, 0)
+	for _, id := range channels {
+		ch, ok := channelsIDM[id]
+		if !ok {
+			return nil, matchedModel, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", id)
+		}
+		if priority := ch.GetPriority(); !uniquePriorities[priority] {
+			uniquePriorities[priority] = true
+			priorities = append(priorities, priority)
+		}
+	}
+	sort.Slice(priorities, func(i, j int) bool { return priorities[i] > priorities[j] })
+	targetPriority := priorities[min(retry, len(priorities)-1)]
+	var targetChannels []*Channel
+	for _, id := range channels {
+		if ch := channelsIDM[id]; ch.GetPriority() == targetPriority {
+			targetChannels = append(targetChannels, ch)
+		}
+	}
+	return targetChannels, matchedModel, nil
+}
+
+func cacheRoutingCandidates(channels []*Channel) []adaptiveCandidate {
+	candidates := make([]adaptiveCandidate, 0, len(channels))
+	for _, ch := range channels {
+		var weight uint
+		if ch.Weight != nil {
+			weight = *ch.Weight
+		}
+		candidates = append(candidates, adaptiveCandidate{id: ch.Id, weight: weight})
+	}
+	return candidates
+}
+
+func legacyCacheRoutingWeights(channels []*Channel) (factor, adjustment, total int) {
+	if len(channels) == 1 {
+		return 0, 1, 1 // the single legacy cache candidate skips the draw
+	}
+	var sum int
+	for _, channel := range channels {
+		sum += channel.GetWeight()
+	}
+	if sum == 0 {
+		return 1, 100, len(channels) * 100
+	}
+	if sum/len(channels) < 10 {
+		return 100, 0, sum * 100
+	}
+	return 1, 0, sum
 }
 
 // filterChannelsByRequestPathAndModel restricts candidates by request path and
@@ -261,21 +265,21 @@ func filterChannelsByRequestPathAndModel(channels []int, requestPath string, mod
 	}
 	filtered := make([]int, 0, len(channels))
 	for _, channelId := range channels {
-		channel, ok := channelsIDM[channelId]
-		if !ok {
-			// keep it so the downstream consistency error is raised as before
-			filtered = append(filtered, channelId)
-			continue
-		}
-		if channel.Type != constant.ChannelTypeAdvancedCustom {
-			filtered = append(filtered, channelId)
-			continue
-		}
-		if config := channel2advancedCustomConfig[channelId]; config != nil && config.SupportsPathForModel(requestPath, model) {
+		if cachedChannelSupportsRouting(channelId, requestPath, model) {
 			filtered = append(filtered, channelId)
 		}
 	}
 	return filtered
+}
+
+func cachedChannelSupportsRouting(id int, path, model string) bool {
+	channel, ok := channelsIDM[id]
+	if path == "" || !ok || channel.Type != constant.ChannelTypeAdvancedCustom {
+		// Keep missing rows so the existing downstream consistency error is raised.
+		return true
+	}
+	config := channel2advancedCustomConfig[id]
+	return config != nil && config.SupportsPathForModel(path, model)
 }
 
 func CacheGetChannel(id int) (*Channel, error) {
@@ -357,7 +361,7 @@ func CacheUpdateChannel(channel *Channel) {
 	}
 	delete(channel2advancedCustomConfig, channel.Id)
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
-		if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
+		if config := channel.routingAdvancedCustomConfig(); config != nil {
 			channel2advancedCustomConfig[channel.Id] = config
 		}
 	}

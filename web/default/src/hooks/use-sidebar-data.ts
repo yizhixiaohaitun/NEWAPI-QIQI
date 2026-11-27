@@ -26,8 +26,9 @@ import {
   LayoutDashboard,
   ListTodo,
   MessageSquare,
-  ScanSearch,
   Radio,
+  Scale,
+  ScanSearch,
   ServerCog,
   Settings,
   SlidersHorizontal,
@@ -40,7 +41,9 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarData } from '@/components/layout/types'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -50,6 +53,9 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(): SidebarData {
   const { t } = useTranslation()
+  const canReadChannels = useAuthStore((state) =>
+    hasPermission(state.auth.user, 'channel', 'read')
+  )
 
   return {
     navGroups: [
@@ -132,6 +138,15 @@ export function useSidebarData(): SidebarData {
             url: '/channels',
             icon: Radio,
           },
+          ...(canReadChannels
+            ? [
+                {
+                  title: t('Routing Weights'),
+                  url: '/routing-weights',
+                  icon: Scale,
+                },
+              ]
+            : []),
           {
             title: t('Model Probe'),
             url: '/model-probe',

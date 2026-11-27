@@ -97,6 +97,11 @@ func TestAdaptiveRoutingRealRelayHTTP(t *testing.T) {
 		require.NotEqual(t, 200, request())
 	}
 	require.InDelta(t, 0.05, model.AdaptiveRoutingMultiplier(1983, "adaptive-http-model"), 0.0001)
+	preview, err := model.GetRoutingWeightSnapshot("adaptive-http-group", "adaptive-http-model", "/v1/chat/completions", 0, nil)
+	require.NoError(t, err)
+	require.Len(t, preview.Rows, 1)
+	require.Equal(t, map[string]int{"upstream_5xx": 5}, preview.Rows[0].Health.FailureReasons)
+	require.Equal(t, "100", *preview.Rows[0].ChancePercent)
 	require.Equal(t, 1.0, model.AdaptiveRoutingMultiplier(1983, "another-model"))
 	failing.Store(false)
 	for i := 0; i < 5; i++ {

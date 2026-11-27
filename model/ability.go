@@ -149,6 +149,8 @@ func GetAllEnableAbilities() []Ability {
 	return abilities
 }
 
+var errRoutingPriorityMissing = errors.New("数据库一致性被破坏")
+
 func getPriority(group string, model string, retry int) (int, error) {
 
 	var priorities []int
@@ -165,7 +167,7 @@ func getPriority(group string, model string, retry int) (int, error) {
 
 	if len(priorities) == 0 {
 		// 如果没有查询到优先级，则返回错误
-		return 0, errors.New("数据库一致性被破坏")
+		return 0, errRoutingPriorityMissing
 	}
 
 	// 确定要使用的优先级
@@ -202,8 +204,39 @@ func GetChannel(group string, model string, retry int, requestPath string) (*Cha
 // with request-local failed channel filtering.
 func GetChannelExcluding(group string, model string, retry int, requestPath string, excluded map[int]bool) (*Channel, error) {
 	adaptiveEnabled := operation_setting.GetAdaptiveRoutingSetting().Enabled
-	var abilities []Ability
+	abilities, _, err := databaseRoutingPool(group, model, retry, requestPath, excluded)
+	if err != nil || len(abilities) == 0 {
+		return nil, err
+	}
+	var id int
+	if adaptiveEnabled {
+		id = selectAdaptiveCandidate(abilityRoutingCandidates(abilities), model, time.Now())
+	} else {
+		var total uint
+		for i := range abilities {
+			total += legacyDBRoutingTickets(abilities, i)
+		}
+		draw := common.GetRandomInt(int(total))
+		for i, ability := range abilities {
+			draw -= int(legacyDBRoutingTickets(abilities, i))
+			if draw < 0 {
+				id = ability.ChannelId
+				break
+			}
+		}
+	}
+	if id == 0 {
+		return nil, nil
+	}
+	channel := Channel{Id: id}
+	err = DB.First(&channel, "id = ?", id).Error
+	return &channel, err
+}
 
+// databaseRoutingPool preserves the DB selector's ordering: without exclusions
+// tier is chosen before paths are filtered, unlike the cache selector.
+func databaseRoutingPool(group, model string, retry int, requestPath string, excluded map[int]bool) ([]Ability, *int64, error) {
+	var abilities []Ability
 	var err error
 	var channelQuery *gorm.DB
 	if len(excluded) > 0 {
@@ -224,75 +257,66 @@ func GetChannelExcluding(group string, model string, retry int, requestPath stri
 		channelQuery, err = getChannelQuery(group, model, retry)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
-	} else {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
-	}
+	// Keep the original query order: the legacy draw assigns its boundary
+	// ticket according to the order returned by this statement.
+	err = channelQuery.Order("weight DESC").Find(&abilities).Error
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var priority *int64
+	if len(abilities) > 0 && len(excluded) == 0 {
+		value := routingAbilityPriority(abilities[0])
+		priority = &value
 	}
 	abilities = filterAbilitiesByRequestPathAndModel(abilities, requestPath, model)
-	if len(excluded) > 0 {
-		var highestPriority *int64
-		for i := range abilities {
-			priority := int64(0)
-			if abilities[i].Priority != nil {
-				priority = *abilities[i].Priority
-			}
-			if highestPriority == nil || priority > *highestPriority {
-				highestPriority = &priority
+	if len(excluded) != 0 {
+		for _, ability := range abilities {
+			value := routingAbilityPriority(ability)
+			if priority == nil || value > *priority {
+				priority = &value
 			}
 		}
-		candidates := make([]Ability, 0, len(abilities))
-		if highestPriority != nil {
-			for _, ability := range abilities {
-				priority := int64(0)
-				if ability.Priority != nil {
-					priority = *ability.Priority
-				}
-				if priority == *highestPriority {
-					candidates = append(candidates, ability)
-				}
+		pool := abilities[:0]
+		for _, ability := range abilities {
+			if routingAbilityPriority(ability) == *priority {
+				pool = append(pool, ability)
 			}
 		}
-		abilities = candidates
+		abilities = pool
 	}
-	channel := Channel{}
-	if len(abilities) > 0 {
-		if adaptiveEnabled {
-			candidates := make([]adaptiveCandidate, 0, len(abilities))
-			for _, ability := range abilities {
-				candidates = append(candidates, adaptiveCandidate{id: ability.ChannelId, weight: ability.Weight})
-			}
-			channel.Id = selectAdaptiveCandidate(candidates, model, time.Now())
-			if channel.Id == 0 {
-				return nil, nil
-			}
-		} else {
-			// Randomly choose one
-			weightSum := uint(0)
-			for _, ability_ := range abilities {
-				weightSum += ability_.Weight + 10
-			}
-			// Randomly choose one
-			weight := common.GetRandomInt(int(weightSum))
-			for _, ability_ := range abilities {
-				weight -= int(ability_.Weight) + 10
-				//log.Printf("weight: %d, ability weight: %d", weight, *ability_.Weight)
-				if weight <= 0 {
-					channel.Id = ability_.ChannelId
-					break
-				}
-			}
-		}
-	} else {
-		return nil, nil
+	return abilities, priority, nil
+}
+
+func routingAbilityPriority(ability Ability) int64 {
+	if ability.Priority != nil {
+		return *ability.Priority
 	}
-	err = DB.First(&channel, "id = ?", channel.Id).Error
-	return &channel, err
+	return 0
+}
+
+func abilityRoutingCandidates(abilities []Ability) []adaptiveCandidate {
+	candidates := make([]adaptiveCandidate, 0, len(abilities))
+	for _, ability := range abilities {
+		candidates = append(candidates, adaptiveCandidate{id: ability.ChannelId, weight: ability.Weight})
+	}
+	return candidates
+}
+
+// The old DB draw starts at 0 and stopped at <= 0 after subtracting
+// Weight+10. These tickets are equivalent for exactly that returned order:
+// when there is more than one row, the first gets one from the last.
+func legacyDBRoutingTickets(abilities []Ability, i int) uint {
+	tickets := abilities[i].Weight + 10
+	if len(abilities) > 1 {
+		if i == 0 {
+			tickets++
+		} else if i == len(abilities)-1 {
+			tickets--
+		}
+	}
+	return tickets
 }
 
 // filterAbilitiesByRequestPathAndModel restricts candidates by request path and
@@ -316,7 +340,7 @@ func filterAbilitiesByRequestPathAndModel(abilities []Ability, requestPath strin
 	}
 
 	var channels []*Channel
-	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
+	if err := DB.Select("id", "type", "settings").Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
 		// On error, fall back to unfiltered candidates to avoid blocking selection
 		return abilities
 	}
@@ -324,7 +348,7 @@ func filterAbilitiesByRequestPathAndModel(abilities []Ability, requestPath strin
 	advancedConfigs := make(map[int]*dto.AdvancedCustomConfig)
 	for _, channel := range channels {
 		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			advancedConfigs[channel.Id] = channel.GetOtherSettings().AdvancedCustom
+			advancedConfigs[channel.Id] = channel.routingAdvancedCustomConfig()
 		}
 	}
 

@@ -33,6 +33,7 @@ import { Nav, Divider, Button } from '@douyinfe/semi-ui';
 const routerMap = {
   home: '/',
   channel: '/console/channel',
+  routing_weights: '/console/routing-weights',
   token: '/console/token',
   redemption: '/console/redemption',
   topup: '/console/topup',
@@ -58,6 +59,7 @@ const SiderBar = ({ onNavigate = () => {} }) => {
     isModuleVisible,
     hasSectionVisibleModules,
     loading: sidebarLoading,
+    canReadChannels,
   } = useSidebar();
 
   const showSkeleton = useMinimumLoadingTime(sidebarLoading, 200);
@@ -154,6 +156,12 @@ const SiderBar = ({ onNavigate = () => {} }) => {
         className: isAdmin() ? '' : 'tableHiddle',
       },
       {
+        text: t('路由权重'),
+        itemKey: 'routing_weights',
+        to: '/routing-weights',
+        className: isAdmin() ? '' : 'tableHiddle',
+      },
+      {
         text: t('订阅管理'),
         itemKey: 'subscription',
         to: '/subscription',
@@ -192,13 +200,12 @@ const SiderBar = ({ onNavigate = () => {} }) => {
     ];
 
     // 根据配置过滤项目
-    const filteredItems = items.filter((item) => {
-      const configVisible = isModuleVisible('admin', item.itemKey);
-      return configVisible;
-    });
-
-    return filteredItems;
-  }, [isAdmin(), isRoot(), t, isModuleVisible]);
+    return items.filter((item) =>
+      item.itemKey === 'routing_weights'
+        ? canReadChannels && isModuleVisible('admin', 'channel')
+        : isModuleVisible('admin', item.itemKey),
+    );
+  }, [isAdmin(), isRoot(), t, isModuleVisible, canReadChannels]);
 
   const chatMenuItems = useMemo(() => {
     const items = [

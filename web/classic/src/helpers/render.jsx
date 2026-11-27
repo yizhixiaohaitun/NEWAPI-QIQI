@@ -73,6 +73,7 @@ import {
   CheckSquare,
   CreditCard,
   Layers,
+  Scale,
   Gift,
   User,
   Settings,
@@ -138,6 +139,8 @@ export function getLucideIcon(key, selected = false) {
       return <CreditCard {...commonProps} color={iconColor} />;
     case 'channel':
       return <Layers {...commonProps} color={iconColor} />;
+    case 'routing_weights':
+      return <Scale {...commonProps} color={iconColor} />;
     case 'redemption':
       return <Gift {...commonProps} color={iconColor} />;
     case 'user':

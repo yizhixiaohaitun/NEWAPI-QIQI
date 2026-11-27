@@ -43,6 +43,7 @@ import { Route as AuthenticatedUsageLogsIndexRouteImport } from './routes/_authe
 import { Route as AuthenticatedSystemSettingsIndexRouteImport } from './routes/_authenticated/system-settings/index'
 import { Route as AuthenticatedSystemInfoIndexRouteImport } from './routes/_authenticated/system-info/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
+import { Route as AuthenticatedRoutingWeightsIndexRouteImport } from './routes/_authenticated/routing-weights/index'
 import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
 import { Route as AuthenticatedQiqIndexRouteImport } from './routes/_authenticated/qiq/index'
 import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authenticated/profile/index'
@@ -54,8 +55,8 @@ import { Route as AuthenticatedInvitationIndexRouteImport } from './routes/_auth
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
 import { Route as AuthenticatedUsageLogsSectionRouteImport } from './routes/_authenticated/usage-logs/$section'
-import { Route as AuthenticatedQiqChannelPurityRouteImport } from './routes/_authenticated/qiq/channel-purity'
 import { Route as AuthenticatedQiqContextLogsRouteImport } from './routes/_authenticated/qiq/context-logs'
+import { Route as AuthenticatedQiqChannelPurityRouteImport } from './routes/_authenticated/qiq/channel-purity'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
@@ -250,6 +251,12 @@ const AuthenticatedSubscriptionsIndexRoute =
     path: '/subscriptions/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedRoutingWeightsIndexRoute =
+  AuthenticatedRoutingWeightsIndexRouteImport.update({
+    id: '/routing-weights/',
+    path: '/routing-weights/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedRedemptionCodesIndexRoute =
   AuthenticatedRedemptionCodesIndexRouteImport.update({
     id: '/redemption-codes/',
@@ -314,16 +321,16 @@ const AuthenticatedUsageLogsSectionRoute =
     path: '/usage-logs/$section',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedQiqChannelPurityRoute =
-  AuthenticatedQiqChannelPurityRouteImport.update({
-    id: '/qiq/channel-purity',
-    path: '/qiq/channel-purity',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 const AuthenticatedQiqContextLogsRoute =
   AuthenticatedQiqContextLogsRouteImport.update({
     id: '/qiq/context-logs',
     path: '/qiq/context-logs',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedQiqChannelPurityRoute =
+  AuthenticatedQiqChannelPurityRouteImport.update({
+    id: '/qiq/channel-purity',
+    path: '/qiq/channel-purity',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedModelsSectionRoute =
@@ -483,6 +490,7 @@ export interface FileRoutesByFullPath {
   '/profile/': typeof AuthenticatedProfileIndexRoute
   '/qiq/': typeof AuthenticatedQiqIndexRoute
   '/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
+  '/routing-weights/': typeof AuthenticatedRoutingWeightsIndexRoute
   '/subscriptions/': typeof AuthenticatedSubscriptionsIndexRoute
   '/system-info/': typeof AuthenticatedSystemInfoIndexRoute
   '/system-settings/': typeof AuthenticatedSystemSettingsIndexRoute
@@ -548,6 +556,7 @@ export interface FileRoutesByTo {
   '/profile': typeof AuthenticatedProfileIndexRoute
   '/qiq': typeof AuthenticatedQiqIndexRoute
   '/redemption-codes': typeof AuthenticatedRedemptionCodesIndexRoute
+  '/routing-weights': typeof AuthenticatedRoutingWeightsIndexRoute
   '/subscriptions': typeof AuthenticatedSubscriptionsIndexRoute
   '/system-info': typeof AuthenticatedSystemInfoIndexRoute
   '/system-settings': typeof AuthenticatedSystemSettingsIndexRoute
@@ -617,6 +626,7 @@ export interface FileRoutesById {
   '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
   '/_authenticated/qiq/': typeof AuthenticatedQiqIndexRoute
   '/_authenticated/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
+  '/_authenticated/routing-weights/': typeof AuthenticatedRoutingWeightsIndexRoute
   '/_authenticated/subscriptions/': typeof AuthenticatedSubscriptionsIndexRoute
   '/_authenticated/system-info/': typeof AuthenticatedSystemInfoIndexRoute
   '/_authenticated/system-settings/': typeof AuthenticatedSystemSettingsIndexRoute
@@ -685,6 +695,7 @@ export interface FileRouteTypes {
     | '/profile/'
     | '/qiq/'
     | '/redemption-codes/'
+    | '/routing-weights/'
     | '/subscriptions/'
     | '/system-info/'
     | '/system-settings/'
@@ -750,6 +761,7 @@ export interface FileRouteTypes {
     | '/profile'
     | '/qiq'
     | '/redemption-codes'
+    | '/routing-weights'
     | '/subscriptions'
     | '/system-info'
     | '/system-settings'
@@ -818,6 +830,7 @@ export interface FileRouteTypes {
     | '/_authenticated/profile/'
     | '/_authenticated/qiq/'
     | '/_authenticated/redemption-codes/'
+    | '/_authenticated/routing-weights/'
     | '/_authenticated/subscriptions/'
     | '/_authenticated/system-info/'
     | '/_authenticated/system-settings/'
@@ -1103,6 +1116,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedSubscriptionsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/routing-weights/': {
+      id: '/_authenticated/routing-weights/'
+      path: '/routing-weights'
+      fullPath: '/routing-weights/'
+      preLoaderRoute: typeof AuthenticatedRoutingWeightsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/redemption-codes/': {
       id: '/_authenticated/redemption-codes/'
       path: '/redemption-codes'
@@ -1180,18 +1200,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedUsageLogsSectionRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/qiq/channel-purity': {
-      id: '/_authenticated/qiq/channel-purity'
-      path: '/qiq/channel-purity'
-      fullPath: '/qiq/channel-purity'
-      preLoaderRoute: typeof AuthenticatedQiqChannelPurityRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
     '/_authenticated/qiq/context-logs': {
       id: '/_authenticated/qiq/context-logs'
       path: '/qiq/context-logs'
       fullPath: '/qiq/context-logs'
       preLoaderRoute: typeof AuthenticatedQiqContextLogsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/qiq/channel-purity': {
+      id: '/_authenticated/qiq/channel-purity'
+      path: '/qiq/channel-purity'
+      fullPath: '/qiq/channel-purity'
+      preLoaderRoute: typeof AuthenticatedQiqChannelPurityRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/models/$section': {
@@ -1433,6 +1453,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
   AuthenticatedQiqIndexRoute: typeof AuthenticatedQiqIndexRoute
   AuthenticatedRedemptionCodesIndexRoute: typeof AuthenticatedRedemptionCodesIndexRoute
+  AuthenticatedRoutingWeightsIndexRoute: typeof AuthenticatedRoutingWeightsIndexRoute
   AuthenticatedSubscriptionsIndexRoute: typeof AuthenticatedSubscriptionsIndexRoute
   AuthenticatedSystemInfoIndexRoute: typeof AuthenticatedSystemInfoIndexRoute
   AuthenticatedUsageLogsIndexRoute: typeof AuthenticatedUsageLogsIndexRoute
@@ -1462,6 +1483,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedQiqIndexRoute: AuthenticatedQiqIndexRoute,
   AuthenticatedRedemptionCodesIndexRoute:
     AuthenticatedRedemptionCodesIndexRoute,
+  AuthenticatedRoutingWeightsIndexRoute: AuthenticatedRoutingWeightsIndexRoute,
   AuthenticatedSubscriptionsIndexRoute: AuthenticatedSubscriptionsIndexRoute,
   AuthenticatedSystemInfoIndexRoute: AuthenticatedSystemInfoIndexRoute,
   AuthenticatedUsageLogsIndexRoute: AuthenticatedUsageLogsIndexRoute,

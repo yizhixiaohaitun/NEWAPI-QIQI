@@ -69,9 +69,9 @@ func RelaySeedanceAsset(c *gin.Context) {
 		result, taskErr = relay.RelaySeedanceAsset(c, relayInfo)
 		requestContextErr := c.Request.Context().Err()
 		upstreamContextErr := upstreamCtx.Err()
-		outcome := service.AdaptiveAssetOutcome(taskErr, requestContextErr, requestUpstreamCtx.Err())
+		outcome, failureReason := service.AdaptiveAssetObservation(taskErr, requestContextErr, requestUpstreamCtx.Err())
 		if outcome != service.AdaptiveRoutingIgnore {
-			model.RecordAdaptiveRoutingOutcome(channel.Id, relayInfo.OriginModelName, outcome == service.AdaptiveRoutingSuccess)
+			model.RecordAdaptiveRoutingOutcome(channel.Id, relayInfo.OriginModelName, outcome == service.AdaptiveRoutingSuccess, failureReason)
 		}
 		cancelUpstream()
 		if requestContextErr != nil {
