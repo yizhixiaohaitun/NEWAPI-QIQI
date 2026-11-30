@@ -2,12 +2,14 @@ package service
 
 import (
 	"errors"
+	"maps"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -16,7 +18,11 @@ type RetryParam struct {
 	TokenGroup  string
 	ModelName   string
 	RequestPath string
+	Stream      bool
 	Retry       *int
+
+	// A selection preference for the first adaptive retry, not a hard exclusion.
+	FirstFailedMultiKeyChannelID int
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -59,6 +65,25 @@ func (p *RetryParam) IncreaseRetry() bool {
 	return true
 }
 
+func (p *RetryParam) selectFromGroup(group string, priorityRetry int, failedChannels map[int]bool) (*model.Channel, error) {
+	channel, err := model.GetRandomSatisfiedChannelForExperience(group, p.ModelName, priorityRetry, p.RequestPath, failedChannels, p.Stream)
+	if err != nil || channel == nil || priorityRetry != 1 || channel.Id != p.FirstFailedMultiKeyChannelID ||
+		!operation_setting.GetAdaptiveRoutingSetting().Enabled {
+		return channel, err
+	}
+
+	// The first draw may have been a recovery probe. If advancing tiers picked
+	// that same channel again, prefer the best remaining eligible candidate.
+	// Do not persist the exclusion: without an alternative, rotate the key.
+	preferUntried := maps.Clone(failedChannels)
+	preferUntried[channel.Id] = true
+	alternative, err := model.GetRandomSatisfiedChannelForExperience(group, p.ModelName, priorityRetry, p.RequestPath, preferUntried, p.Stream)
+	if alternative != nil || err != nil {
+		return alternative, err
+	}
+	return channel, nil
+}
+
 // CacheGetRandomSatisfiedChannel selects a channel for the requested group.
 // For an auto group, the first selection follows the configured group order.
 // With cross-group retry enabled, each later attempt starts at the next
@@ -75,7 +100,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		}
 	}
 	if param.TokenGroup != "auto" {
-		channel, err := model.GetRandomSatisfiedChannelExcluding(param.TokenGroup, param.ModelName, param.GetRetry(), param.RequestPath, failedChannels)
+		channel, err := param.selectFromGroup(param.TokenGroup, param.GetRetry(), failedChannels)
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}
@@ -121,7 +146,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		}
 		logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-		channel, _ := model.GetRandomSatisfiedChannelExcluding(autoGroup, param.ModelName, priorityRetry, param.RequestPath, failedChannels)
+		channel, _ := param.selectFromGroup(autoGroup, priorityRetry, failedChannels)
 		if channel == nil {
 			logger.LogDebug(param.Ctx, "No available channel in group %s for model %s, trying next group", autoGroup, param.ModelName)
 			continue

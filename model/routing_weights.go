@@ -38,10 +38,12 @@ type RoutingWeightSnapshot struct {
 	ObservedAt     int64              `json:"observed_at"`
 	MemoryCache    bool               `json:"memory_cache"`
 	Adaptive       bool               `json:"adaptive_enabled"`
+	Experience     string             `json:"experience"`
 	WindowSize     int                `json:"window_size"`
 	MinimumSamples int                `json:"minimum_samples"`
 	MatchedModel   string             `json:"matched_model"`
-	Priority       *string            `json:"priority"`
+	Priority       *string            `json:"priority"` // selected manual priority within the primary smoothness band
+	SmoothnessTier *int               `json:"smoothness_tier"`
 	TotalTickets   string             `json:"total_tickets"`
 	Rows           []RoutingWeightRow `json:"rows"`
 }
@@ -62,12 +64,18 @@ type RoutingWeightRow struct {
 }
 
 type RoutingWeightHealth struct {
-	State          string         `json:"state"`
-	Multiplier     float64        `json:"multiplier"`
-	Successes      int            `json:"successes"`
-	Failures       int            `json:"failures"`
-	LastSampleAt   *int64         `json:"last_sample_at"`
-	FailureReasons map[string]int `json:"failure_reasons"`
+	State           string         `json:"state"`
+	Multiplier      float64        `json:"multiplier"`
+	Successes       int            `json:"successes"`
+	Failures        int            `json:"failures"`
+	LastSampleAt    *int64         `json:"last_sample_at"`
+	FailureReasons  map[string]int `json:"failure_reasons"`
+	ProblemCount    int            `json:"problem_count"`
+	ProblemPercent  float64        `json:"problem_percent"`
+	SlowStartCount  int            `json:"slow_start_count"`
+	StallCount      int            `json:"stall_count"`
+	QuickRetryCount int            `json:"quick_retry_count"`
+	SmoothnessTier  int            `json:"smoothness_tier"`
 }
 
 type checkedRoutingRow struct {
@@ -85,10 +93,18 @@ type inspectedRoutingPool struct {
 }
 
 func GetRoutingWeightSnapshot(group, model, path string, retry int, excluded map[int]bool) (RoutingWeightSnapshot, error) {
+	return GetRoutingWeightSnapshotForExperience(group, model, path, retry, excluded, false)
+}
+
+func GetRoutingWeightSnapshotForExperience(group, model, path string, retry int, excluded map[int]bool, stream bool) (RoutingWeightSnapshot, error) {
+	experience := "nonstream"
+	if stream {
+		experience = "stream"
+	}
 	out := RoutingWeightSnapshot{
 		Node: common.GetNodeIdentity().Name, NodeStartedAt: common.StartTime,
 		MemoryCache: common.MemoryCacheEnabled, Adaptive: operation_setting.GetAdaptiveRoutingSetting().Enabled,
-		WindowSize: adaptiveWindow, MinimumSamples: adaptiveMinimumSamples,
+		Experience: experience, WindowSize: adaptiveWindow, MinimumSamples: adaptiveMinimumSamples,
 		Rows: []RoutingWeightRow{},
 	}
 	var pool inspectedRoutingPool
@@ -128,28 +144,40 @@ func GetRoutingWeightSnapshot(group, model, path string, retry int, excluded map
 			pool.rows[id] = row
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := pool.rows[ids[i]], pool.rows[ids[j]]
-		if a.InPool != b.InPool {
-			return a.InPool
-		}
-		if a.sourcePriority != b.sourcePriority {
-			return a.sourcePriority > b.sourcePriority
-		}
-		return a.ID < b.ID
-	})
-
-	health, percentages, now := adaptiveRouting.routingWeightHealth(ids, model, out.Adaptive)
+	health, grades, now := adaptiveRouting.routingWeightHealth(ids, model, out.Adaptive, stream)
 	out.ObservedAt = now.Unix()
 	tickets := pool.legacy
 	total := new(big.Int)
 	var baseline map[int]*big.Int
 	var baselineTotal *big.Int
+	eligible := make(map[int]bool, len(pool.candidates))
 	if out.Adaptive {
-		tickets, total = adaptiveRoutingTickets(pool.candidates, func(id int) int64 { return percentages[id] })
-		var baselineTickets []*big.Int
-		baselineTickets, baselineTotal = adaptiveRoutingTickets(pool.candidates, func(int) int64 { return 100 })
-		baseline = routingTicketsByChannel(pool.candidates, baselineTickets)
+		plan := adaptiveRoutingPlan(pool.candidates, grades, retry, len(excluded) != 0)
+		if plan.primary != nil {
+			v := strconv.FormatInt(plan.primary.priority, 10)
+			out.Priority, out.SmoothnessTier = &v, &plan.primary.smoothness
+		}
+		tickets, total = plan.tickets, plan.total
+		manual := adaptiveRoutingPlan(pool.candidates, nil, retry, len(excluded) != 0)
+		baseline, baselineTotal = routingTicketsByChannel(pool.candidates, manual.tickets), manual.total
+		for i, c := range pool.candidates {
+			eligible[c.id] = true
+			row := pool.rows[c.id]
+			row.InPool = tickets[i] != nil
+			if row.Reason != "missing_channel" {
+				switch {
+				case row.InPool && grades[c.id].tier > plan.primary.smoothness:
+					row.Reason = "recovery_probe"
+				case !row.InPool && grades[c.id].tier > plan.primary.smoothness:
+					row.Reason = "worse_smoothness"
+				case !row.InPool && grades[c.id].tier < plan.primary.smoothness:
+					row.Reason = "retry_skipped_smoothness"
+				case !row.InPool:
+					row.Reason = "other_priority"
+				}
+			}
+			pool.rows[c.id] = row
+		}
 	} else {
 		for _, n := range tickets {
 			if n.Sign() < 0 {
@@ -169,15 +197,38 @@ func GetRoutingWeightSnapshot(group, model, path string, retry int, excluded map
 			withTickets++
 		}
 	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := pool.rows[ids[i]], pool.rows[ids[j]]
+		if eligible[a.ID] != eligible[b.ID] {
+			return eligible[a.ID]
+		}
+		if eligible[a.ID] && grades[a.ID].tier != grades[b.ID].tier {
+			return grades[a.ID].tier < grades[b.ID].tier
+		}
+		if a.InPool != b.InPool {
+			return a.InPool
+		}
+		if eligible[a.ID] && grades[a.ID].percent != grades[b.ID].percent {
+			return grades[a.ID].percent > grades[b.ID].percent
+		}
+		if a.sourcePriority != b.sourcePriority {
+			return a.sourcePriority > b.sourcePriority
+		}
+		return a.ID < b.ID
+	})
 	for _, id := range ids {
 		row := pool.rows[id].RoutingWeightRow
 		row.Health = health[id]
+		if eligible[id] {
+			unadjusted := baseline[id]
+			if unadjusted == nil {
+				unadjusted = new(big.Int)
+			}
+			row.BaselineChancePercent = routingChancePercent(unadjusted, baselineTotal)
+		}
 		if n := byID[id]; n != nil {
 			row.Tickets = n.String()
 			row.ChancePercent = routingChancePercent(n, total)
-			if unadjusted := baseline[id]; unadjusted != nil {
-				row.BaselineChancePercent = routingChancePercent(unadjusted, baselineTotal)
-			}
 			if row.Reason == "in_pool" {
 				if n.Sign() == 0 {
 					row.Reason = "no_tickets"
@@ -231,7 +282,7 @@ func routingWeightChannels(ids []int) (map[int]Channel, error) {
 func inspectCacheRoutingPool(group, model, path string, retry int, excluded map[int]bool, adaptive bool) (inspectedRoutingPool, error) {
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
-	target, matched, err := cachedRoutingPool(group, model, retry, path, excluded)
+	target, matched, err := cachedRoutingPool(group, model, retry, path, excluded, adaptive)
 	pool := inspectedRoutingPool{matchedModel: matched, rows: make(map[int]checkedRoutingRow)}
 	if err != nil {
 		return pool, err
@@ -304,7 +355,7 @@ func routingListHas(list, value string) bool {
 
 func inspectDBRoutingPool(group, model, path string, retry int, excluded map[int]bool, adaptive bool) (inspectedRoutingPool, error) {
 	pool := inspectedRoutingPool{matchedModel: model, rows: make(map[int]checkedRoutingRow)}
-	target, priority, err := databaseRoutingPool(group, model, retry, path, excluded)
+	target, priority, err := databaseRoutingPool(group, model, retry, path, excluded, adaptive)
 	if err != nil && !errors.Is(err, errRoutingPriorityMissing) {
 		return pool, err
 	}
@@ -371,6 +422,9 @@ func inspectDBRoutingPool(group, model, path string, retry int, excluded map[int
 func routingTicketsByChannel(candidates []adaptiveCandidate, tickets []*big.Int) map[int]*big.Int {
 	byID := make(map[int]*big.Int, len(candidates))
 	for i, c := range candidates {
+		if tickets[i] == nil {
+			continue
+		}
 		if prev := byID[c.id]; prev != nil {
 			prev.Add(prev, tickets[i])
 		} else {
@@ -397,43 +451,50 @@ func routingChancePercent(n, total *big.Int) *string {
 	return &value
 }
 
-func (s *adaptiveStore) routingWeightHealth(ids []int, model string, enabled bool) (map[int]RoutingWeightHealth, map[int]int64, time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *adaptiveStore) routingWeightHealth(ids []int, model string, enabled, stream bool) (map[int]RoutingWeightHealth, map[int]adaptiveGrade, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	now := time.Now()
 	presentation := make(map[int]RoutingWeightHealth, len(ids))
-	percentages := make(map[int]int64, len(ids))
+	grades := make(map[int]adaptiveGrade, len(ids))
 	for _, id := range ids {
-		view := RoutingWeightHealth{State: "no_samples", Multiplier: 1, FailureReasons: make(map[string]int)}
-		percent := int64(100)
-		if e := s.entries[adaptiveKey{id, model}]; e != nil {
-			h := e.Value.(*adaptiveHealth)
-			if now.Sub(h.last) < adaptiveExpiry {
-				last := h.last.Unix()
-				view.Successes, view.Failures, view.LastSampleAt = h.successes, h.count-h.successes, &last
-				for i := 0; i < h.count; i++ {
-					if !h.outcomes[i] {
-						view.FailureReasons[h.reasons[i].key()]++
-					}
+		view := RoutingWeightHealth{State: "no_samples", FailureReasons: make(map[string]int)}
+		h := s.liveHealthLocked(adaptiveKey{id, model, stream}, now)
+		grade := h.grade()
+		if h != nil {
+			last := h.last.Unix()
+			view.Successes, view.Failures, view.LastSampleAt = h.successes, h.count-h.successes, &last
+			view.ProblemCount, view.ProblemPercent = h.problems, 100*float64(h.problems)/float64(h.count)
+			for _, sample := range h.samples[:h.count] {
+				if !sample.success {
+					view.FailureReasons[sample.reason.key()]++
 				}
-				switch {
-				case h.count < adaptiveMinimumSamples:
-					view.State = "insufficient"
-				case h.percent() < 100:
-					view.State = "reduced"
-				default:
-					view.State = "full"
+				if sample.slowStart {
+					view.SlowStartCount++
 				}
-				percent = h.percent()
+				if sample.stall {
+					view.StallCount++
+				}
+				if sample.quickRetry {
+					view.QuickRetryCount++
+				}
+			}
+			switch {
+			case h.count < adaptiveMinimumSamples:
+				view.State = "insufficient"
+			case grade.percent < 100:
+				view.State = "reduced"
+			default:
+				view.State = "full"
 			}
 		}
 		if !enabled {
-			view.State, percent = "disabled", 100
+			view.State, grade = "disabled", adaptiveGrade{percent: 100}
 		}
-		view.Multiplier = float64(percent) / 100
-		presentation[id], percentages[id] = view, percent
+		view.Multiplier, view.SmoothnessTier = float64(grade.percent)/100, grade.tier
+		presentation[id], grades[id] = view, grade
 	}
-	return presentation, percentages, now
+	return presentation, grades, now
 }
 
 var ErrRoutingWeightConflict = errors.New("渠道权重或优先级已变更，请刷新后重试")

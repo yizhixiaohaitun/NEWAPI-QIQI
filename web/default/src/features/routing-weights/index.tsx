@@ -28,17 +28,24 @@ import { Label } from '@/components/ui/label'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { hasPermission } from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
+import '@/i18n/adaptive-routing'
 
 import { getRoutingOptions, getRoutingPool, RoutingWeightsError } from './api'
 import { RoutingPoolResults } from './components/RoutingPoolResults'
 import { RoutingWeightEditor } from './components/RoutingWeightEditor'
-import { routingQuerySchema } from './lib/forms'
+import {
+  DEFAULT_ROUTING_EXPERIENCE,
+  routingExperienceLabels,
+  routingQuerySchema,
+  toRoutingPoolQuery,
+} from './lib/forms'
 import type { RoutingPool, RoutingPoolQuery, RoutingRow } from './types'
 
 const initialFields = {
   group: '',
   model: '',
   path: '/v1/chat/completions',
+  experience: DEFAULT_ROUTING_EXPERIENCE,
   retry: '0',
   excluded: '',
 }
@@ -59,7 +66,10 @@ export function RoutingWeights() {
   const [fields, setFields] = useState(initialFields)
   const [validationError, setValidationError] = useState('')
   const [lookup, setLookup] = useState<Lookup | null>(null)
-  const [editingRow, setEditingRow] = useState<RoutingRow | null>(null)
+  const [editing, setEditing] = useState<{
+    row: RoutingRow
+    query: RoutingPoolQuery
+  } | null>(null)
   const poolRequest = useRef<AbortController | null>(null)
 
   const groups = useQuery({
@@ -81,7 +91,8 @@ export function RoutingWeights() {
   const stale =
     lookup?.state === 'ready' &&
     (!draft.success ||
-      JSON.stringify(toQuery(draft.data)) !== JSON.stringify(lookup.query))
+      JSON.stringify(toRoutingPoolQuery(draft.data)) !==
+        JSON.stringify(lookup.query))
 
   useEffect(() => () => poolRequest.current?.abort(), [])
 
@@ -117,12 +128,13 @@ export function RoutingWeights() {
       return
     }
     setValidationError('')
-    void loadPool(toQuery(result.data))
+    void loadPool(toRoutingPoolQuery(result.data))
   }
 
   function refreshAfterEdit() {
-    setEditingRow(null)
-    if (lookup?.state === 'ready') void loadPool(lookup.query)
+    if (!editing) return
+    setEditing(null)
+    void loadPool(editing.query)
   }
 
   return (
@@ -139,14 +151,14 @@ export function RoutingWeights() {
               </p>
               <p>
                 {t(
-                  'Health can only deduct tickets within a priority tier. This page shows theoretical in-pool chances, not actual traffic share.'
+                  'View the theoretical in-pool chance, not actual traffic. Automatic routing considers smoothness before manual preferences.'
                 )}
               </p>
             </AlertDescription>
           </Alert>
 
           <form className='space-y-4 rounded-lg border p-4' onSubmit={inspect}>
-            <div className='grid gap-4 lg:grid-cols-3'>
+            <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
               <div className='min-w-0 space-y-2'>
                 <Label htmlFor='routing-group'>{t('Actual group')}</Label>
                 <NativeSelect
@@ -208,7 +220,38 @@ export function RoutingWeights() {
                   onChange={(event) => setField('path', event.target.value)}
                 />
               </div>
+              <div className='min-w-0 space-y-2'>
+                <Label htmlFor='routing-experience'>{t('Response mode')}</Label>
+                <NativeSelect
+                  className='w-full'
+                  id='routing-experience'
+                  name='experience'
+                  aria-describedby='routing-experience-help'
+                  value={fields.experience}
+                  onChange={(event) =>
+                    setField('experience', event.target.value)
+                  }
+                >
+                  {Object.entries(routingExperienceLabels).map(
+                    ([value, label]) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {t(label)}
+                      </NativeSelectOption>
+                    )
+                  )}
+                </NativeSelect>
+              </div>
             </div>
+            <p
+              id='routing-experience-help'
+              className='text-muted-foreground text-sm'
+            >
+              {t(
+                fields.experience === 'nonstream'
+                  ? 'Non-streaming measures the wait for the complete response, not streaming stalls.'
+                  : 'Streaming measures the wait for the first output and stalls during output.'
+              )}
+            </p>
             {groups.isError && (
               <LookupError
                 message={t('Could not load groups.')}
@@ -291,41 +334,20 @@ export function RoutingWeights() {
               scope={lookup.query}
               editable={editable}
               stale={stale}
-              onEdit={setEditingRow}
+              onEdit={(row) => setEditing({ row, query: lookup.query })}
             />
           )}
         </div>
-        {editingRow && (
+        {editing && (
           <RoutingWeightEditor
-            row={editingRow}
-            onClose={() => setEditingRow(null)}
+            row={editing.row}
+            onClose={() => setEditing(null)}
             onRefresh={refreshAfterEdit}
           />
         )}
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )
-}
-
-function toQuery({
-  group,
-  model,
-  path,
-  retry,
-  excluded,
-}: typeof initialFields): RoutingPoolQuery {
-  return {
-    group,
-    model,
-    path,
-    retry: retry || undefined,
-    excluded: excluded
-      ? excluded
-          .split(',')
-          .map((id) => id.trim())
-          .join(',')
-      : undefined,
-  }
 }
 
 function LookupError({

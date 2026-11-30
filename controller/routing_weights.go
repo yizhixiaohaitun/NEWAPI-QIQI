@@ -54,7 +54,12 @@ func GetRoutingWeights(c *gin.Context) {
 		routingWeightError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	out, err := model.GetRoutingWeightSnapshot(group, name, path, retry, excluded)
+	experience := c.DefaultQuery("experience", "nonstream")
+	if experience != "stream" && experience != "nonstream" {
+		routingWeightError(c, http.StatusBadRequest, "请求体验必须是 stream 或 nonstream")
+		return
+	}
+	out, err := model.GetRoutingWeightSnapshotForExperience(group, name, path, retry, excluded, experience == "stream")
 	if err != nil {
 		common.ApiError(c, err)
 		return

@@ -65,8 +65,9 @@ export function RoutingWeightEditor(props: RoutingWeightEditorProps) {
       (weight === row.manual_weight && priority === row.manual_priority) ||
       saving.isPending ||
       conflict
-    )
+    ) {
       return
+    }
     saving.mutate(
       {
         id: row.id,
@@ -141,7 +142,7 @@ export function RoutingWeightEditor(props: RoutingWeightEditorProps) {
           </div>
           <p className='text-muted-foreground text-xs'>
             {t(
-              'Priority selects the tier; weight only changes the chance among channels in that tier.'
+              'With automatic routing on, manual priority and weight apply within similar smoothness. A weight of zero is neutral.'
             )}
           </p>
           {saving.isError && (

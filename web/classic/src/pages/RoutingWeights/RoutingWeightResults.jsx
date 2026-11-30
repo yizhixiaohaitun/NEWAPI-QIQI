@@ -25,13 +25,18 @@ import {
   FAILURE_REASONS,
   HEALTH_STATES,
   POOL_REASONS,
+  ROUTING_EXPERIENCE_LABELS,
   hasEditableRoutingValues,
   routingChanceLabel,
   routingLabel,
+  routingObservedGrade,
+  routingObservedProblems,
+  routingSmoothnessTier,
 } from './routingWeights';
 
 const { Text } = Typography;
 const EMPTY = '—';
+const TIER_COLORS = ['green', 'amber', 'orange', 'red'];
 
 function RoutingValue({ value, source }) {
   const { t } = useTranslation();
@@ -47,11 +52,57 @@ function RoutingValue({ value, source }) {
   );
 }
 
-function RoutingSamples({ health }) {
+function RoutingSmoothness({ row, adaptiveEnabled }) {
   const { t } = useTranslation();
-  const { successes, failures, failure_reasons, last_sample_at } = health;
+  const grade = routingObservedGrade(row, adaptiveEnabled);
+  const state = adaptiveEnabled ? row.health.state : 'disabled';
+  const channelUnavailable =
+    row.reason === 'disabled' || row.reason === 'missing_channel';
   return (
-    <div className='space-y-1'>
+    <div className='space-y-1 tabular-nums'>
+      {grade?.tier != null ? (
+        <Tag color={TIER_COLORS[grade.tier]}>
+          {t('流畅档 {{band}}', { band: grade.tier })}
+        </Tag>
+      ) : (
+        <Text size='small' type='secondary'>
+          {channelUnavailable ? EMPTY : routingLabel(HEALTH_STATES, state, t)}
+        </Text>
+      )}
+      {grade && (
+        <Text size='small' type='secondary' className='block'>
+          {t('权重倍率：×{{multiplier}}', { multiplier: grade.multiplier })}
+        </Text>
+      )}
+    </div>
+  );
+}
+
+function RoutingSamples({ health, streaming }) {
+  const { t, i18n } = useTranslation();
+  const {
+    successes,
+    failures,
+    failure_reasons,
+    last_sample_at,
+    slow_start_count,
+    stall_count,
+    stall_events,
+    quick_retry_count,
+  } = health;
+  const observed = routingObservedProblems(health, i18n.resolvedLanguage);
+  const hasBreakdown = [slow_start_count, quick_retry_count].every(
+    Number.isInteger,
+  );
+  const hasStallCounts =
+    streaming && observed && (stall_count != null || stall_events != null);
+  return (
+    <div className='space-y-1 tabular-nums'>
+      {observed && (
+        <Text strong size='small' className='block'>
+          {t('观察问题率：{{percent}}（{{count}}/{{total}}）', observed)}
+        </Text>
+      )}
       <div>
         {t('{{total}} 次（成功 {{success}} / 失败 {{failure}}）', {
           total: successes + failures,
@@ -59,6 +110,30 @@ function RoutingSamples({ health }) {
           failure: failures,
         })}
       </div>
+      {observed && hasBreakdown && (
+        <Text size='small' type='secondary' className='block'>
+          {t(
+            streaming
+              ? '首出慢 {{slow}} · 快速可重试错误 {{quick}}'
+              : '整答等待过久 {{slow}} · 快速可重试错误 {{quick}}',
+            { slow: slow_start_count, quick: quick_retry_count },
+          )}
+        </Text>
+      )}
+      {hasStallCounts && (
+        <Text size='small' type='secondary' className='block'>
+          {stall_count != null && (
+            <span className='block'>
+              {t('出现停顿的尝试数：{{value}}', { value: stall_count })}
+            </span>
+          )}
+          {stall_events != null && (
+            <span className='block'>
+              {t('实际停顿次数：{{value}}', { value: stall_events })}
+            </span>
+          )}
+        </Text>
+      )}
       {Object.entries(failure_reasons || {}).map(([reason, count]) => (
         <div key={reason}>
           <Text size='small' type='secondary'>
@@ -86,25 +161,19 @@ export default function RoutingWeightResults({
   onEdit,
 }) {
   const { t } = useTranslation();
-  const tier = snapshot.rows.filter((row) => row.in_pool);
-  const ticketed = tier.filter((row) => row.tickets !== '0');
-  const zeroBase =
-    snapshot.adaptive_enabled &&
-    tier.length > 0 &&
-    tier.every((row) => row.source_weight === '0');
-  const sameDeduction =
-    ticketed.length > 1 &&
-    ticketed[0].health.multiplier < 1 &&
-    ticketed.every(
-      (row) =>
-        row.health.multiplier === ticketed[0].health.multiplier &&
-        row.chance_percent === row.baseline_chance_percent,
-    );
+  const adaptiveEnabled = snapshot.adaptive_enabled;
+  const streaming = params.experience === 'stream';
+  const primaryTier = adaptiveEnabled
+    ? routingSmoothnessTier(snapshot.smoothness_tier)
+    : null;
+  const hasManualComparison = snapshot.rows.some(
+    (row) => row.baseline_chance_percent != null,
+  );
   const columns = [
     {
       title: t('渠道'),
       key: 'channel',
-      width: 150,
+      width: 132,
       render: (_, row) => (
         <div className='break-all'>
           <div>{row.name || EMPTY}</div>
@@ -115,72 +184,20 @@ export default function RoutingWeightResults({
       ),
     },
     {
-      title: t('手工权重'),
-      key: 'weight',
-      width: 115,
-      render: (_, row) => (
-        <RoutingValue
-          value={row.reason !== 'missing_channel' ? row.manual_weight : ''}
-          source={row.source_weight}
-        />
-      ),
-    },
-    {
-      title: t('手工优先级'),
-      key: 'priority',
-      width: 148,
-      render: (_, row) => (
-        <RoutingValue
-          value={row.reason !== 'missing_channel' ? row.manual_priority : ''}
-          source={row.source_priority}
-        />
-      ),
-    },
-    {
-      title: t('健康倍率'),
-      key: 'multiplier',
-      width: 116,
-      render: (_, { health }) => (
-        <>
-          <div className='tabular-nums'>×{health.multiplier}</div>
-          <Text type='secondary' size='small'>
-            {routingLabel(HEALTH_STATES, health.state, t)}
-          </Text>
-        </>
-      ),
-    },
-    {
-      title: t('有效票数'),
-      dataIndex: 'tickets',
-      width: 110,
-      render: (tickets) => (
-        <span className='break-all tabular-nums'>{tickets}</span>
-      ),
-    },
-    {
-      title: t('池内中签率'),
-      dataIndex: 'chance_percent',
-      width: 158,
-      render: (percent, row) => (
-        <div className='space-y-1 tabular-nums'>
-          <Text strong>{routingChanceLabel(percent)}</Text>
-          {row.baseline_chance_percent != null && (
-            <Text type='secondary' size='small' className='block'>
-              {t('健康扣票前: {{value}}', {
-                value: routingChanceLabel(row.baseline_chance_percent),
-              })}
-            </Text>
-          )}
-        </div>
-      ),
-    },
-    {
       title: t('候选池状态'),
       key: 'pool',
-      width: 148,
+      width: 144,
       render: (_, row) => (
         <div className='space-y-1'>
-          <Tag color={row.in_pool ? 'green' : 'grey'}>
+          <Tag
+            color={
+              row.reason === 'recovery_probe'
+                ? 'amber'
+                : row.in_pool
+                  ? 'green'
+                  : 'grey'
+            }
+          >
             {row.in_pool ? t('池内') : t('池外')}
           </Tag>
           {row.reason !== 'in_pool' && (
@@ -194,10 +211,69 @@ export default function RoutingWeightResults({
       ),
     },
     {
+      title: t('流畅档'),
+      key: 'smoothness',
+      width: 130,
+      render: (_, row) => (
+        <RoutingSmoothness row={row} adaptiveEnabled={adaptiveEnabled} />
+      ),
+    },
+    {
       title: t('观察样本'),
       dataIndex: 'health',
-      width: 218,
-      render: (health) => <RoutingSamples health={health} />,
+      width: 238,
+      render: (health) => (
+        <RoutingSamples health={health} streaming={streaming} />
+      ),
+    },
+    {
+      title: t('手工优先级'),
+      key: 'priority',
+      width: 122,
+      render: (_, row) => (
+        <RoutingValue
+          value={row.reason !== 'missing_channel' ? row.manual_priority : ''}
+          source={row.source_priority}
+        />
+      ),
+    },
+    {
+      title: t('手工权重'),
+      key: 'weight',
+      width: 114,
+      render: (_, row) => (
+        <RoutingValue
+          value={row.reason !== 'missing_channel' ? row.manual_weight : ''}
+          source={row.source_weight}
+        />
+      ),
+    },
+    {
+      title: t('池内中签率'),
+      dataIndex: 'chance_percent',
+      width: 160,
+      render: (percent, row) => (
+        <div className='space-y-1 tabular-nums'>
+          <Text strong>{routingChanceLabel(percent)}</Text>
+          {row.baseline_chance_percent != null && (
+            <Text type='secondary' size='small' className='block'>
+              {t('忽略流畅性时：{{value}}', {
+                value: routingChanceLabel(row.baseline_chance_percent),
+              })}
+            </Text>
+          )}
+        </div>
+      ),
+    },
+    {
+      title: t('有效票数'),
+      dataIndex: 'tickets',
+      width: 98,
+      render: (tickets, row) => (
+        <span className='break-all tabular-nums'>
+          {row.in_pool ? tickets : EMPTY}
+        </span>
+      ),
     },
   ];
 
@@ -224,6 +300,7 @@ export default function RoutingWeightResults({
     [t('实际分组'), params.group],
     [t('原始模型'), params.model],
     [t('请求路径'), params.path],
+    [t('响应方式'), t(ROUTING_EXPERIENCE_LABELS[params.experience])],
     [t('匹配模型'), snapshot.matched_model || EMPTY],
     [t('重试序号'), params.retry],
     [t('已排除渠道'), params.excluded || EMPTY],
@@ -238,25 +315,31 @@ export default function RoutingWeightResults({
       <div className='mb-4 space-y-3'>
         <div className='flex flex-wrap items-center gap-x-4 gap-y-2'>
           <h2 className='text-base font-semibold'>{t('路由池快照')}</h2>
-          <Tag color={snapshot.adaptive_enabled ? 'green' : 'grey'}>
-            {snapshot.adaptive_enabled
-              ? t('自动分流已开启')
-              : t('自动分流关闭')}
+          <Tag color={adaptiveEnabled ? 'green' : 'grey'}>
+            {adaptiveEnabled ? t('自动分流已开启') : t('自动分流关闭')}
           </Tag>
           <Text size='small'>
-            {t('当前池优先级：{{value}}', {
+            {t('主选流畅档：{{band}}', { band: primaryTier ?? EMPTY })}
+          </Text>
+          <Text size='small'>
+            {t('主池手工优先级：{{value}}', {
               value: snapshot.priority ?? EMPTY,
             })}
           </Text>
           <Text size='small'>
             {t('池内总票数：{{value}}', { value: snapshot.total_tickets })}
           </Text>
-          <Text size='small' type='secondary'>
-            {t('样本窗口 {{size}}，至少 {{minimum}} 次才降权', {
-              size: snapshot.window_size,
-              minimum: snapshot.minimum_samples,
-            })}
-          </Text>
+          {adaptiveEnabled && (
+            <Text size='small' type='secondary'>
+              {t(
+                '每路最近 {{size}} 次尝试，至少 {{minimum}} 个样本才评估流畅性',
+                {
+                  size: snapshot.window_size,
+                  minimum: snapshot.minimum_samples,
+                },
+              )}
+            </Text>
+          )}
         </div>
         <dl className='grid grid-cols-2 gap-x-4 gap-y-2 lg:grid-cols-3 2xl:grid-cols-5'>
           {details.map(([label, value]) => (
@@ -272,36 +355,44 @@ export default function RoutingWeightResults({
             </div>
           ))}
         </dl>
+        {adaptiveEnabled && (
+          <Text type='secondary' size='small' className='block'>
+            {t(
+              '先按流畅档选主池，同档先比手工优先级。权重 0 仍可获得有效票；其他条件相同，权重 1 更容易中签。',
+            )}{' '}
+            {t('流畅档 0 最优，3 最差；无样本或样本不足不代表健康。')}
+          </Text>
+        )}
         <Text type='secondary' size='small' className='block'>
           {t(
-            '观察样本仅统计当前节点按原始模型记录的结果；资产请求失败不一定来自上游。',
+            '一次尝试遇到多个问题只计一次。问题率是近期观察结果，不是预测值。',
+          )}{' '}
+          {t(
+            '观察样本仅统计当前节点按原始模型和查询方式记录的结果；资产请求失败不一定来自上游。',
           )}
         </Text>
+        {hasManualComparison && (
+          <Text type='secondary' size='small' className='block'>
+            {t(
+              '“忽略流畅性”是对同一批候选渠道的手工对照，不代表关闭自动分流后的结果。',
+            )}
+          </Text>
+        )}
         {stale && (
           <Text type='warning' size='small' className='block' role='status'>
             {t('查询条件已更改，以下仍是上次查询的结果。')}
           </Text>
         )}
-        {!snapshot.adaptive_enabled && !snapshot.memory_cache && (
+        {!adaptiveEnabled && !snapshot.memory_cache && (
           <Text size='small' type='secondary' className='block'>
             {t('旧数据库模式下，同权渠道排序可能随查询返回顺序变化。')}
           </Text>
         )}
-        {[
-          zeroBase &&
-            '同层手工权重全为 0 时，基础权重按 1 计，健康倍率不同仍会有中签率差异。',
-          snapshot.adaptive_enabled &&
-            ticketed.length === 1 &&
-            '只有一个渠道有票；即使扣票，该渠道的池内中签率仍是 100%。',
-          sameDeduction && '同层有票渠道都按相同倍率扣票，因此中签率没有变化。',
-          snapshot.total_tickets === '0' && '本次条件下没有可抽取的票。',
-        ]
-          .filter(Boolean)
-          .map((message) => (
-            <Text key={message} type='secondary' size='small' className='block'>
-              {t(message)}
-            </Text>
-          ))}
+        {snapshot.total_tickets === '0' && (
+          <Text type='secondary' size='small' className='block'>
+            {t('本次条件下没有可抽取的票。')}
+          </Text>
+        )}
       </div>
       <Table
         size='small'

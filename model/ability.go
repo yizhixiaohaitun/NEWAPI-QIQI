@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -203,14 +202,17 @@ func GetChannel(group string, model string, retry int, requestPath string) (*Cha
 // GetChannelExcluding is the database-backed equivalent of the cache selector
 // with request-local failed channel filtering.
 func GetChannelExcluding(group string, model string, retry int, requestPath string, excluded map[int]bool) (*Channel, error) {
-	adaptiveEnabled := operation_setting.GetAdaptiveRoutingSetting().Enabled
-	abilities, _, err := databaseRoutingPool(group, model, retry, requestPath, excluded)
+	return getChannelForExperience(group, model, retry, requestPath, excluded, false, operation_setting.GetAdaptiveRoutingSetting().Enabled)
+}
+
+func getChannelForExperience(group string, model string, retry int, requestPath string, excluded map[int]bool, stream, adaptiveEnabled bool) (*Channel, error) {
+	abilities, _, err := databaseRoutingPool(group, model, retry, requestPath, excluded, adaptiveEnabled)
 	if err != nil || len(abilities) == 0 {
 		return nil, err
 	}
 	var id int
 	if adaptiveEnabled {
-		id = selectAdaptiveCandidate(abilityRoutingCandidates(abilities), model, time.Now())
+		id = selectAdaptiveCandidate(abilityRoutingCandidates(abilities), model, retry, len(excluded) != 0, stream)
 	} else {
 		var total uint
 		for i := range abilities {
@@ -233,13 +235,13 @@ func GetChannelExcluding(group string, model string, retry int, requestPath stri
 	return &channel, err
 }
 
-// databaseRoutingPool preserves the DB selector's ordering: without exclusions
-// tier is chosen before paths are filtered, unlike the cache selector.
-func databaseRoutingPool(group, model string, retry int, requestPath string, excluded map[int]bool) ([]Ability, *int64, error) {
+// Legacy DB routing without exclusions chooses manual priority before filtering
+// paths. Adaptive routing needs all eligible priorities to rank by smoothness.
+func databaseRoutingPool(group, model string, retry int, requestPath string, excluded map[int]bool, adaptive bool) ([]Ability, *int64, error) {
 	var abilities []Ability
 	var err error
 	var channelQuery *gorm.DB
-	if len(excluded) > 0 {
+	if adaptive || len(excluded) > 0 {
 		excludedIDs := make([]int, 0, len(excluded))
 		for channelID, isExcluded := range excluded {
 			if isExcluded {
@@ -266,12 +268,12 @@ func databaseRoutingPool(group, model string, retry int, requestPath string, exc
 		return nil, nil, err
 	}
 	var priority *int64
-	if len(abilities) > 0 && len(excluded) == 0 {
+	if !adaptive && len(abilities) > 0 && len(excluded) == 0 {
 		value := routingAbilityPriority(abilities[0])
 		priority = &value
 	}
 	abilities = filterAbilitiesByRequestPathAndModel(abilities, requestPath, model)
-	if len(excluded) != 0 {
+	if !adaptive && len(excluded) != 0 {
 		for _, ability := range abilities {
 			value := routingAbilityPriority(ability)
 			if priority == nil || value > *priority {
@@ -299,7 +301,7 @@ func routingAbilityPriority(ability Ability) int64 {
 func abilityRoutingCandidates(abilities []Ability) []adaptiveCandidate {
 	candidates := make([]adaptiveCandidate, 0, len(abilities))
 	for _, ability := range abilities {
-		candidates = append(candidates, adaptiveCandidate{id: ability.ChannelId, weight: ability.Weight})
+		candidates = append(candidates, adaptiveCandidate{id: ability.ChannelId, weight: ability.Weight, priority: routingAbilityPriority(ability)})
 	}
 	return candidates
 }
@@ -340,9 +342,13 @@ func filterAbilitiesByRequestPathAndModel(abilities []Ability, requestPath strin
 	}
 
 	var channels []*Channel
-	if err := DB.Select("id", "type", "settings").Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		// On error, fall back to unfiltered candidates to avoid blocking selection
-		return abilities
+	for offset := 0; offset < len(channelIds); offset += 500 {
+		var batch []*Channel
+		if err := DB.Select("id", "type", "settings").Where("id IN ?", channelIds[offset:min(offset+500, len(channelIds))]).Find(&batch).Error; err != nil {
+			// Keep the pre-existing lookup-error fallback.
+			return abilities
+		}
+		channels = append(channels, batch...)
 	}
 
 	advancedConfigs := make(map[int]*dto.AdvancedCustomConfig)

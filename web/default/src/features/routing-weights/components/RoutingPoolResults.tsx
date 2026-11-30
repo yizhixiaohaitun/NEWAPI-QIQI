@@ -21,10 +21,14 @@ import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 
+import { routingExperienceLabels } from '../lib/forms'
 import type { RoutingPool, RoutingPoolQuery, RoutingRow } from '../types'
 
 const reasonLabels = {
   in_pool: 'In the selected tier',
+  recovery_probe: 'Recovery probe',
+  worse_smoothness: 'Lower smoothness band',
+  retry_skipped_smoothness: 'Earlier smoothness band skipped on retry',
   not_matched: 'Model did not match',
   path_mismatch: 'Path not supported',
   other_priority: 'Different priority tier',
@@ -65,12 +69,8 @@ type RoutingPoolResultsProps = {
 export function RoutingPoolResults(props: RoutingPoolResultsProps) {
   const { t } = useTranslation()
   const { pool, scope } = props
+  const streaming = scope.experience === 'stream'
   const ticketed = pool.rows.filter((row) => row.in_pool && row.tickets !== '0')
-  const tier = pool.rows.filter((row) => row.in_pool)
-  const neutralBase =
-    pool.adaptive_enabled &&
-    tier.length > 0 &&
-    tier.every((row) => row.source_weight === '0')
   const hasDeduction =
     pool.adaptive_enabled && ticketed.some((row) => row.health.multiplier < 1)
   const sameChance = ticketed.every(
@@ -114,6 +114,12 @@ export function RoutingPoolResults(props: RoutingPoolResultsProps) {
         <dl className='flex flex-wrap gap-x-6 gap-y-2 text-sm tabular-nums'>
           <div>
             <dt className='text-muted-foreground text-xs'>
+              {t('Response mode')}
+            </dt>
+            <dd>{t(routingExperienceLabels[scope.experience])}</dd>
+          </div>
+          <div>
+            <dt className='text-muted-foreground text-xs'>
               {t('Current node')}
             </dt>
             <dd className='break-all'>{pool.node || '—'}</dd>
@@ -136,10 +142,22 @@ export function RoutingPoolResults(props: RoutingPoolResultsProps) {
           </div>
           <div>
             <dt className='text-muted-foreground text-xs'>
-              {t('Selected priority')}
+              {t(
+                pool.adaptive_enabled
+                  ? 'Primary manual priority'
+                  : 'Selected priority'
+              )}
             </dt>
             <dd>{pool.priority ?? '—'}</dd>
           </div>
+          {pool.adaptive_enabled && pool.smoothness_tier != null && (
+            <div>
+              <dt className='text-muted-foreground text-xs'>
+                {t('Primary smoothness band (0 is best)')}
+              </dt>
+              <dd>{pool.smoothness_tier}</dd>
+            </div>
+          )}
           <div>
             <dt className='text-muted-foreground text-xs'>
               {t('Channels with tickets')}
@@ -208,10 +226,10 @@ export function RoutingPoolResults(props: RoutingPoolResultsProps) {
               )}
             </p>
           )}
-          {neutralBase && (
+          {pool.adaptive_enabled && (
             <p>
               {t(
-                'All manual weights in this tier are zero. Routing uses a base of 1 before applying health, so chances can still differ.'
+                'Smoothness comes first. Within a band, manual priority selects the main pool, then weight 1 has twice the base tickets of neutral weight 0.'
               )}
             </p>
           )}
@@ -252,6 +270,7 @@ export function RoutingPoolResults(props: RoutingPoolResultsProps) {
                 <RoutingResultRow
                   key={row.id}
                   row={row}
+                  streaming={streaming}
                   total={pool.total_tickets}
                   editable={props.editable}
                   stale={props.stale}
@@ -268,16 +287,21 @@ export function RoutingPoolResults(props: RoutingPoolResultsProps) {
         </summary>
         <p className='mt-2'>
           {t(
-            'It only deducts tickets within the current priority tier, never boosts manual weight or changes priority. A multiplier of 1.00 does not prove the channel is healthy.'
+            streaming
+              ? 'Frequent slow starts and stalls reduce priority and tickets more than fast retries. Small recovery probes allow a channel to move back up. Saved settings do not change.'
+              : 'Long waits for the complete response reduce priority and tickets more than fast retries. Small recovery probes allow a channel to move back up. Saved settings do not change.'
           )}
         </p>
         <p className='mt-1'>
           {t(
-            'Each process keeps up to {{size}} recorded attempts per channel and original model. A minimum of {{min}} samples is needed. State is lost after 24 hours without samples, eviction, or a restart.',
+            'Each process keeps up to {{size}} recorded attempts per channel, original model, and response mode. A minimum of {{min}} samples is needed. State is lost after 24 hours without samples, eviction, or a restart.',
             { size: pool.window_size, min: pool.minimum_samples }
           )}
         </p>
         <p className='mt-1'>
+          {t(
+            'An attempt with multiple problems counts once in the issue rate. This is recent history, not a forecast.'
+          )}{' '}
           {t(
             'Only recorded outcomes are counted. This does not include ignored attempts, async tasks, or every racing lane; no original error text is stored here.'
           )}
@@ -290,12 +314,34 @@ export function RoutingPoolResults(props: RoutingPoolResultsProps) {
 type RoutingResultRowProps = Pick<
   RoutingPoolResultsProps,
   'editable' | 'stale' | 'onEdit'
-> & { row: RoutingRow; total: string }
+> & { row: RoutingRow; streaming: boolean; total: string }
 
 function RoutingResultRow(props: RoutingResultRowProps) {
   const { t } = useTranslation()
   const { row } = props
   const chance = row.chance_percent
+  const {
+    successes,
+    failures: failedAttempts,
+    problem_count,
+    problem_percent,
+    slow_start_count,
+    stall_count,
+    stall_events,
+    quick_retry_count,
+  } = row.health
+  const totalAttempts = successes + failedAttempts
+  const hasProblemRate =
+    totalAttempts > 0 &&
+    Number.isInteger(problem_count) &&
+    Number.isFinite(problem_percent)
+  const hasBreakdown = [slow_start_count, quick_retry_count].every(
+    Number.isInteger
+  )
+  const hasStallCounts =
+    props.streaming &&
+    hasProblemRate &&
+    (stall_count != null || stall_events != null)
   const failures = Object.entries(row.health.failure_reasons)
   const differentSource =
     row.manual_weight !== '' &&
@@ -307,9 +353,19 @@ function RoutingResultRow(props: RoutingResultRowProps) {
         <span className='block max-w-56 break-words'>
           {row.name || `#${row.id}`}
         </span>
-        <span className='text-muted-foreground block text-xs font-normal'>
-          #{row.id} · {t(reasonLabels[row.reason])}
-        </span>
+        <div className='mt-1 flex flex-wrap items-center gap-1.5'>
+          <span className='text-muted-foreground text-xs font-normal'>
+            #{row.id}
+          </span>
+          <Badge variant={row.in_pool ? 'secondary' : 'outline'}>
+            {t(row.in_pool ? 'In pool' : 'Out of pool')}
+          </Badge>
+        </div>
+        {row.reason !== 'in_pool' && (
+          <span className='text-muted-foreground mt-1 block text-xs font-normal'>
+            {t(reasonLabels[row.reason])}
+          </span>
+        )}
       </th>
       <td className='px-4 py-3 tabular-nums'>
         {row.manual_weight || '—'} / {row.manual_priority || '—'}
@@ -332,6 +388,14 @@ function RoutingResultRow(props: RoutingResultRowProps) {
         <span className='text-muted-foreground block text-xs'>
           {t(healthLabels[row.health.state])}
         </span>
+        {row.health.smoothness_tier != null &&
+          ['full', 'reduced'].includes(row.health.state) && (
+            <span className='text-muted-foreground block text-xs'>
+              {t('Smoothness band {{band}}', {
+                band: row.health.smoothness_tier,
+              })}
+            </span>
+          )}
       </td>
       <td className='px-4 py-3 tabular-nums'>
         {row.in_pool ? row.tickets : '—'}
@@ -351,11 +415,10 @@ function RoutingResultRow(props: RoutingResultRowProps) {
               max={100}
               value={Number(chance.replace(/^[<>]/, ''))}
             />
-            {row.baseline_chance_percent !== null &&
+            {row.baseline_chance_percent != null &&
               row.baseline_chance_percent !== chance && (
                 <span className='text-muted-foreground block pt-1 text-xs'>
-                  {t('Before health adjustment')}: {row.baseline_chance_percent}
-                  %
+                  {t('Ignoring smoothness')}: {row.baseline_chance_percent}%
                 </span>
               )}
           </>
@@ -364,9 +427,44 @@ function RoutingResultRow(props: RoutingResultRowProps) {
       <td className='px-4 py-3'>
         <div className='whitespace-nowrap tabular-nums'>
           {t('{{success}} successful / {{failure}} failed', {
-            success: row.health.successes,
-            failure: row.health.failures,
+            success: successes,
+            failure: failedAttempts,
           })}
+        </div>
+        <div className='mt-1 text-xs tabular-nums'>
+          {hasProblemRate && (
+            <div className='font-medium'>
+              {t('Observed issue rate: {{rate}}% ({{affected}}/{{total}})', {
+                rate: Number(problem_percent.toFixed(1)),
+                affected: problem_count,
+                total: totalAttempts,
+              })}
+            </div>
+          )}
+          {hasProblemRate && hasBreakdown && (
+            <div className='text-muted-foreground'>
+              {t(
+                props.streaming
+                  ? 'Slow starts: {{slow}} · fast retryable errors: {{quick}}'
+                  : 'Long waits for the complete response: {{slow}} · fast retryable errors: {{quick}}',
+                { slow: slow_start_count, quick: quick_retry_count }
+              )}
+            </div>
+          )}
+          {hasStallCounts && (
+            <div className='text-muted-foreground'>
+              {stall_count != null && (
+                <div>
+                  {t('Attempts with stalls: {{value}}', { value: stall_count })}
+                </div>
+              )}
+              {stall_events != null && (
+                <div>
+                  {t('Actual stall events: {{value}}', { value: stall_events })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <span className='text-muted-foreground block text-xs'>
           {t('Last sample')}:{' '}

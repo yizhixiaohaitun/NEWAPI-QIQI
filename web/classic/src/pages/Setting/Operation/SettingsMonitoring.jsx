@@ -150,7 +150,7 @@ export default function SettingsMonitoring(props) {
                   field={adaptiveRoutingKey}
                   label={t('自动分流')}
                   extraText={t(
-                    '同优先级渠道根据近期上游故障减少分流，保留少量探测；恢复后逐步回流。手动优先级和权重不变。短期状态仅保存在当前进程内，重启后重置。',
+                    '先看近期流畅性，体验相近时再按手工偏好分流。首出慢、输出卡顿，比能快速重试的报错扣得多。降级线路保留少量恢复探测，不改手工设置；样本仅在当前节点，重启后重置。',
                   )}
                   checkedText='｜'
                   uncheckedText='〇'

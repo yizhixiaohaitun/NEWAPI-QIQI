@@ -240,6 +240,7 @@ type RelayInfo struct {
 
 	// AdaptiveTransportDispatched distinguishes local request construction failures from upstream failures.
 	AdaptiveTransportDispatched bool
+	AdaptiveTiming              *AdaptiveTiming // optional, attempt-local; never shared by hedge lanes
 	StreamStatus                *StreamStatus
 
 	ThinkingContentInfo
