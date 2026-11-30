@@ -122,3 +122,25 @@ func TestRoutingWeightHTTPReadKeepsStoredSettingsUnchanged(t *testing.T) {
 	require.NoError(t, db.Order("id ASC").Find(&after).Error)
 	require.Equal(t, before, after, "inspection must not write back malformed settings, even out of tier")
 }
+
+func TestCreatedChannelImmediatelySelectableInMemoryRoutingPool(t *testing.T) {
+	db, r := setupRequestCompatibilityAPI(t)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Log{}, &model.User{}))
+	old := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = old })
+	model.InitChannelCache()
+	r.POST("/api/channel/", AddChannel)
+	req := httptest.NewRequest(http.MethodPost, "/api/channel/", strings.NewReader(`{"mode":"single","channel":{"name":"new lane","key":"test-only","type":1,"status":1,"models":"new-model","group":"default","weight":0,"priority":0}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var reply struct{ Success bool }
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &reply))
+	require.True(t, reply.Success, w.Body.String())
+	ch, err := model.GetRandomSatisfiedChannelForExperience("default", "new-model", 0, "/v1/chat/completions", nil, false)
+	require.NoError(t, err)
+	require.NotNil(t, ch, "the create response must not precede publication to the local selector")
+	require.Equal(t, "new lane", ch.Name)
+}
