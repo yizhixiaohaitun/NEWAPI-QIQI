@@ -24,6 +24,7 @@ export type RoutingPoolQuery = {
   path: string
   retry?: string
   excluded?: string
+  experience: 'stream' | 'nonstream'
 }
 
 export type RoutingRow = {
@@ -43,6 +44,9 @@ export type RoutingRow = {
     | 'disabled'
     | 'no_tickets'
     | 'single_candidate'
+    | 'recovery_probe'
+    | 'worse_smoothness'
+    | 'retry_skipped_smoothness'
     | 'missing_channel'
   tickets: string
   chance_percent: string | null
@@ -50,6 +54,13 @@ export type RoutingRow = {
   health: {
     state: 'disabled' | 'no_samples' | 'insufficient' | 'full' | 'reduced'
     multiplier: number
+    smoothness_tier: number
+    problem_count: number
+    problem_percent: number
+    slow_start_count: number
+    stall_count: number // Attempts with at least one stall.
+    stall_events?: number | null // Actual stalls; older responses omit the count.
+    quick_retry_count: number
     successes: number
     failures: number
     last_sample_at: number | null
@@ -66,6 +77,7 @@ export type RoutingPool = {
   window_size: number
   minimum_samples: number
   matched_model: string
+  smoothness_tier: number | null
   priority: string | null
   total_tickets: string
   rows: RoutingRow[]

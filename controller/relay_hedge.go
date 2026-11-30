@@ -188,6 +188,9 @@ func newStreamRaceAttempt(c *gin.Context, info *relaycommon.RelayInfo, writer gi
 	w := &raceStreamWriter{ResponseWriter: writer, header: header.Clone(), status: status}
 	local.Writer = w
 	a := &streamRaceAttempt{c: local, info: *info, writer: w}
+	if info.AdaptiveTiming != nil {
+		a.info.AdaptiveTiming = new(relaycommon.AdaptiveTiming)
+	}
 	a.info.RequestConversionChain = append([]types.RelayFormat(nil), info.RequestConversionChain...)
 	// InitChannelMeta resets the request's model; give each lane its own DTO.
 	if req, ok := info.Request.(*dto.ClaudeRequest); ok {
@@ -331,7 +334,7 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 			candidate := attempts[i]
 			channel := primary
 			if !sameChannelFirst || i != 1 {
-				channel, err = model.GetRandomSatisfiedChannelExcluding(group, info.OriginModelName, 0, c.Request.URL.Path, map[int]bool{primary.Id: true})
+				channel, err = model.GetRandomSatisfiedChannelForExperience(group, info.OriginModelName, 0, c.Request.URL.Path, map[int]bool{primary.Id: true}, info.IsStream)
 				if err != nil || channel == nil || !nativeRaceStream(&candidate.info, channel.Id, channel.Type) {
 					continue
 				}

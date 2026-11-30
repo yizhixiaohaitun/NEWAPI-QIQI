@@ -31,9 +31,12 @@ import {
 } from '@douyinfe/semi-ui';
 import { useTranslation } from 'react-i18next';
 import { API } from '../../helpers';
+import '../../i18n/adaptive-routing';
 import RoutingWeightResults from './RoutingWeightResults';
 import {
+  DEFAULT_ROUTING_EXPERIENCE,
   REQUEST_PATHS,
+  ROUTING_EXPERIENCE_LABELS,
   ROUTING_WEIGHTS_URL,
   hasEditableRoutingValues,
   routingQuery,
@@ -74,6 +77,7 @@ export default function RoutingWeights() {
   const [group, setGroup] = useState('');
   const [model, setModel] = useState('');
   const [path, setPath] = useState(REQUEST_PATHS[0]);
+  const [experience, setExperience] = useState(DEFAULT_ROUTING_EXPERIENCE);
   const [retry, setRetry] = useState('');
   const [excluded, setExcluded] = useState('');
   const { access, groups, models } = useRoutingWeightOptions(group, setGroup);
@@ -87,13 +91,17 @@ export default function RoutingWeights() {
   const savingLock = useRef(false);
   const mounted = useRef(false);
   const writable = access.read && access.write && !writeRevoked;
-  const draft = routingQuery({ group, model, path, retry, excluded });
+  const draft = routingQuery({
+    group,
+    model,
+    path,
+    retry,
+    excluded,
+    experience,
+  });
   const stale = Boolean(
     result?.snapshot &&
-    (!draft.params ||
-      Object.entries(result.params).some(
-        ([key, value]) => draft.params[key] !== value,
-      )),
+    JSON.stringify(draft.params) !== JSON.stringify(result.params),
   );
 
   useEffect(() => {
@@ -126,6 +134,13 @@ export default function RoutingWeights() {
     if (!draft.params) return;
     setSaveNotice(null);
     loadSnapshot(draft.params);
+  }
+
+  function refreshSnapshot() {
+    if (!access.read || !result || result.loading || edit || savingLock.current)
+      return;
+    setSaveNotice(null);
+    loadSnapshot(result.params);
   }
 
   function beginEdit(row) {
@@ -221,7 +236,7 @@ export default function RoutingWeights() {
                 {t(
                   '中签率按当前条件下的池内有效票数计算；不统计实际流量，也不计渠道亲和、指定渠道、竞速或自动分组切换。',
                 )}{' '}
-                {t('健康只在同优先级内扣票，倍率最高 ×1，不会提高渠道优先级。')}
+                {t('开启自动分流后，先看流畅性，体验相近时再看手工偏好。')}
               </Text>
               {groups.error && (
                 <Notice
@@ -230,7 +245,7 @@ export default function RoutingWeights() {
                   detail={groups.error}
                 />
               )}
-              <div className='grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_minmax(0,1.35fr)_auto]'>
+              <div className='grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_minmax(0,1.35fr)_minmax(8rem,1fr)_auto]'>
                 <div className='min-w-0 space-y-1'>
                   <div id='routing-weights-group-label'>{t('实际分组')}</div>
                   <Select
@@ -293,16 +308,61 @@ export default function RoutingWeights() {
                     ))}
                   </datalist>
                 </div>
-                <Button
-                  htmlType='submit'
-                  theme='solid'
-                  type='primary'
-                  loading={queryBusy}
-                  disabled={groups.loading || groups.items.length === 0}
-                >
-                  {t('查询')}
-                </Button>
+                <div className='min-w-0 space-y-1'>
+                  <label htmlFor='routing-weights-experience'>
+                    {t('响应方式')}
+                  </label>
+                  <select
+                    id='routing-weights-experience'
+                    name='experience'
+                    aria-describedby='routing-weights-experience-help'
+                    className='h-8 w-full rounded border border-solid border-[var(--semi-color-border)] bg-[var(--semi-color-bg-0)] px-2 text-sm text-[var(--semi-color-text-0)] disabled:opacity-50'
+                    value={experience}
+                    onChange={(event) => setExperience(event.target.value)}
+                    disabled={queryBusy}
+                  >
+                    {Object.entries(ROUTING_EXPERIENCE_LABELS).map(
+                      ([value, label]) => (
+                        <option key={value} value={value}>
+                          {t(label)}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+                <div className='flex flex-wrap gap-2'>
+                  <Button
+                    htmlType='submit'
+                    theme='solid'
+                    type='primary'
+                    loading={queryBusy}
+                    disabled={groups.loading || groups.items.length === 0}
+                  >
+                    {t('查询')}
+                  </Button>
+                  {result && (
+                    <Button
+                      htmlType='button'
+                      disabled={queryBusy || Boolean(edit)}
+                      onClick={refreshSnapshot}
+                    >
+                      {t('刷新已查询的池')}
+                    </Button>
+                  )}
+                </div>
               </div>
+              <Text
+                id='routing-weights-experience-help'
+                type='secondary'
+                size='small'
+                className='block'
+              >
+                {t(
+                  experience === 'nonstream'
+                    ? '非流式按整答等待评估，不统计流式输出停顿。'
+                    : '流式按首出等待和输出停顿评估。',
+                )}
+              </Text>
               {models.error && (
                 <Notice
                   type='warning'

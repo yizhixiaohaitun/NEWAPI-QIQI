@@ -20,6 +20,7 @@ import (
 
 func setupRoutingWeightsTest(t *testing.T) *gorm.DB {
 	t.Helper()
+	isolateAdaptiveRouting(t)
 	oldDB, oldCache := DB, common.MemoryCacheEnabled
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	setting := operation_setting.GetAdaptiveRoutingSetting()
@@ -80,13 +81,13 @@ func TestRoutingWeightSnapshotMatchesDrawAndExclusions(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, snapshot.Priority)
 			assert.Equal(t, "4", *snapshot.Priority)
-			assert.Equal(t, "105", snapshot.TotalTickets)
+			assert.Equal(t, "2024", snapshot.TotalTickets)
 			rows := routingWeightRowsByID(snapshot)
-			assert.Equal(t, "5", rows[11801].Tickets)
-			assert.Equal(t, "4.7619", *rows[11801].ChancePercent)
+			assert.Equal(t, "24", rows[11801].Tickets)
+			assert.Equal(t, "1.1858", *rows[11801].ChancePercent)
 			assert.Equal(t, "50", *rows[11801].BaselineChancePercent)
 			assert.Equal(t, "50", *rows[11802].BaselineChancePercent)
-			assert.Equal(t, "100", rows[11802].Tickets)
+			assert.Equal(t, "2000", rows[11802].Tickets)
 			assert.Equal(t, "other_priority", rows[11803].Reason)
 			assert.Nil(t, rows[11803].ChancePercent)
 			assert.Equal(t, "disabled", rows[11804].Reason)
@@ -94,21 +95,14 @@ func TestRoutingWeightSnapshotMatchesDrawAndExclusions(t *testing.T) {
 			assert.Equal(t, map[string]int{"upstream_5xx": 5}, rows[11801].Health.FailureReasons)
 			assert.Equal(t, "no_samples", rows[11802].Health.State)
 
-			counts := map[int]int{}
-			for i := int64(0); i < 105; i++ {
-				id := selectAdaptiveCandidateWithDraw([]adaptiveCandidate{{11801, 0}, {11802, 0}}, name, time.Now(), func(total *big.Int) *big.Int {
-					require.EqualValues(t, 105, total.Int64())
-					return big.NewInt(i)
-				})
-				counts[id]++
-			}
-			assert.Equal(t, map[int]int{11801: 5, 11802: 100}, counts)
+			assert.Equal(t, "recovery_probe", rows[11801].Reason)
+			assert.Equal(t, "0", *rows[11803].BaselineChancePercent)
 			snapshot, err = GetRoutingWeightSnapshot(group, name, path, 3, map[int]bool{11802: true})
 			require.NoError(t, err)
 			rows = routingWeightRowsByID(snapshot)
-			assert.Equal(t, "5", snapshot.TotalTickets)
-			assert.Equal(t, "single_candidate", rows[11801].Reason)
-			assert.Equal(t, "100", *rows[11801].ChancePercent)
+			assert.Equal(t, "10100", snapshot.TotalTickets)
+			assert.Equal(t, "worse_smoothness", rows[11801].Reason)
+			assert.Equal(t, "100", *rows[11803].ChancePercent)
 			assert.Equal(t, "excluded", rows[11802].Reason)
 		})
 	}
@@ -117,8 +111,8 @@ func TestRoutingWeightSnapshotMatchesDrawAndExclusions(t *testing.T) {
 	assert.Equal(t, []string{"weight"}, fields)
 	snapshot, err := GetRoutingWeightSnapshot(group, name, path, 0, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "200", snapshot.TotalTickets)
-	assert.Equal(t, "no_tickets", routingWeightRowsByID(snapshot)[11801].Reason)
+	assert.Equal(t, "6072", snapshot.TotalTickets)
+	assert.Equal(t, "recovery_probe", routingWeightRowsByID(snapshot)[11801].Reason)
 	options, err := GetRoutingWeightOptions(group)
 	require.NoError(t, err)
 	assert.Equal(t, []string{group}, options.Groups)
@@ -132,11 +126,12 @@ func TestRoutingWeightSnapshotMatchesDrawAndExclusions(t *testing.T) {
 	row := routingWeightRowsByID(snapshot)[11802]
 	assert.Equal(t, "9", row.ManualWeight)
 	assert.Equal(t, "2", row.SourceWeight)
-	assert.Equal(t, "200", row.Tickets)
+	assert.Equal(t, "6000", row.Tickets)
 }
 
-func TestRoutingWeightSnapshotKeepsCacheAndDBPathOrder(t *testing.T) {
+func TestRoutingWeightSnapshotKeepsLegacyCacheAndDBPathOrder(t *testing.T) {
 	setupRoutingWeightsTest(t)
+	operation_setting.GetAdaptiveRoutingSetting().Enabled = false
 	const group, name, path = "route-preview", "path-model", "/v1/responses"
 	createRoutingWeightTestChannel(t, 11811, constant.ChannelTypeAdvancedCustom, group, name, 8, 1, common.ChannelStatusEnabled)
 	createRoutingWeightTestChannel(t, 11812, constant.ChannelTypeOpenAI, group, name, 4, 1, common.ChannelStatusEnabled)
@@ -180,11 +175,11 @@ func TestRoutingWeightSnapshotUsesOriginalModelHealthOnCacheFallback(t *testing.
 	out, err := GetRoutingWeightSnapshot(group, original, path, 0, nil)
 	require.NoError(t, err)
 	assert.Equal(t, normalized, out.MatchedModel)
-	assert.Equal(t, "105", out.TotalTickets)
+	assert.Equal(t, "2024", out.TotalTickets)
 	assert.Equal(t, map[string]int{"rate_limited": 5}, routingWeightRowsByID(out)[11813].Health.FailureReasons)
 	out, err = GetRoutingWeightSnapshot(group, normalized, path, 0, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "200", out.TotalTickets)
+	assert.Equal(t, "400", out.TotalTickets)
 	createRoutingWeightTestChannel(t, 11815, constant.ChannelTypeOpenAI, group, original, 4, 1, common.ChannelStatusEnabled)
 	InitChannelCache()
 	out, err = GetRoutingWeightSnapshot(group, original, path, 1, map[int]bool{11815: true})
@@ -262,28 +257,28 @@ func TestRoutingChanceReadoutDoesNotRoundToImpossibleCertainty(t *testing.T) {
 func TestRoutingWeightHealthWindowKeepsOnlyCurrentReasonCounts(t *testing.T) {
 	store := adaptiveStore{entries: make(map[adaptiveKey]*list.Element)}
 	now := time.Now()
-	key := adaptiveKey{11830, "original"}
+	key := adaptiveKey{channel: 11830, model: "original", stream: false}
 	store.record(key, false, now, AdaptiveFailureTransport)
-	health, _, _ := store.routingWeightHealth([]int{11830}, "original", true)
+	health, _, _ := store.routingWeightHealth([]int{11830}, "original", true, false)
 	assert.Equal(t, "insufficient", health[11830].State)
 	assert.Equal(t, 1.0, health[11830].Multiplier)
 	for i := 0; i < 19; i++ {
 		store.record(key, true, now)
 	}
 	store.record(key, false, now, AdaptiveFailureStream)
-	health, _, _ = store.routingWeightHealth([]int{11830}, "original", true)
+	health, _, _ = store.routingWeightHealth([]int{11830}, "original", true, false)
 	assert.Equal(t, 19, health[11830].Successes)
 	assert.Equal(t, 1, health[11830].Failures)
 	assert.Equal(t, map[string]int{"stream": 1}, health[11830].FailureReasons)
-	health, _, _ = store.routingWeightHealth([]int{11830}, "alias", true)
+	health, _, _ = store.routingWeightHealth([]int{11830}, "alias", true, false)
 	assert.Equal(t, "no_samples", health[11830].State)
-	store.record(adaptiveKey{11831, "original"}, false, now.Add(-adaptiveExpiry))
-	health, _, _ = store.routingWeightHealth([]int{11830, 11831}, "original", false)
+	store.record(adaptiveKey{channel: 11831, model: "original", stream: false}, false, now.Add(-adaptiveExpiry))
+	health, _, _ = store.routingWeightHealth([]int{11830, 11831}, "original", false, false)
 	assert.Equal(t, "disabled", health[11830].State)
 	assert.Equal(t, 1.0, health[11830].Multiplier)
 	assert.Equal(t, 1, health[11830].Failures)
 	assert.Nil(t, health[11831].LastSampleAt)
-	assert.Contains(t, store.entries, adaptiveKey{11831, "original"}, "snapshot does not evict")
+	assert.Contains(t, store.entries, adaptiveKey{channel: 11831, model: "original", stream: false}, "snapshot does not evict")
 }
 
 func TestRoutingWeightStatusUpdateDoesNotRestoreStaleConfiguration(t *testing.T) {
@@ -377,5 +372,5 @@ func TestRoutingWeightConcurrentSavesCannotPublishStaleCache(t *testing.T) {
 	rows := routingWeightRowsByID(snapshot)
 	assert.Equal(t, "3", rows[aID].SourceWeight)
 	assert.Equal(t, "7", rows[bID].SourceWeight)
-	assert.Equal(t, "70", *rows[bID].ChancePercent)
+	assert.Equal(t, "66.6667", *rows[bID].ChancePercent)
 }

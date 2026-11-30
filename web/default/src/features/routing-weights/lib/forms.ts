@@ -18,7 +18,19 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import type { RoutingPoolQuery } from '../types'
+
+export const DEFAULT_ROUTING_EXPERIENCE = 'nonstream'
+
+export const routingExperienceLabels = {
+  stream: 'Streaming response',
+  nonstream: 'Non-streaming response',
+} as const satisfies Record<RoutingPoolQuery['experience'], string>
+
 export const routingQuerySchema = z.object({
+  experience: z
+    .enum(['stream', 'nonstream'], 'Select a response mode.')
+    .default(DEFAULT_ROUTING_EXPERIENCE),
   group: z
     .string()
     .trim()
@@ -71,3 +83,26 @@ export const routingUpdateSchema = z.object({
 
 export type RoutingQueryForm = z.infer<typeof routingQuerySchema>
 export type RoutingUpdateForm = z.infer<typeof routingUpdateSchema>
+
+export function toRoutingPoolQuery({
+  group,
+  model,
+  path,
+  retry,
+  excluded,
+  experience,
+}: RoutingQueryForm): RoutingPoolQuery {
+  return {
+    group,
+    model,
+    path,
+    retry: retry || undefined,
+    excluded: excluded
+      ? excluded
+          .split(',')
+          .map((id) => id.trim())
+          .join(',')
+      : undefined,
+    experience,
+  }
+}

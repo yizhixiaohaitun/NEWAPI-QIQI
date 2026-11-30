@@ -194,4 +194,64 @@ func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("adaptive requires an actual replacement dispatch", func(t *testing.T) {
+		setting := operation_setting.GetAdaptiveRoutingSetting()
+		old := setting.Enabled
+		setting.Enabled = true
+		t.Cleanup(func() { setting.Enabled = old })
+		const path = "/v1/chat/completions"
+		const payload = `{"model":"first-byte-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		const firstID, replacementID = 893, 894
+		health := func(t *testing.T, id int, stream bool) model.RoutingWeightHealth {
+			t.Helper()
+			snapshot, err := model.GetRoutingWeightSnapshotForExperience("first-byte", "first-byte-model", path, 0, nil, stream)
+			require.NoError(t, err)
+			for _, row := range snapshot.Rows {
+				if row.ID == id {
+					return row.Health
+				}
+			}
+			t.Fatalf("channel %d is missing from the snapshot", id)
+			return model.RoutingWeightHealth{}
+		}
+		scenario.Store(1) // send headers but block waiting for the first upstream byte
+		constant.FirstByteTimeout = 1
+		for _, tc := range []struct {
+			name, replacementURL string
+			wantDispatch         bool
+		}{
+			{"short timeout then real replacement", baseB, true},
+			{"selected replacement is locally invalid", "ftp://127.0.0.1/", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", replacementID).Update("base_url", tc.replacementURL).Error)
+				before := health(t, firstID, true)
+				beforeB := health(t, replacementID, true)
+				beforeCallsA, beforeCallsB := callsA.Load(), callsB.Load()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, path+"?experience=nonstream", strings.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				out := httptest.NewRecorder()
+				router.ServeHTTP(out, req)
+				assert.Equal(t, beforeCallsA+1, callsA.Load())
+				first := health(t, firstID, true)
+				assert.Equal(t, before.Failures+1, first.Failures)
+				assert.Equal(t, before.FailureReasons["first_byte_timeout"]+1, first.FailureReasons["first_byte_timeout"])
+				if tc.wantDispatch {
+					assert.Equal(t, http.StatusOK, out.Code, out.Body.String())
+					assert.Equal(t, beforeCallsB+1, callsB.Load())
+					assert.Equal(t, before.QuickRetryCount+1, first.QuickRetryCount)
+					assert.Equal(t, beforeB.Successes+1, health(t, replacementID, true).Successes)
+				} else {
+					assert.NotEqual(t, http.StatusOK, out.Code, out.Body.String())
+					assert.Equal(t, beforeCallsB, callsB.Load())
+					assert.Equal(t, before.QuickRetryCount, first.QuickRetryCount, "no real retry was dispatched")
+					assert.Equal(t, beforeB.Failures, health(t, replacementID, true).Failures, "a malformed local target is not an upstream failure")
+				}
+				assert.Equal(t, "no_samples", health(t, firstID, false).State)
+			})
+		}
+	})
 }

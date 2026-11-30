@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
@@ -561,9 +563,29 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if info != nil && info.UpstreamContext != nil {
 		requestContext = info.UpstreamContext
 	}
-	req = req.WithContext(requestContext)
-	info.AdaptiveTransportDispatched = true
-	resp, err := client.Do(req)
+	ctx := requestContext
+	var dispatch time.Time
+	var attemptedConn atomic.Bool
+	if info.AdaptiveTiming != nil {
+		// client.Do can reject the request locally before the transport tries
+		// an upstream connection (e.g. an unsupported URL or malformed header).
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GetConn: func(string) {
+			if requestContext.Err() == nil {
+				attemptedConn.Store(true)
+			}
+		}})
+		dispatch = time.Now()
+	} else {
+		info.AdaptiveTransportDispatched = true // preserve the uninstrumented path
+	}
+	resp, err := client.Do(req.WithContext(ctx))
+	if !dispatch.IsZero() && (attemptedConn.Load() || resp != nil) {
+		info.AdaptiveTransportDispatched = true
+		info.AdaptiveTiming.HeadersAfter(time.Since(dispatch))
+		if err == nil && resp != nil && resp.Body != nil {
+			resp.Body = info.AdaptiveTiming.Wrap(resp.Body)
+		}
+	}
 	if err != nil {
 		if info.FirstByteWatch != nil {
 			info.FirstByteWatch.Stop()

@@ -8,12 +8,13 @@
 
 ## 可选自适应渠道分流
 
-- `setting/operation_setting/adaptive_routing_setting.go` 注册 `adaptive_routing_setting.enabled`，默认关闭；关闭保留旧选路，开启只在现有同优先级候选池内调整有效权重，不写回手动配置，不新增重试或后台探测请求。
-- `model/adaptive_routing.go` 管理本进程内、按渠道及原始模型隔离的最近20次可归因结果，至少5次才降流；有效权重为基础权重乘成功比例，系数最低5%，不代表固定5%流量。仅成功探测逐次恢复；24小时无样本、进程重启或有界存储淘汰后视为冷启动。
-- `model/channel_cache.go` / `model/ability.go` 分别保留缓存和数据库选择器的候选池语义，并与 `model/routing_weights.go` 共用候选池和出票计算。开启自适应时，同层全零仅把基础权重记为一，健康倍率不同仍不等概率；混合池里的零权重不出票。亲和与指定渠道机制维持既有约束。
+- `setting/operation_setting/adaptive_routing_setting.go` 注册 `adaptive_routing_setting.enabled`，默认关闭。关闭恢复原先的手工选路（含旧数据库路径过滤顺序、边界票及缓存零权重语义）；开启后不改写手动设置，不新增重试或后台请求。
+- `model/adaptive_routing.go` 管理本进程按渠道、原始模型及请求体验（流式/非流式）分别记录的最近 20 次可归因尝试，至少 5 次才生效。首段有效输出或非流整答等待满 3 秒、单次流中停顿满 2 秒扣 65 分；等待满 8 秒、单次停顿满 5 秒或反复停顿、未测到等待的首字超时或没有实际重试的失败扣 100 分；耗时不足 3 秒且实际换线的快错扣 35 分；单次只取最重一项。健康分为 100 减平均损失，取整，最低 5。流畅档按 80、60、35 分划分；至少半数尝试有问题时至少降一档。诊断的问题率是有问题尝试数/近期入窗数，不等于预测概率。恢复取决于后续样本；24 小时无新样本、重启或有界淘汰后为冷启动，不等于已证实健康。
+- `model/channel_cache.go` / `model/ability.go` 在开启时先按分组、模型、请求路径、排除项筛选所有手工层。`model/adaptive_routing_pool.go` 为两套选择器与面板共用的计划：先选流畅档、再选同档手工优先级，同层按 `(手工权重+1)×健康分` 抽取。零为中性、一比零多一份基础票。普通首轮为较差档留总计不到 5% 的恢复探测，不受坏线数量和极端手动权重挤占；有排除项时重选余下最佳层，无排除的重试依复合层递进，两者不探测。亲和与指定渠道维持原约束。
 - 默认与经典主题左侧「路由权重」调用 `GET /api/channel/routing_weights`，选择实际分组、原始模型、请求路径和重试条件，展示当前节点的理论池内中签率（精确比为有效票数除以总票数），不测实流量或抽签旁路；旧数据库模式保留原来只按权重排序的查询，等权时按本次查询返回顺序计首末渠道的边界票差。窗口只统计已入样的分类，不保留原始错误或未入样原因；资产请求失败不一定来自上游。`PUT` 使用现有渠道写权限和旧值比较，只调整渠道级手工权重与优先级，更新该渠道所有现有能力记录并刷新本机缓存，不影响其他字段。
-- 路由面板回归入口：`model/routing_weights_test.go`、`controller/routing_weights_test.go`、`router/channel_router_test.go`，分别验证逐票概率及两种选择器、真实 HTTP 只读、写入与冲突、管理权限，并验证自动禁用不覆盖改权、并发缓存不回退。`controller/adaptive_routing_http_test.go` 使用本地上游验证实际入样与页面诊断口径。
-- `service/adaptive_routing_observe.go` 对同步每次上游尝试三态归因，`controller/relay.go` / `controller/seedance_asset.go` 在取消前采样；普通 Relay 中，用户取消、请求总预算超时和已识别的本地或普通参数/内容错误不记失败。异步任务提交和轮询不采样；竞速只归因归入主流程的那条尝试；HTTP 200流内可识别的上游错误可记败，不确定软错误不误记成功。每次重试清理上一尝试流状态。
+- 面板和两主题的查询缺省均为非流式（只看整答等待，没有流中停顿）；切换流式后显示首段有效输出和停顿。显示主选流畅档、各自窗口的观察问题率及分类计数；手动对照是在同一批可选线路上忽略流畅性的分配，不等于关闭开关的旧规则。路由面板回归入口：`model/routing_fluency_integration_test.go`、`model/routing_weights_test.go`、`controller/routing_weights_test.go`、`router/channel_router_test.go`，验证真实选择器跨手工层、快错优于久等、理论票数、真实 HTTP 只读、写入冲突、管理权限、自动禁用不覆盖改权和并发缓存不回退。`controller/adaptive_routing_http_test.go` 使用本地上游验证实际入样与页面诊断口径。
+- `service/adaptive_routing_observe.go` 分类同步尝试；普通文本转发由 `controller/adaptive_attempt.go` 合并流结束状态和 `relay/common/adaptive_timing.go` 的上游等待时间。每次尝试独立计时：连接头、心跳和空帧不当作首字；只计算上游读等待，不把下游写阻塞、其他线路的重试或计费时间算作卡顿。发出内容前的快错，只有替代请求确实发出才轻罚。用户取消、请求总预算超时和可识别的本地/参数问题不归咎渠道。异步提交和轮询不采样；竞速只记归入主流程的一路；同步资产请求沿用原归因。
+- 本地验收脚本（花祈交付目录 `outputs/routing-fluency-release-20261130/e2e/verify.py`）：用 `python verify.py <已编译网关>` 启动隔离实例和三个本机模拟上游，检查慢首出、输出停顿、真实换线、恢复与两套主题的路由权重页。加 `--api-only` 跳过页面检查。
 - 默认主题模型与路由 → 路由可靠性、经典主题监控设置提供 `自动分流` 开关；`routing-reliability-form.ts` 为默认主题表单映射/校验契约，独立翻译模块避免改大词库。
 - 回归入口：`model/adaptive_routing_test.go`、`model/adaptive_routing_distribution_test.go`、`service/adaptive_routing_observe_test.go`、`controller/adaptive_routing_http_test.go`，覆盖关闭、降流与回流、探测票数、模型隔离、容量/过期、并发、极端权重、两种选择路径及优先级和失败排除。真实Relay入口验证故障及恢复实际写入健康状态；前端表单测试与本地Chrome验证开关保存和刷新。
 
