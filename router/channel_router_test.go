@@ -18,6 +18,12 @@ func TestChannelStatusRoutesUseOperatePermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPut, "/", authz.ChannelWrite, controller.UpdateChannel)
 }
 
+func TestRoutingWeightsRoutesUseChannelPermissions(t *testing.T) {
+	assertChannelRoutePermission(t, http.MethodGet, "/routing_weights/options", authz.ChannelRead, controller.GetRoutingWeightOptions)
+	assertChannelRoutePermission(t, http.MethodGet, "/routing_weights", authz.ChannelRead, controller.GetRoutingWeights)
+	assertChannelRoutePermission(t, http.MethodPut, "/routing_weights", authz.ChannelWrite, controller.UpdateRoutingWeights)
+}
+
 func TestModelProbeRoutesUseChannelPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodGet, "/model_probe", authz.ChannelRead, controller.GetModelProbe)
 	assertChannelRoutePermission(t, http.MethodPost, "/model_officiality_probe/:id", authz.ChannelOperate, controller.ProbeModelOfficiality)

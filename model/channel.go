@@ -769,13 +769,19 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			channel.Status = status
 			shouldUpdateAbilities = true
 		}
-		err = channel.SaveWithoutKey()
+		err = channel.saveStatus()
 		if err != nil {
 			common.SysLog(fmt.Sprintf("failed to update channel status: channel_id=%d, status=%d, error=%v", channel.Id, status, err))
 			return false
 		}
 	}
 	return true
+}
+
+// Status changes must not write other fields from a snapshot that may predate
+// an admin's weight or priority edit.
+func (channel *Channel) saveStatus() error {
+	return DB.Model(channel).Select("status", "other_info", "channel_info").Updates(channel).Error
 }
 
 func EnableChannelByTag(tag string) error {
@@ -1009,6 +1015,19 @@ func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {
 		}
 	}
 	return setting
+}
+
+// Routing and inspection must not repair or otherwise write stored settings.
+// Decode only the field needed for path matching; unrelated legacy settings
+// should not prevent a valid Advanced Custom route from being used.
+func (channel *Channel) routingAdvancedCustomConfig() *dto.AdvancedCustomConfig {
+	var config struct {
+		AdvancedCustom *dto.AdvancedCustomConfig `json:"advanced_custom"`
+	}
+	if channel.OtherSettings == "" || common.UnmarshalJsonStr(channel.OtherSettings, &config) != nil {
+		return nil
+	}
+	return config.AdvancedCustom
 }
 
 func (channel *Channel) SetOtherSettings(setting dto.ChannelOtherSettings) {

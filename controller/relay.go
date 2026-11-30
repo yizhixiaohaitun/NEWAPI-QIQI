@@ -295,12 +295,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				helper.ResetEventStreamHeaders(c)
 			}
 		}
-		outcome := service.AdaptiveRelayOutcome(newAPIError, relayInfo.StreamStatus, requestContextErr, requestUpstreamCtx.Err(), firstByteTimedOut)
+		outcome, failureReason := service.AdaptiveRelayObservation(newAPIError, relayInfo.StreamStatus, requestContextErr, requestUpstreamCtx.Err(), firstByteTimedOut)
 		if newAPIError != nil && newAPIError.GetErrorCode() == types.ErrorCodeDoRequestFailed && !relayInfo.AdaptiveTransportDispatched {
 			outcome = service.AdaptiveRoutingIgnore
 		}
 		if outcome != service.AdaptiveRoutingIgnore {
-			model.RecordAdaptiveRoutingOutcome(channel.Id, relayInfo.OriginModelName, outcome == service.AdaptiveRoutingSuccess)
+			model.RecordAdaptiveRoutingOutcome(channel.Id, relayInfo.OriginModelName, outcome == service.AdaptiveRoutingSuccess, failureReason)
 		}
 		c.Set(string(constant.ContextKeyUpstreamCancel), context.CancelFunc(nil))
 		// A completed handler may finish billing after the client has read the
