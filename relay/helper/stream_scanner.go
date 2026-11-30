@@ -260,6 +260,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
+		var timingEvent string
 		for scanner.Scan() {
 			// 检查是否需要停止
 			select {
@@ -274,12 +275,24 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			data := scanner.Text()
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
+			// This scanner forwards data lines only. Keep an optional SSE event
+			// name for timing, without changing the payload or hedge winner logic.
+			if info.AdaptiveTiming != nil {
+				switch {
+				case data == "", data == "event", data == "data", data == "data:":
+					timingEvent = ""
+				case strings.HasPrefix(data, "event:"):
+					timingEvent = strings.TrimSpace(strings.TrimPrefix(data, "event:"))
+				}
+			}
 			if len(data) < 6 {
 				continue
 			}
 			if data[:5] != "data:" && data[:6] != "[DONE]" {
 				continue
 			}
+			name := timingEvent
+			timingEvent = ""
 			data = data[5:]
 			data = strings.TrimSpace(data)
 			if data == "" {

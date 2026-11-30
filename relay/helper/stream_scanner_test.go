@@ -197,6 +197,30 @@ func TestStreamScannerHandler_SkipsNonDataLines(t *testing.T) {
 	assert.Equal(t, int64(100), count.Load())
 }
 
+func TestAdaptiveTimingFromNamedDataLines(t *testing.T) {
+	const event = "event: response.output_text.delta\n"
+	const delta = `{"delta":"x"}`
+	for _, tc := range []struct {
+		name, lines string
+		wantOutput  bool
+		wantData    []string
+	}{
+		{"named delta through a comment", event + ": keepalive\n" + "data: " + delta + "\n", true, []string{delta}},
+		{"blank event block does not label next frame", event + "\n" + "data: " + delta + "\n", false, []string{delta}},
+		{"event consumed after empty delta", event + `data: {"delta":""}` + "\n" + "data: " + delta + "\n", false, []string{`{"delta":""}`, delta}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := setupStreamTest(t, strings.NewReader(tc.lines+"data: [DONE]\n"))
+			info.AdaptiveTiming = &relaycommon.AdaptiveTiming{}
+			info.AdaptiveTiming.HeadersAfter(time.Millisecond)
+			var received []string
+			StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) { received = append(received, data) })
+			assert.Equal(t, tc.wantData, received, "timing must not alter forwarded data lines")
+			assert.Equal(t, tc.wantOutput, info.AdaptiveTiming.Result(true, true).Output)
+		})
+	}
+}
+
 func TestStreamScannerHandler_DataWithExtraSpaces(t *testing.T) {
 	t.Parallel()
 
