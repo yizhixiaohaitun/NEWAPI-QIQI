@@ -15,6 +15,7 @@
 - 面板和两主题的查询缺省均为非流式（只看整答等待，没有流中停顿）；切换流式后显示首段有效输出和停顿。显示主选流畅档、各自窗口的观察问题率及分类计数；手动对照是在同一批可选线路上忽略流畅性的分配，不等于关闭开关的旧规则。路由面板回归入口：`model/routing_fluency_integration_test.go`、`model/routing_weights_test.go`、`controller/routing_weights_test.go`、`router/channel_router_test.go`，验证真实选择器跨手工层、快错优于久等、理论票数、真实 HTTP 只读、写入冲突、管理权限、自动禁用不覆盖改权和并发缓存不回退。`controller/adaptive_routing_http_test.go` 使用本地上游验证实际入样与页面诊断口径。
 - `service/adaptive_routing_observe.go` 分类同步尝试；普通文本转发由 `controller/adaptive_attempt.go` 合并流结束状态和 `relay/common/adaptive_timing.go` 的上游等待时间。每次尝试独立计时：连接头、心跳和空帧不当作首字；只计算上游读等待，不把下游写阻塞、其他线路的重试或计费时间算作卡顿。发出内容前的快错，只有替代请求确实发出才轻罚。用户取消、请求总预算超时和可识别的本地/参数问题不归咎渠道。异步提交和轮询不采样；竞速只记归入主流程的一路；同步资产请求沿用原归因。
 - 本地验收脚本（花祈交付目录 `outputs/routing-fluency-release-20261130/e2e/verify.py`）：用 `python verify.py <已编译网关>` 启动隔离实例和三个本机模拟上游，检查慢首出、输出停顿、真实换线、恢复与两套主题的路由权重页。加 `--api-only` 跳过页面检查。
+- 89 的流扫描器只为计时保留 SSE `event:` 名称，不更改转发帧或竞速胜出规则。`relay/helper/stream_scanner_test.go#TestAdaptiveTimingFromNamedDataLines` 验证该归因；`controller/relay_hedge_test.go#TestClaudeHedgeHTTP` 的 `json_parallel_all_responses_alias_adaptive` 验证只给胜出渠道的流式窗口入样。
 - 默认主题模型与路由 → 路由可靠性、经典主题监控设置提供 `自动分流` 开关；`routing-reliability-form.ts` 为默认主题表单映射/校验契约，独立翻译模块避免改大词库。
 - 回归入口：`model/adaptive_routing_test.go`、`model/adaptive_routing_distribution_test.go`、`service/adaptive_routing_observe_test.go`、`controller/adaptive_routing_http_test.go`，覆盖关闭、降流与回流、探测票数、模型隔离、容量/过期、并发、极端权重、两种选择路径及优先级和失败排除。真实Relay入口验证故障及恢复实际写入健康状态；前端表单测试与本地Chrome验证开关保存和刷新。
 

@@ -185,6 +185,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 		{"json_parallel_all_claude_alias", 3, true, 200, true},
 		{"json_parallel_all_chat_alias", 3, true, 200, true},
 		{"json_parallel_all_responses_alias", 3, true, 200, true},
+		{"json_parallel_all_responses_alias_adaptive", 3, true, 200, true},
 		{"json_parallel_all_gemini_alias", 3, true, 200, true},
 		{"json_parallel_fable_auto_same_group", 3, true, 200, true},
 		{"json_parallel_fable_cross_enabled", 1, true, 200, false},
@@ -202,7 +203,12 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			if tc.name == "json_parallel_claude_scope_alias" || allProtocols {
 				modelName = "custom-native-alias"
 			}
-			protocol := hedgeHTTPProtocolFor(modelName, tc.name)
+			adaptiveRace := tc.name == "json_parallel_all_responses_alias_adaptive"
+			adaptive := operation_setting.GetAdaptiveRoutingSetting()
+			oldAdaptive := adaptive.Enabled
+			adaptive.Enabled = adaptiveRace
+			t.Cleanup(func() { adaptive.Enabled = oldAdaptive })
+			protocol := hedgeHTTPProtocolFor(modelName, strings.TrimSuffix(tc.name, "_adaptive"))
 			signatureCase := strings.Contains(tc.name, "signature_")
 			signatureRace := tc.name == "json_parallel_fable_signature_same_channel_once"
 			signatureSSE := tc.name == "json_parallel_fable_sse_signature_no_retry"
@@ -580,6 +586,22 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 				require.NoError(t, db.First(&saved, "key = ?", operation_setting.ChannelRetryPolicyOption).Error)
 				require.Equal(t, policy, saved.Value)
 			}
+			type attemptCounts struct{ successes, failures int }
+			readCounts := func(stream bool) map[int]attemptCounts {
+				t.Helper()
+				snapshot, err := model.GetRoutingWeightSnapshotForExperience("hedge-test", modelName, protocol.path, 0, nil, stream)
+				require.NoError(t, err)
+				require.Len(t, snapshot.Rows, 2)
+				counts := make(map[int]attemptCounts, len(snapshot.Rows))
+				for _, row := range snapshot.Rows {
+					counts[row.ID] = attemptCounts{row.Health.Successes, row.Health.Failures}
+				}
+				return counts
+			}
+			var streamBefore, nonstreamBefore map[int]attemptCounts
+			if adaptiveRace {
+				streamBefore, nonstreamBefore = readCounts(true), readCounts(false)
+			}
 			req := httptest.NewRequest(http.MethodPost, protocol.path, strings.NewReader(protocol.payload)).WithContext(ctx)
 			req.Header.Set("Content-Type", "application/json")
 			if tc.name == "client_cancels" {
@@ -595,6 +617,16 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			gatedAt := time.Now()
 			router.ServeHTTP(out, req)
 			require.Equal(t, tc.status, out.Code, out.Body.String())
+			if adaptiveRace {
+				// The alternate wins the race. The two cancelled attempts on
+				// the primary must not add samples, and the winner is counted
+				// once, in the streaming window only.
+				wantWinner := streamBefore[backupID]
+				wantWinner.successes++
+				streamBefore[backupID] = wantWinner
+				require.Equal(t, streamBefore, readCounts(true))
+				require.Equal(t, nonstreamBefore, readCounts(false))
+			}
 			require.EqualValues(t, 1, calls[0].Load())
 			require.Contains(t, *bodies[0].Load(), "replayed body")
 			if signatureCase {
