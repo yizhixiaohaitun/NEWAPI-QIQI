@@ -19,7 +19,7 @@ import (
 
 func TestAdaptiveHealthWindowAndExpiry(t *testing.T) {
 	s := adaptiveStore{entries: make(map[adaptiveKey]*list.Element)}
-	key := adaptiveKey{1, "original"}
+	key := adaptiveKey{channel: 1, model: "original", stream: false}
 	now := time.Unix(1000, 0)
 	for i := 0; i < 4; i++ {
 		s.record(key, false, now)
@@ -27,7 +27,7 @@ func TestAdaptiveHealthWindowAndExpiry(t *testing.T) {
 	assert.EqualValues(t, 100, s.percent(key, now))
 	s.record(key, false, now)
 	assert.EqualValues(t, 5, s.percent(key, now))
-	assert.EqualValues(t, 100, s.percent(adaptiveKey{1, "other"}, now))
+	assert.EqualValues(t, 100, s.percent(adaptiveKey{channel: 1, model: "other", stream: false}, now))
 	assert.EqualValues(t, 5, s.percent(key, now.Add(adaptiveExpiry-time.Second)))
 	s.record(key, true, now.Add(time.Second))
 	assert.EqualValues(t, 16, s.percent(key, now.Add(time.Second)))
@@ -39,37 +39,45 @@ func TestAdaptiveHealthWindowAndExpiry(t *testing.T) {
 	assert.EqualValues(t, 100, s.percent(key, now.Add(3*time.Second+adaptiveExpiry)))
 }
 
-func TestAdaptiveWeightsAndOverflow(t *testing.T) {
-	adaptiveRouting.mu.Lock()
-	adaptiveRouting.entries = make(map[adaptiveKey]*list.Element)
-	adaptiveRouting.recent.Init()
-	adaptiveRouting.mu.Unlock()
-	now := time.Unix(1000, 0)
-	for i := 0; i < 5; i++ {
-		adaptiveRouting.record(adaptiveKey{1, "m"}, false, now)
+func TestAdaptiveManualPreferenceAndOverflow(t *testing.T) {
+	candidates := []adaptiveCandidate{{id: 1, weight: 1}, {id: 2, weight: 0}}
+	plan := adaptiveRoutingPlan(candidates, nil, 0, false)
+	assert.Equal(t, "300", plan.total.String())
+	assert.Equal(t, 1, plan.channelForTicket(big.NewInt(199)))
+	assert.Equal(t, 2, plan.channelForTicket(big.NewInt(200)), "zero preference still draws even in a mixed pool")
+	candidates[0].weight, candidates[1].weight = math.MaxUint, math.MaxUint
+	plan = adaptiveRoutingPlan(candidates, nil, 0, false)
+	assert.True(t, plan.total.BitLen() > 64)
+	assert.Equal(t, 2, plan.channelForTicket(new(big.Int).Sub(plan.total, big.NewInt(1))))
+}
+
+// Keep tests of uninstrumented attempt sources on the same observation rule.
+func (s *adaptiveStore) record(key adaptiveKey, success bool, now time.Time, reasons ...AdaptiveFailureReason) {
+	reason := AdaptiveFailureUnknown
+	if len(reasons) != 0 {
+		reason = reasons[0]
 	}
-	cs := []adaptiveCandidate{{1, 100}, {2, 100}, {3, 0}}
-	draw := func(n int64) func(*big.Int) *big.Int {
-		return func(total *big.Int) *big.Int { assert.Equal(t, big.NewInt(10500), total); return big.NewInt(n) }
-	}
-	assert.Equal(t, 1, selectAdaptiveCandidateWithDraw(cs, "m", now, draw(499)))
-	assert.Equal(t, 2, selectAdaptiveCandidateWithDraw(cs, "m", now, draw(500)))
-	assert.Equal(t, 3, selectAdaptiveCandidateWithDraw([]adaptiveCandidate{{3, 0}}, "m", now, func(total *big.Int) *big.Int {
-		assert.Equal(t, big.NewInt(100), total)
-		return big.NewInt(0)
-	}))
-	bigCandidates := []adaptiveCandidate{{1, uint(math.MaxUint)}, {2, uint(math.MaxUint)}}
-	assert.Equal(t, 2, selectAdaptiveCandidateWithDraw(bigCandidates, "other", now, func(total *big.Int) *big.Int { return new(big.Int).Sub(total, big.NewInt(1)) }))
+	s.observe(key, adaptiveObservation(AdaptiveChannelObservation{Success: success, Reason: reason}), now)
+}
+
+func isolateAdaptiveRouting(t *testing.T) {
+	t.Helper()
+	old := adaptiveRouting
+	adaptiveRouting = &adaptiveStore{entries: make(map[adaptiveKey]*list.Element)}
+	t.Cleanup(func() { adaptiveRouting = old })
 }
 
 func TestAdaptiveRoutingBothSelectorsAndSwitch(t *testing.T) {
+	isolateAdaptiveRouting(t)
 	setting := operation_setting.GetAdaptiveRoutingSetting()
 	oldEnabled := setting.Enabled
-	oldDB, oldCache := DB, common.MemoryCacheEnabled
+	oldDB, oldCache, oldDBType := DB, common.MemoryCacheEnabled, common.MainDatabaseType()
 	oldGroups, oldChannels, oldConfigs := group2model2channels, channelsIDM, channel2advancedCustomConfig
 	t.Cleanup(func() {
 		setting.Enabled = oldEnabled
 		DB = oldDB
+		common.SetMainDatabaseType(oldDBType)
+		initCol()
 		common.MemoryCacheEnabled = oldCache
 		group2model2channels = oldGroups
 		channelsIDM = oldChannels
@@ -95,18 +103,20 @@ func TestAdaptiveRoutingBothSelectorsAndSwitch(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		RecordAdaptiveRoutingOutcome(901, "m", false)
 	}
-	assert.EqualValues(t, 100, adaptiveRouting.percent(adaptiveKey{901, "m"}, time.Now()))
+	assert.EqualValues(t, 100, adaptiveRouting.percent(adaptiveKey{channel: 901, model: "m", stream: false}, time.Now()))
 	setting.Enabled = true
 	for i := 0; i < 5; i++ {
 		RecordAdaptiveRoutingOutcome(901, "m", false)
 	}
-	assert.EqualValues(t, 5, adaptiveRouting.percent(adaptiveKey{901, "m"}, time.Now()))
+	assert.EqualValues(t, 5, adaptiveRouting.percent(adaptiveKey{channel: 901, model: "m", stream: false}, time.Now()))
 	for _, cache := range []bool{true, false} {
 		common.MemoryCacheEnabled = cache
-		c, e := GetRandomSatisfiedChannel("adaptive", "m", 0, "")
+		// With an excluded ID the best remaining band wins outright, so this
+		// exercises the actual draw deterministically (ordinary first draws also probe).
+		c, e := GetRandomSatisfiedChannelExcluding("adaptive", "m", 0, "", map[int]bool{903: true})
 		require.NoError(t, e)
 		require.NotNil(t, c)
-		assert.Equal(t, 901, c.Id)
+		assert.Equal(t, 902, c.Id, "neutral zero beats the failing high-weight channel")
 		c, e = GetRandomSatisfiedChannel("adaptive", "m", 1, "")
 		require.NoError(t, e)
 		require.NotNil(t, c)
@@ -133,14 +143,14 @@ func TestAdaptiveConcurrentRecording(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				s.record(adaptiveKey{i, "m"}, j%2 == 0, now)
-				s.percent(adaptiveKey{i, "m"}, now)
+				s.record(adaptiveKey{channel: i, model: "m", stream: false}, j%2 == 0, now)
+				s.percent(adaptiveKey{channel: i, model: "m", stream: false}, now)
 			}
 		}(i)
 	}
 	wg.Wait()
 	for i := 0; i < 8; i++ {
-		assert.EqualValues(t, 50, s.percent(adaptiveKey{i, "m"}, now))
+		assert.EqualValues(t, 50, s.percent(adaptiveKey{channel: i, model: "m", stream: false}, now))
 	}
 }
 
@@ -148,14 +158,14 @@ func TestAdaptiveBoundedStore(t *testing.T) {
 	s := adaptiveStore{entries: make(map[adaptiveKey]*list.Element)}
 	now := time.Unix(1000, 0)
 	for i := 0; i < adaptiveMaxEntries; i++ {
-		s.record(adaptiveKey{i, "m"}, false, now)
+		s.record(adaptiveKey{channel: i, model: "m", stream: false}, false, now)
 	}
 	for i := 0; i < 5; i++ {
-		s.record(adaptiveKey{0, "m"}, false, now)
+		s.record(adaptiveKey{channel: 0, model: "m", stream: false}, false, now)
 	}
-	s.record(adaptiveKey{adaptiveMaxEntries, "m"}, false, now)
+	s.record(adaptiveKey{channel: adaptiveMaxEntries, model: "m", stream: false}, false, now)
 	assert.Len(t, s.entries, adaptiveMaxEntries)
-	assert.EqualValues(t, 5, s.percent(adaptiveKey{0, "m"}, now))
-	_, ok := s.entries[adaptiveKey{1, "m"}]
+	assert.EqualValues(t, 5, s.percent(adaptiveKey{channel: 0, model: "m", stream: false}, now))
+	_, ok := s.entries[adaptiveKey{channel: 1, model: "m", stream: false}]
 	assert.False(t, ok)
 }

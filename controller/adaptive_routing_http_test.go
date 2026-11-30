@@ -87,7 +87,7 @@ func TestAdaptiveRoutingRealRelayHTTP(t *testing.T) {
 		c.Next()
 	}, middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAI) })
 	request := func() int {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"adaptive-http-model","messages":[{"role":"user","content":"hi"}]}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?experience=stream", strings.NewReader(`{"model":"adaptive-http-model","messages":[{"role":"user","content":"hi"}]}`))
 		req.Header.Set("Content-Type", "application/json")
 		out := httptest.NewRecorder()
 		router.ServeHTTP(out, req)
@@ -102,6 +102,14 @@ func TestAdaptiveRoutingRealRelayHTTP(t *testing.T) {
 	require.Len(t, preview.Rows, 1)
 	require.Equal(t, map[string]int{"upstream_5xx": 5}, preview.Rows[0].Health.FailureReasons)
 	require.Equal(t, "100", *preview.Rows[0].ChancePercent)
+	router.GET("/api/channel/routing_weights", GetRoutingWeights)
+	out := httptest.NewRecorder()
+	router.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/api/channel/routing_weights?group=adaptive-http-group&model=adaptive-http-model&path=/v1/chat/completions&experience=stream", nil))
+	require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+	var streamPreview struct{ Data model.RoutingWeightSnapshot }
+	require.NoError(t, common.Unmarshal(out.Body.Bytes(), &streamPreview))
+	require.Len(t, streamPreview.Data.Rows, 1)
+	require.Equal(t, "no_samples", streamPreview.Data.Rows[0].Health.State, "a real JSON nonstream request must not train the stream pool")
 	require.Equal(t, 1.0, model.AdaptiveRoutingMultiplier(1983, "another-model"))
 	failing.Store(false)
 	for i := 0; i < 5; i++ {

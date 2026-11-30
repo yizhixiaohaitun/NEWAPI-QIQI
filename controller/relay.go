@@ -183,6 +183,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
 		RequestPath: c.Request.URL.Path,
+		Stream:      relayInfo.IsStream, // capture before providers can change the transport format
 		Retry:       common.GetPointer(0),
 	}
 	relayInfo.RetryIndex = 0
@@ -199,6 +200,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// the remaining budget instead of resetting the full timeout.
 	requestUpstreamCtx, cancelRequestUpstream := newRelayRequestUpstreamContext(c.Request.Context(), relayInfo, relayFormat)
 	defer cancelRequestUpstream()
+	var pendingRetry *adaptiveAttemptSample
+	// An allowed retry is only cheap if a replacement is actually dispatched.
+	// A final error after exhausting the remaining pool must not masquerade as one.
+	defer func() { pendingRetry.record(false) }()
 
 	for retryParam.GetRetry() <= retryLimit {
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -214,6 +219,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.FirstByteWatch = nil
 		relayInfo.StreamStatus = nil
 		relayInfo.AdaptiveTransportDispatched = false
+		relayInfo.AdaptiveTiming = nil
+		if operation_setting.GetAdaptiveRoutingSetting().Enabled && isAdaptiveTextRelay(relayInfo, relayFormat) {
+			relayInfo.AdaptiveTiming = new(relaycommon.AdaptiveTiming)
+		}
 		c.Set("upstream_first_byte_timeout", false)
 		c.Set("upstream_stream_error_before_commit", false)
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
@@ -276,6 +285,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			firstByteTimedOut = relayInfo.FirstByteWatch != nil && relayInfo.FirstByteWatch.Finish()
 			cancelUpstream()
 		}
+		if pendingRetry != nil && relayInfo.AdaptiveTransportDispatched {
+			pendingRetry.record(true)
+			pendingRetry = nil
+		}
 		requestContextErr := c.Request.Context().Err()
 		if firstByteTimedOut && requestContextErr == nil && requestUpstreamCtx.Err() == nil {
 			newAPIError = types.NewErrorWithStatusCode(errors.New("upstream timed out before the first response byte"), types.ErrorCodeFirstByteTimeout, http.StatusGatewayTimeout)
@@ -285,17 +298,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				helper.ResetEventStreamHeaders(c)
 			}
 		}
-		outcome, failureReason := service.AdaptiveRelayObservation(newAPIError, relayInfo.StreamStatus, requestContextErr, requestUpstreamCtx.Err(), firstByteTimedOut)
-		if newAPIError != nil && newAPIError.GetErrorCode() == types.ErrorCodeDoRequestFailed && !relayInfo.AdaptiveTransportDispatched {
-			outcome = service.AdaptiveRoutingIgnore
-		}
-		if outcome != service.AdaptiveRoutingIgnore {
-			model.RecordAdaptiveRoutingOutcome(channel.Id, relayInfo.OriginModelName, outcome == service.AdaptiveRoutingSuccess, failureReason)
-		}
+		sample := adaptiveAttemptObservation(channel.Id, retryParam.Stream, relayInfo, newAPIError, requestContextErr, requestUpstreamCtx.Err(), firstByteTimedOut)
 		c.Set(string(constant.ContextKeyUpstreamCancel), context.CancelFunc(nil))
 		// A completed handler may finish billing after the client has read the
 		// response and closed its connection. Do not turn success into a 499.
 		if newAPIError == nil && !firstByteTimedOut {
+			sample.record(false)
 			relayInfo.LastError = nil
 			return
 		}
@@ -305,6 +313,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			sample.record(false)
 			relayInfo.LastError = nil
 			return
 		}
@@ -323,10 +332,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, isMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
 
 		if (attempt != nil && c.Writer.Written()) || !shouldRetry(c, newAPIError, retryLimit-retryParam.GetRetry()) {
+			sample.record(false)
 			break
+		}
+		if sample != nil && !sample.Success && !sample.output && !c.Writer.Written() && pendingRetry == nil {
+			pendingRetry = sample
+		} else {
+			sample.record(false)
 		}
 		if !isMultiKey {
 			service.MarkChannelFailed(c, channel.Id)
+		} else if retryParam.GetRetry() == 0 && !c.Writer.Written() {
+			// Use the channel that actually failed, after resolving a stream race.
+			retryParam.FirstFailedMultiKeyChannelID = channel.Id
 		}
 		for _, backup := range racedBackups {
 			if backup.Id != channel.Id {

@@ -285,6 +285,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			if data == "" {
 				continue
 			}
+			info.AdaptiveTiming.StreamFrame(data, name)
 			if !strings.HasPrefix(data, "[DONE]") {
 				if info.ClaimStreamOutput == nil || info.RelayFormat == types.RelayFormatClaude {
 					info.SetFirstResponseTime()
@@ -324,6 +325,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// 主循环等待完成或超时
 	select {
 	case <-ticker.C:
+		info.AdaptiveTiming.StreamIdleCutoff()
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
 		// Closing resp.Body usually tears down the transport, but explicitly
 		// cancel the request context as well so every upstream transport observes

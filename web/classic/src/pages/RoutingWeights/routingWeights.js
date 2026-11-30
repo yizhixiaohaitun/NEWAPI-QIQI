@@ -18,6 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 export const ROUTING_WEIGHTS_URL = '/api/channel/routing_weights';
+export const DEFAULT_ROUTING_EXPERIENCE = 'nonstream';
+
+export const ROUTING_EXPERIENCE_LABELS = {
+  stream: '流式响应（路由查询）',
+  nonstream: '非流式',
+};
 
 export const REQUEST_PATHS = [
   '/v1/chat/completions',
@@ -31,6 +37,9 @@ export const REQUEST_PATHS = [
 
 export const POOL_REASONS = {
   in_pool: '当前候选池',
+  recovery_probe: '恢复探测',
+  worse_smoothness: '流畅性较差，本轮未入选',
+  retry_skipped_smoothness: '本次重试跳过了之前的流畅档',
   single_candidate: '唯一有票渠道',
   no_tickets: '零票数',
   excluded: '已排除',
@@ -82,7 +91,14 @@ function decimalInRange(value, min, max) {
   return integer >= min && integer <= max ? integer.toString() : null;
 }
 
-export function routingQuery({ group, model, path, retry, excluded }) {
+export function routingQuery({
+  group,
+  model,
+  path,
+  retry,
+  excluded,
+  experience = DEFAULT_ROUTING_EXPERIENCE,
+}) {
   if (!group || group === 'auto' || byteLength(group) > 255) {
     return { error: '请选择实际分组' };
   }
@@ -114,8 +130,20 @@ export function routingQuery({ group, model, path, retry, excluded }) {
     }
     excludedValue = [...new Set(ids)].join(',');
   }
+  if (
+    !Object.prototype.hasOwnProperty.call(ROUTING_EXPERIENCE_LABELS, experience)
+  ) {
+    return { error: '请选择响应方式' };
+  }
   return {
-    params: { group, model, path, retry: retryValue, excluded: excludedValue },
+    params: {
+      group,
+      model,
+      path,
+      retry: retryValue,
+      excluded: excludedValue,
+      experience,
+    },
   };
 }
 
@@ -154,6 +182,41 @@ export function routingWeightUpdate(row, weight, priority) {
       expected_weight: row.manual_weight,
       expected_priority: row.manual_priority,
     },
+  };
+}
+
+export function routingSmoothnessTier(tier) {
+  return Number.isInteger(tier) && tier >= 0 && tier <= 3 ? tier : null;
+}
+
+export function routingObservedGrade({ health, reason }, adaptiveEnabled) {
+  if (
+    !adaptiveEnabled ||
+    reason === 'disabled' ||
+    reason === 'missing_channel' ||
+    (health.state !== 'full' && health.state !== 'reduced')
+  ) {
+    return null;
+  }
+  return {
+    tier: routingSmoothnessTier(health.smoothness_tier),
+    multiplier: health.multiplier,
+  };
+}
+
+export function routingObservedProblems(health, language) {
+  const total = health.successes + health.failures;
+  const { problem_count: count, problem_percent: percent } = health;
+  if (!(total > 0) || !Number.isInteger(count) || !Number.isFinite(percent)) {
+    return null;
+  }
+  return {
+    count,
+    total,
+    percent: new Intl.NumberFormat(language, {
+      style: 'percent',
+      maximumFractionDigits: 2,
+    }).format(percent / 100),
   };
 }
 

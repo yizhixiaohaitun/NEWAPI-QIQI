@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 
@@ -26,8 +27,9 @@ import (
 )
 
 type ModelRequest struct {
-	Model string `json:"model"`
-	Group string `json:"group,omitempty"`
+	Model  string `json:"model"`
+	Group  string `json:"group,omitempty"`
+	Stream bool   `json:"-"` // routing projection; the relay still validates the actual request
 }
 
 func Distribute() func(c *gin.Context) {
@@ -153,6 +155,7 @@ func Distribute() func(c *gin.Context) {
 						ModelName:   modelRequest.Model,
 						TokenGroup:  usingGroup,
 						RequestPath: c.Request.URL.Path,
+						Stream:      modelRequest.Stream,
 						Retry:       common.GetPointer(0),
 					})
 					if err != nil {
@@ -246,10 +249,18 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	}
 	c.Request.Body = io.NopCloser(storage)
 
-	return &ModelRequest{
-		Model: model,
-		Group: group,
-	}, nil
+	request := &ModelRequest{Model: model, Group: group}
+	if operation_setting.GetAdaptiveRoutingSetting().Enabled {
+		// Match the DTO's case-insensitive boolean (last matching key wins).
+		// Defer invalid-value errors to the relay's normal validation.
+		gjson.ParseBytes(requestBody).ForEach(func(key, value gjson.Result) bool {
+			if strings.EqualFold(key.Str, "stream") {
+				request.Stream = value.Type == gjson.True
+			}
+			return true
+		})
+	}
+	return request, nil
 }
 
 func getJSONStringValue(result gjson.Result, field string) (string, error) {
@@ -389,6 +400,9 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if modelName != "" {
 			modelRequest.Model = modelName
 		}
+		if strings.HasSuffix(c.Request.URL.Path, ":generateContent") || strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent") {
+			modelRequest.Stream = (&dto.GeminiChatRequest{}).IsStream(c)
+		}
 		c.Set("relay_mode", relayMode)
 	} else if !strings.HasPrefix(c.Request.URL.Path, "/v1/audio/transcriptions") && !strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
 		req, err := getModelFromRequest(c)
@@ -396,6 +410,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			return nil, false, err
 		}
 		modelRequest.Model = req.Model
+		modelRequest.Stream = req.Stream
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/realtime") {
 		//wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01
@@ -453,11 +468,14 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		}
 		modelRequest.Model = req.Model
 		modelRequest.Group = req.Group
+		modelRequest.Stream = req.Stream
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/responses/compact") && modelRequest.Model != "" {
 		modelRequest.Model = ratio_setting.WithCompactModelSuffix(modelRequest.Model)
+		// The compaction DTO is nonstream even if the JSON carries a stream field.
+		modelRequest.Stream = false
 	}
 	return &modelRequest, shouldSelectChannel, nil
 }

@@ -144,7 +144,7 @@ export function RoutingReliabilitySection({
                   <FormLabel>{t('Automatic traffic routing')}</FormLabel>
                   <FormDescription>
                     {t(
-                      'Among channels with the same priority, recent upstream failures reduce traffic while retaining a small amount for probing. Traffic returns gradually after recovery. Manual priorities and weights are unchanged. Short-term state is local to this process and resets on restart.'
+                      'Route by recent smoothness first, then manual preference. Slow starts and stalls weigh more than quickly retried errors. Degraded channels keep a small recovery chance. Saved settings stay unchanged; samples are local to this process and reset on restart.'
                     )}
                   </FormDescription>
                 </SettingsSwitchContent>
@@ -223,9 +223,7 @@ export function RoutingReliabilitySection({
               name='ChannelRetryPolicy'
               render={({ field }) => (
                 <FormItem>
-                  <FormLabel>
-                    {t('Channel retry policy (JSON)')}
-                  </FormLabel>
+                  <FormLabel>{t('Channel retry policy (JSON)')}</FormLabel>
                   <FormControl>
                     <Textarea
                       rows={5}

@@ -135,21 +135,26 @@ func GetRandomSatisfiedChannel(group string, model string, retry int, requestPat
 // GetRandomSatisfiedChannelExcluding selects normally while omitting channels
 // that already failed earlier in the same request.
 func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, requestPath string, excluded map[int]bool) (*Channel, error) {
+	return GetRandomSatisfiedChannelForExperience(group, model, retry, requestPath, excluded, false)
+}
+
+// GetRandomSatisfiedChannelForExperience uses the same stream/nonstream window
+// for normal selection and retries. The flag does not change legacy routing.
+func GetRandomSatisfiedChannelForExperience(group string, model string, retry int, requestPath string, excluded map[int]bool, stream bool) (*Channel, error) {
 	adaptiveEnabled := operation_setting.GetAdaptiveRoutingSetting().Enabled
-	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannelExcluding(group, model, retry, requestPath, excluded)
+		return getChannelForExperience(group, model, retry, requestPath, excluded, stream, adaptiveEnabled)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
-	targetChannels, _, err := cachedRoutingPool(group, model, retry, requestPath, excluded)
+	targetChannels, _, err := cachedRoutingPool(group, model, retry, requestPath, excluded, adaptiveEnabled)
 	if err != nil || len(targetChannels) == 0 {
 		return nil, err
 	}
 	if adaptiveEnabled {
-		id := selectAdaptiveCandidate(cacheRoutingCandidates(targetChannels), model, time.Now())
+		id := selectAdaptiveCandidate(cacheRoutingCandidates(targetChannels), model, retry, len(excluded) != 0, stream)
 		if id == 0 {
 			return nil, nil
 		}
@@ -171,7 +176,7 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 
 // cachedRoutingPool is used by both the actual draw and the inspector. Caller
 // holds channelSyncLock. Model fallback is decided before request exclusions.
-func cachedRoutingPool(group, model string, retry int, requestPath string, excluded map[int]bool) ([]*Channel, string, error) {
+func cachedRoutingPool(group, model string, retry int, requestPath string, excluded map[int]bool, adaptive bool) ([]*Channel, string, error) {
 	matchedModel := model
 	channels := filterChannelsByRequestPathAndModel(group2model2channels[group][model], requestPath, model)
 	if len(channels) == 0 {
@@ -196,11 +201,23 @@ func cachedRoutingPool(group, model string, retry int, requestPath string, exclu
 	if len(channels) == 0 {
 		return nil, matchedModel, nil
 	}
-	if len(channels) == 1 {
-		if ch, ok := channelsIDM[channels[0]]; ok {
-			return []*Channel{ch}, matchedModel, nil
+	if adaptive || len(channels) == 1 {
+		eligible := make([]*Channel, 0, len(channels))
+		// Adaptive routing gives each channel one entry, just like its DB
+		// ability. Repeated models/groups in a channel are not extra votes.
+		seen := make(map[int]bool, len(channels))
+		for _, id := range channels {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ch, ok := channelsIDM[id]
+			if !ok {
+				return nil, matchedModel, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", id)
+			}
+			eligible = append(eligible, ch)
 		}
-		return nil, matchedModel, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channels[0])
+		return eligible, matchedModel, nil
 	}
 	uniquePriorities := make(map[int64]bool)
 	priorities := make([]int64, 0)
@@ -232,7 +249,7 @@ func cacheRoutingCandidates(channels []*Channel) []adaptiveCandidate {
 		if ch.Weight != nil {
 			weight = *ch.Weight
 		}
-		candidates = append(candidates, adaptiveCandidate{id: ch.Id, weight: weight})
+		candidates = append(candidates, adaptiveCandidate{id: ch.Id, weight: weight, priority: ch.GetPriority()})
 	}
 	return candidates
 }

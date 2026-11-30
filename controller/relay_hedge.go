@@ -315,6 +315,9 @@ func newStreamRaceAttempt(c *gin.Context, info *relaycommon.RelayInfo, writer gi
 	w := &raceStreamWriter{ResponseWriter: writer, header: header.Clone(), status: status}
 	local.Writer = w
 	a := &streamRaceAttempt{c: local, info: *info, writer: w, allProtocols: allProtocols, billing: info.Billing}
+	if info.AdaptiveTiming != nil {
+		a.info.AdaptiveTiming = new(relaycommon.AdaptiveTiming)
+	}
 	a.info.RequestConversionChain = append([]types.RelayFormat(nil), info.RequestConversionChain...)
 	// Legacy Claude already isolates its mutable request via a per-helper copy.
 	if !allProtocols {
@@ -452,7 +455,7 @@ func (a *streamRaceAttempt) prepareBackupChannel(channel *model.Channel) bool {
 func (a *streamRaceAttempt) prepareParallelAlternate(ctx context.Context, group string, primaryID int) {
 	excluded := map[int]bool{primaryID: true}
 	for len(excluded) <= 16 && ctx.Err() == nil {
-		channel, err := model.GetRandomSatisfiedChannelExcluding(group, a.info.OriginModelName, 0, a.c.Request.URL.Path, excluded)
+		channel, err := model.GetRandomSatisfiedChannelForExperience(group, a.info.OriginModelName, 0, a.c.Request.URL.Path, excluded, a.info.IsStream)
 		if err != nil || channel == nil {
 			return
 		}
@@ -561,7 +564,7 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 				} else if parallelBackups {
 					candidate.prepareParallelAlternate(r.lanes[j], group, primary.Id)
 				} else {
-					channel, err := model.GetRandomSatisfiedChannelExcluding(group, info.OriginModelName, 0, c.Request.URL.Path, map[int]bool{primary.Id: true})
+					channel, err := model.GetRandomSatisfiedChannelForExperience(group, info.OriginModelName, 0, c.Request.URL.Path, map[int]bool{primary.Id: true}, info.IsStream)
 					if err == nil {
 						candidate.prepareBackupChannel(channel)
 					}
