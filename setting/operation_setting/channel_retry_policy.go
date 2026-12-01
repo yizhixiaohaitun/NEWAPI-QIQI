@@ -209,9 +209,8 @@ func SetChannelRetryPolicy(value string) error {
 	return nil
 }
 
-// GetChannelRetryStreamHedge resolves the JSON entry for the requested model.
-// An explicit disable or a model outside the list must not fall back to the
-// legacy startup setting. Only an absent JSON entry allows that fallback.
+// GetChannelRetryStreamHedge resolves the explicitly configured JSON entry for the requested model.
+// A missing entry, explicit disable, or model outside the list returns a zero delay.
 func GetChannelRetryStreamHedge(model string) (delayMS int, sameChannelFirst bool, parallelScope StreamHedgeParallelScope, configured bool) {
 	snapshot := channelRetryPolicy.Load()
 	if snapshot == nil || !snapshot.hedgeConfigured {
