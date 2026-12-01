@@ -100,7 +100,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	oldCache, oldRedis, oldBatch := common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled
 	oldRetry, oldCount, oldLog, oldError := common.RetryTimes, constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled
-	oldHedge, oldIdle := constant.StreamHedgeDelayMS, constant.StreamingTimeout
+	oldIdle := constant.StreamingTimeout
 	oldRatios, oldPrices := ratio_setting.GroupRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	oldPing := *operation_setting.GetGeneralSetting()
 	oldRetryStatuses := operation_setting.AutomaticRetryStatusCodesToString()
@@ -118,7 +118,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 		common.SetDatabaseTypes(oldMain, oldLogType)
 		common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = oldCache, oldRedis, oldBatch
 		common.RetryTimes, constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled = oldRetry, oldCount, oldLog, oldError
-		constant.StreamHedgeDelayMS, constant.StreamingTimeout = oldHedge, oldIdle
+		constant.StreamingTimeout = oldIdle
 		*operation_setting.GetGeneralSetting() = oldPing
 		require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString(oldRetryStatuses))
 		*model_setting.GetGlobalSettings() = oldGlobal
@@ -137,7 +137,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 	operation_setting.GetGeneralSetting().PingIntervalSeconds = 1
 	model_setting.GetGlobalSettings().AutoChatToResponsesEnabled = false
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"hedge-test":1}`))
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"claude-opus-5-5":0,"claude-fable-5-2":0}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"claude-opus-5-5":0,"claude-fable-5-2":0,"claude-fable-5":0}`))
 	require.NoError(t, db.Create(&model.User{Id: 981, Username: "hedge-test", Quota: 1000000, Status: common.UserStatusEnabled}).Error)
 	require.NoError(t, db.Create(&model.Token{Id: 982, UserId: 981, Key: "hedge-test", RemainQuota: 1000000, Status: common.TokenStatusEnabled}).Error)
 
@@ -151,15 +151,16 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 	}{
 		{"backup_wins", 2, true, 200, false}, {"primary_wins_after_backup_error", 1, true, 200, false},
 		{"backup_wins_after_primary_empty", 2, true, 200, false}, {"both_empty", 0, true, 502, false},
-		{"effective_before_threshold", 1, false, 200, false}, {"disabled", 1, false, 200, false},
-		{"pinned", 1, false, 200, false}, {"client_cancels", 0, true, 499, false},
+		{"effective_before_threshold", 1, false, 200, false}, {"unconfigured_opus_not_enabled", 1, false, 200, false},
+		{"disabled", 1, false, 200, false}, {"pinned", 1, false, 200, false}, {"client_cancels", 0, true, 499, false},
 		{"primary_empty_before_threshold", 2, true, 200, false},
 		{"empty_backups_spend_retry_budget", 0, true, 502, false},
 		{"empty_backups_continue_with_remaining_budget", 3, true, 200, true},
 		{"primary_rate_limit_before_threshold", 2, true, 200, false},
 		{"both_rate_limited", 3, true, 200, true}, {"retry_budget_spent_by_backup", 0, true, 429, false},
 		{"primary_output_timeout_backup_rate_limit", 3, true, 200, true},
-		{"no_retry_budget", 0, false, 429, false}, {"committed_error", 1, false, 200, false},
+		{"no_retry_budget", 0, false, 429, false}, {"unconfigured_error_retry_still_serial", 2, true, 200, false},
+		{"committed_error", 1, false, 200, false},
 		{"request_deadline_cancels_both", 0, true, 500, false},
 		{"upstream_gateway_timeout", 0, false, 504, false},
 		{"json_same_channel_wins", 2, true, 200, false},
@@ -167,11 +168,12 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 		{"json_capped_large_body", 1, false, 200, false},
 		{"json_next_channel_wins", 3, true, 200, true},
 		{"json_budget_only_allows_same_channel", 1, true, 200, false},
-		{"json_zero_disables_startup_setting", 1, false, 200, false},
+		{"json_zero_disables_hedge", 1, false, 200, false},
 		{"json_fable_included", 2, true, 200, false},
 		{"json_fable_without_model_list", 3, true, 200, true},
 		{"json_opus_excluded", 1, false, 200, false},
-		{"legacy_fable_not_enabled", 1, false, 200, false},
+		{"unconfigured_fable_not_enabled", 1, false, 200, false},
+		{"unconfigured_screenshot_fable_not_enabled", 1, false, 200, false},
 		{"fable_signature_retry_before_output", 1, false, 200, false},
 		{"fable_signature_sse_no_replay", 0, false, 400, false},
 	} {
@@ -180,6 +182,9 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			modelName := opus
 			if strings.Contains(tc.name, "fable") {
 				modelName = fable
+			}
+			if tc.name == "unconfigured_screenshot_fable_not_enabled" {
+				modelName = "claude-fable-5"
 			}
 			payload := `{"model":"` + modelName + `","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"replayed body"}]}`
 			const rejectedSignature = "***.***.content.0: Invalid `signature` in `thinking` block"
@@ -248,7 +253,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 						_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"local gateway timeout"}}`)
 						return
 					}
-					if (tc.name == "primary_rate_limit_before_threshold" || tc.name == "no_retry_budget") && lane == 0 {
+					if (tc.name == "primary_rate_limit_before_threshold" || tc.name == "no_retry_budget" || tc.name == "unconfigured_error_retry_still_serial") && lane == 0 {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(http.StatusTooManyRequests)
 						_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"local rate limit"}}`)
@@ -300,7 +305,7 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 							close(canceled[lane])
 							return
 						}
-					case "json_zero_disables_startup_setting", "json_opus_excluded", "legacy_fable_not_enabled", "json_capped_large_body":
+					case "json_zero_disables_hedge", "json_opus_excluded", "unconfigured_fable_not_enabled", "unconfigured_screenshot_fable_not_enabled", "unconfigured_opus_not_enabled", "json_capped_large_body":
 						select {
 						case <-time.After(140 * time.Millisecond):
 						case <-r.Context().Done():
@@ -377,31 +382,32 @@ func TestClaudeHedgeHTTP(t *testing.T) {
 			defer a.Close()
 			defer b.Close()
 			defer third.Close()
-			constant.StreamHedgeDelayMS = 70
 			constant.StreamingTimeout = 5
 			common.RetryTimes = 5
 			switch tc.name {
 			case "primary_output_timeout_backup_rate_limit":
 				constant.StreamingTimeout = 1
-			case "disabled":
-				constant.StreamHedgeDelayMS = 0
-			case "effective_before_threshold", "primary_empty_before_threshold", "primary_rate_limit_before_threshold", "committed_error", "upstream_gateway_timeout", "fable_signature_retry_before_output", "fable_signature_sse_no_replay":
-				constant.StreamHedgeDelayMS = 2000
 			case "retry_budget_spent_by_backup", "empty_backups_spend_retry_budget":
 				common.RetryTimes = 1
 			case "no_retry_budget":
 				common.RetryTimes = 0
 			}
-			policy := operation_setting.DefaultChannelRetryPolicy
+			// Exercise pinned channels, exhausted budgets and early commits with a live rule;
+			// only cases testing the absence of opt-in should run with the default policy.
+			policy := `[{"stream_hedge":{"delay_ms":70}}]`
+			if strings.HasPrefix(tc.name, "unconfigured_") || tc.name == "disabled" {
+				policy = operation_setting.DefaultChannelRetryPolicy
+			}
 			if sameChannel {
-				constant.StreamHedgeDelayMS = 0
 				policy = `[{"stream_hedge":{"delay_ms":70,"retry_same_channel_first":true}}]`
 			}
 			if tc.name == "json_budget_only_allows_same_channel" {
 				common.RetryTimes = 1
 			}
 			switch tc.name {
-			case "json_zero_disables_startup_setting":
+			case "effective_before_threshold", "primary_empty_before_threshold", "primary_rate_limit_before_threshold", "committed_error", "upstream_gateway_timeout":
+				policy = `[{"stream_hedge":{"delay_ms":2000}}]`
+			case "json_zero_disables_hedge":
 				policy = `[{"stream_hedge":{"delay_ms":0}}]`
 			case "fable_signature_retry_before_output", "fable_signature_sse_no_replay":
 				policy = `[{"stream_hedge":{"delay_ms":2000,"retry_same_channel_first":true,"models":["claude-fable-5-2"]}}]`

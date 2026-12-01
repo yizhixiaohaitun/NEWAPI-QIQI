@@ -117,7 +117,7 @@ func TestChannelRetryPolicyStreamHedgeModels(t *testing.T) {
 	require.True(t, configured)
 	delay, _, configured = GetChannelRetryStreamHedge(opus)
 	require.Zero(t, delay)
-	require.True(t, configured, "a model excluded by JSON must not use the legacy fallback")
+	require.True(t, configured, "the explicit JSON entry applies even when this model is excluded")
 
 	for _, invalid := range []string{`null`, `"claude-fable-5-2"`, `[null]`, `[" "]`, `[1]`} {
 		require.Error(t, SetChannelRetryPolicy(`[{"stream_hedge":{"delay_ms":10,"models":`+invalid+`}}]`))

@@ -195,11 +195,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 	retryLimit := common.RetryTimes
-	hedgeDelayMS, hedgeSameChannelFirst, hedgeConfigured := operation_setting.GetChannelRetryStreamHedge(relayInfo.OriginModelName)
-	// Preserve the legacy startup-only behavior until an admin supplies JSON.
-	if !hedgeConfigured && dto.IsClaudeOpus55(relayInfo.OriginModelName) {
-		hedgeDelayMS = constant.StreamHedgeDelayMS
-	}
+	// A delayed stream backup is strictly opt-in through the route reliability policy.
+	hedgeDelayMS, hedgeSameChannelFirst, _ := operation_setting.GetChannelRetryStreamHedge(relayInfo.OriginModelName)
 
 	// The token timeout is a deadline for the whole downstream request, not for
 	// each selected channel. Keep it outside the retry loop so retries consume

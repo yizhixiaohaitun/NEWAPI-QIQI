@@ -30,7 +30,7 @@ func TestRelayClaudeEmptyStreamHTTP(t *testing.T) {
 	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	oldCache, oldRedis, oldBatch := common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled
 	oldRetry, oldCount, oldLog, oldError := common.RetryTimes, constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled
-	oldHedge, oldFirst, oldIdle := constant.StreamHedgeDelayMS, constant.FirstByteTimeout, constant.StreamingTimeout
+	oldFirst, oldIdle := constant.FirstByteTimeout, constant.StreamingTimeout
 	oldRatios, oldPrices := ratio_setting.GroupRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	oldModelRatio := ratio_setting.ModelRatio2JSONString()
 	oldStatuses := operation_setting.AutomaticRetryStatusCodesToString()
@@ -42,7 +42,7 @@ func TestRelayClaudeEmptyStreamHTTP(t *testing.T) {
 		common.SetDatabaseTypes(oldMain, oldLogType)
 		common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = oldCache, oldRedis, oldBatch
 		common.RetryTimes, constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled = oldRetry, oldCount, oldLog, oldError
-		constant.StreamHedgeDelayMS, constant.FirstByteTimeout, constant.StreamingTimeout = oldHedge, oldFirst, oldIdle
+		constant.FirstByteTimeout, constant.StreamingTimeout = oldFirst, oldIdle
 		operation_setting.GetGeneralSetting().PingIntervalEnabled = oldPing
 		operation_setting.AutomaticRetryKeywordsFromString(oldKeywords)
 		*model_setting.GetGlobalSettings() = oldModelSettings
@@ -71,7 +71,7 @@ func TestRelayClaudeEmptyStreamHTTP(t *testing.T) {
 	model.DB, model.LOG_DB = db, db
 	common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = false, false, false
 	constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled = false, true, false
-	constant.StreamHedgeDelayMS, constant.FirstByteTimeout, constant.StreamingTimeout = 0, 30, 30
+	constant.FirstByteTimeout, constant.StreamingTimeout = 30, 30
 	operation_setting.GetGeneralSetting().PingIntervalEnabled = false
 	operation_setting.AutomaticRetryKeywordsFromString("")
 	model_setting.GetGlobalSettings().AutoChatToResponsesEnabled = false

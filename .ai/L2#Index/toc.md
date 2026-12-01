@@ -145,7 +145,7 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
 
 ### Claude Opus 5.5 原生流并行重试
 
-- `controller/relay_hedge.go`：默认关闭。未配置 JSON `stream_hedge` 时沿用 `STREAM_HEDGE_DELAY_MS` 的单次换路备用；开启 `retry_same_channel_first` 时，初始 Claude Opus 5.5 原生流按同一间隔先尝试原渠道，再尝试同组其他兼容渠道。只发布最先产出有效内容的一路并取消其余请求；每个备用消耗一次既有重试额度并共用请求总时限。
+- `controller/relay_hedge.go`：延迟备用仅由「路由可靠性」中显式配置且匹配模型的 JSON `stream_hedge` 启用；缺失规则、默认 `[]`、模型不匹配或 `delay_ms: 0` 均关闭，旧环境变量 `STREAM_HEDGE_DELAY_MS` 不再生效。开启 `retry_same_channel_first` 时，初始 Claude 原生流按同一间隔先尝试原渠道，再尝试同组其他兼容渠道。只发布最先产出有效内容的一路并取消其余请求；每个备用消耗一次既有重试额度并共用请求总时限。
 - `controller/relay.go`：初始并行阶段未提交时，普通可重试错误和单路有效输出等待超时可以在剩余预算内继续换渠道，排除该阶段已尝试的单 key 渠道；上游真实 HTTP 504、请求总超时、亲和及指定渠道仍沿用原有停止策略。已提交不重放。回归 `controller/relay_hedge_test.go`。
 - 请求体上限：`controller/relay_hedge.go#raceRelayStream` 通过 `setting/operation_setting/channel_retry_policy.go#GetStreamHedgeMaxBodyBytes` 读取 `stream_hedge.max_body_mb`（1–128，省略为 16，原为写死 1 MiB）；超过或已落盘的请求体走普通单路。回归 `setting/operation_setting/channel_retry_policy_test.go#TestChannelRetryPolicyStreamHedgeMaxBody`，以及 `controller/relay_hedge_test.go` 的 `json_same_channel_wins_large_body`（1.3 MB 请求开出同渠道备用）和 `json_capped_large_body`（显式设 1 时不开）。
 
@@ -305,7 +305,7 @@ API路径：/api/admin/users/config/levels
 
 ### 上游错误换渠道重试（2026-10-29）
 
-- JSON 可选规则 `ChannelRetryPolicy`：`setting/operation_setting/channel_retry_policy.go` 校验并原子发布普通报错规则和可选 `stream_hedge`；`model/option.go` 负责落库、启动加载与定期同步。`controller/relay.go#shouldRetry` 仍在专用重试路径之后匹配普通报错；Relay 入口按客户端模型名读取 `stream_hedge.models`（省略不限符合条件的模型、空数组不启用任何模型）；仅无流式 JSON 规则时保留旧启动参数的 Opus 范围。原生 Claude 协议、同组选择、计费与请求总时限不变。默认主题「模型与路由 → 路由可靠性」使用 `routing-reliability-form.ts` 映射 JSON 编辑框；使用说明见 `docs/channel/retry-policy.md`。配置、落库和实际换路回归见 `setting/operation_setting/channel_retry_policy_test.go`、`model/option_channel_retry_policy_test.go`、`controller/relay_retry_keyword_http_test.go`、`controller/relay_hedge_test.go`。
+- JSON 可选规则 `ChannelRetryPolicy`：`setting/operation_setting/channel_retry_policy.go` 校验并原子发布普通报错规则和可选 `stream_hedge`；`model/option.go` 负责落库、启动加载与定期同步。`controller/relay.go#shouldRetry` 仍在专用重试路径之后匹配普通报错；Relay 入口按客户端模型名读取 `stream_hedge.models`（省略不限符合条件的模型、空数组不启用任何模型）。流式备用必须由 JSON 规则显式启用；不再保留未配置规则时的启动参数备用。原生 Claude 协议、同组选择、计费与请求总时限不变。默认主题「模型与路由 → 路由可靠性」使用 `routing-reliability-form.ts` 映射 JSON 编辑框；使用说明见 `docs/channel/retry-policy.md`。配置、落库和实际换路回归见 `setting/operation_setting/channel_retry_policy_test.go`、`model/option_channel_retry_policy_test.go`、`controller/relay_retry_keyword_http_test.go`、`controller/relay_hedge_test.go`。
 - Azure Responses 资源不匹配的 HTTP 400：`relay/responses_state_compat.go` 复用加密推理恢复，在普通 Responses 请求带有内联用户消息、不依赖已识别的远程会话状态、未向客户端写出响应时，只在当前渠道清除加密推理条目并重试一次；保留正文、调用、调用结果、明文推理与 `include`。`relay/common/responses_reasoning_compat.go` 对依赖 `previous_response_id`、`conversation`、引用条目或压缩上下文的请求禁用此降级，仍使用已有亲和逻辑。一次降级失败不再跨渠道重发原始密文。回归 `relay/common/responses_reasoning_compat_test.go`、`controller/relay_responses_foreign_resource_test.go`。
 - 上游过载码：`controller/relay.go#shouldRetry` 明确识别 `server_is_overloaded` 与 `servers_is_overloaded`，仅429或5xx且未提交输出时重试；取消、超时、指定渠道、亲和停止、SkipRetry、预算及审核已提交继续优先停止。回归 `controller/relay_overload_retry_test.go`、`controller/relay_retry_keyword_http_test.go`（关闭自动协议转换与通用5xx策略验证代码识别）、`controller/relay_responses_context_window_retry_test.go`（两码SSE/输出边界）。
 - 报错关键词：`setting/operation_setting/retry_keywords.go` 保存 `AutomaticRetryKeywords`（每行一条、忽略大小写子串，默认含 prompt 被判违规文案），`model/option.go` 落库加载，`controller/relay.go` 在状态码规则之外命中关键词即换渠道；两套后台设置页均为多行输入框。回归 `setting/operation_setting/retry_keywords_test.go`、`controller/relay_retry_keyword_http_test.go`。
