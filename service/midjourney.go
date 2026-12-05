@@ -162,7 +162,19 @@ func ConvertSimpleChangeParams(content string) *dto.MidjourneyRequest {
 	return changeParams
 }
 
+// DoMidjourneyHttpRequest uses the selected channel's configured proxy.
 func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestURL string) (*dto.MidjourneyResponseWithStatusCode, []byte, error) {
+	settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	return doMidjourneyHttpRequest(c, timeout, fullRequestURL, settings.Proxy)
+}
+
+// DoMidjourneyHttpRequestDirect preserves the legacy client (including its
+// environment proxy settings) without applying a per-channel proxy.
+func DoMidjourneyHttpRequestDirect(c *gin.Context, timeout time.Duration, fullRequestURL string) (*dto.MidjourneyResponseWithStatusCode, []byte, error) {
+	return doMidjourneyHttpRequest(c, timeout, fullRequestURL, "")
+}
+
+func doMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestURL, proxyURL string) (*dto.MidjourneyResponseWithStatusCode, []byte, error) {
 	var nullBytes []byte
 	//var requestBody io.Reader
 	//requestBody = c.Request.Body
@@ -211,7 +223,11 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		req.Header.Set("mj-api-secret", auth)
 	}
 	defer cancel()
-	resp, err := GetHttpClient().Do(req)
+	httpClient, err := GetHttpClientWithProxy(proxyURL)
+	if err != nil {
+		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "channel_proxy_invalid", http.StatusBadRequest), nullBytes, err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		common.SysLog("do request failed: " + err.Error())
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "do_request_failed", http.StatusInternalServerError), nullBytes, err

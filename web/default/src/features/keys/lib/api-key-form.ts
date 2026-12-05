@@ -148,7 +148,9 @@ export function getApiKeyFormSchema(
         data.routingMode === 'auto' &&
         data.automaticGroups.some(
           (group) =>
-            availableRoutingGroups && !availableRoutingGroups.includes(group)
+            !group.trim() ||
+            group === 'auto' ||
+            (availableRoutingGroups && !availableRoutingGroups.includes(group))
         )
       ) {
         ctx.addIssue({
@@ -365,6 +367,12 @@ export function transformApiKeyToFormDefaults(
     : null
   const routingMode = routing?.mode ?? 'auto'
   const groups = routing?.groups ?? []
+  const automaticGroups = groups
+    .map((group) => group.trim())
+    .filter(
+      (group, index, list) =>
+        group !== '' && group !== 'auto' && list.indexOf(group) === index
+    )
 
   return {
     name: apiKey.name,
@@ -384,7 +392,7 @@ export function transformApiKeyToFormDefaults(
     cross_group_retry: !!apiKey.cross_group_retry,
     routingEnabled: routing != null,
     routingGroups: routingMode === 'specific' ? [...groups] : [],
-    automaticGroups: [...groups],
+    automaticGroups,
     excludedGroups: [...(routing?.excluded_groups ?? [])],
     routingMode,
     routingProviders: [...(routing?.providers ?? [])],

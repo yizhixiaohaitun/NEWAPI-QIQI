@@ -31,7 +31,7 @@ func ReserveTokenQuota(id int, key string, amount int) error {
 	if result.RowsAffected == 0 {
 		return ErrInsufficientTokenQuota
 	}
-	updateTokenReservationCache(key, -amount)
+	invalidateTokenQuotaCache(key)
 	return nil
 }
 
@@ -53,14 +53,19 @@ func AdjustTokenReservation(id int, key string, delta int) error {
 	if result.RowsAffected == 0 {
 		return gorm.ErrRecordNotFound
 	}
-	updateTokenReservationCache(key, delta)
+	invalidateTokenQuotaCache(key)
 	return nil
 }
 
-func updateTokenReservationCache(key string, delta int) {
-	if common.RedisEnabled {
-		if err := cacheIncrTokenQuota(key, int64(delta)); err != nil {
-			common.SysLog("failed to update reserved token quota cache: " + err.Error())
-		}
+func invalidateTokenQuotaCache(key string) {
+	if !common.RedisEnabled {
+		return
+	}
+	// Evict rather than applying a delta to a cache fill that may already
+	// contain the just-committed SQL change. Wait out local read-through fills.
+	tokenCacheMu.Lock()
+	defer tokenCacheMu.Unlock()
+	if err := cacheDeleteToken(key); err != nil {
+		common.SysLog("failed to invalidate token quota cache: " + err.Error())
 	}
 }

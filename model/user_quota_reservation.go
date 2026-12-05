@@ -37,8 +37,13 @@ func ReserveUserQuota(userID, amount int) error {
 	if write.RowsAffected == 0 {
 		return ErrInsufficientWalletQuota
 	}
-	if err := cacheDecrUserQuota(userID, int64(amount)); err != nil {
-		common.SysLog("failed to update reserved wallet quota cache: " + err.Error())
-	}
+	invalidateWalletQuotaCache(userID)
 	return nil
+}
+
+func invalidateWalletQuotaCache(userID int) {
+	// Do not add a delta to a cache fill that may already include this write.
+	if err := invalidateUserCache(userID); err != nil {
+		common.SysLog("failed to invalidate wallet quota cache: " + err.Error())
+	}
 }

@@ -71,14 +71,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	// 2) 调整令牌额度
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
-		switch {
-		case s.strictReservation:
-			tokenErr = model.AdjustTokenReservation(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
-		case delta > 0:
-			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
-		default:
-			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
-		}
+		tokenErr = model.AdjustTokenReservation(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
 		if tokenErr != nil {
 			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
 			common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
@@ -114,7 +107,6 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	tokenKey := s.relayInfo.TokenKey
 	isPlayground := s.relayInfo.IsPlayground
 	tokenConsumed := s.tokenConsumed
-	strictReservation := s.strictReservation
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
@@ -131,7 +123,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
-			if err := creditBillingToken(tokenId, tokenKey, tokenConsumed, strictReservation); err != nil {
+			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
 				common.SysLog("error refunding token quota: " + err.Error())
 			}
 		}
@@ -305,7 +297,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.IncreaseUserQuota(funding.userId, delta, funding.strict); err != nil {
+		if err := model.IncreaseUserQuota(funding.userId, delta, false); err != nil {
 			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
 		} else {
 			funding.consumed -= delta
@@ -321,32 +313,19 @@ func (s *BillingSession) reserveToken(delta int) *types.NewAPIError {
 	if delta <= 0 || s.relayInfo.IsPlayground {
 		return nil
 	}
-	if s.strictReservation {
-		err := model.ReserveTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
-		switch {
-		case err == nil:
-			return nil
-		case errors.Is(err, model.ErrInsufficientTokenQuota):
-			return newLocalQuotaExhaustedError(err, types.ErrorCodePreConsumeTokenQuotaFailed)
-		default:
-			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
-		}
-	}
-	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
+	err := model.ReserveTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, model.ErrInsufficientTokenQuota):
 		return newLocalQuotaExhaustedError(err, types.ErrorCodePreConsumeTokenQuotaFailed)
+	default:
+		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 	}
-	return nil
 }
 
 func (s *BillingSession) creditToken(amount int) error {
-	return creditBillingToken(s.relayInfo.TokenId, s.relayInfo.TokenKey, amount, s.strictReservation)
-}
-
-func creditBillingToken(id int, key string, amount int, strict bool) error {
-	if strict {
-		return model.AdjustTokenReservation(id, key, amount)
-	}
-	return model.IncreaseTokenQuota(id, key, amount)
+	return model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, amount)
 }
 
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
@@ -446,13 +425,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 	// 钱包路径需要先检查用户额度
 	tryWallet := func() (*BillingSession, *types.NewAPIError) {
-		var userQuota int
-		var err error
-		if strict {
-			userQuota, err = model.WalletQuotaForReservation(relayInfo.UserId)
-		} else {
-			userQuota, err = model.GetUserQuota(relayInfo.UserId, false)
-		}
+		userQuota, err := model.WalletQuotaForReservation(relayInfo.UserId)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 		}
@@ -472,7 +445,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 		session := &BillingSession{
 			relayInfo:         relayInfo,
-			funding:           &WalletFunding{userId: relayInfo.UserId, strict: strict},
+			funding:           &WalletFunding{userId: relayInfo.UserId},
 			strictReservation: strict,
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {

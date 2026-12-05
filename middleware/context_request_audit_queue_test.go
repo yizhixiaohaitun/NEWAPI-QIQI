@@ -21,19 +21,29 @@ func TestContextAuditStoreDropsWhenFullWithoutBlocking(t *testing.T) {
 		<-release
 		return nil
 	})
+	t.Cleanup(func() {
+		close(release)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, store.shutdown(ctx))
+		assert.Zero(t, store.queuedBytes)
+	})
 	record := &model.ContextRequestLog{}
 	require.True(t, store.enqueue(record))
 	<-started
 	require.True(t, store.enqueue(record))
 
-	before := time.Now()
-	assert.False(t, store.enqueue(record))
-	assert.Less(t, time.Since(before), 100*time.Millisecond)
+	// The worker stays blocked until cleanup. The caller must be able to
+	// reject a full queue without waiting for that worker to make progress.
+	result := make(chan bool, 1)
+	go func() { result <- store.enqueue(record) }()
+	select {
+	case enqueued := <-result:
+		assert.False(t, enqueued)
+	case <-time.After(5 * time.Second):
+		t.Fatal("enqueue waited while the audit worker was blocked")
+	}
 	assert.Equal(t, uint64(1), store.dropped.Load())
-
-	close(release)
-	require.NoError(t, store.shutdown(context.Background()))
-	assert.Zero(t, store.queuedBytes)
 }
 
 func TestContextAuditStoreEnforcesTotalByteBudget(t *testing.T) {
