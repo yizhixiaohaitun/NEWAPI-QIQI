@@ -563,7 +563,19 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	req = req.WithContext(requestContext)
 	info.AdaptiveTransportDispatched = true
+	var timing *common.TokenRoutingTiming
+	var started time.Time
+	if info.TokenRoutingTiming != nil {
+		// Compatibility retries may reuse RelayInfo. Their rejected requests
+		// are not channel health samples; do not carry their time/usage forward.
+		timing = &common.TokenRoutingTiming{}
+		info.TokenRoutingTiming = timing
+		started = time.Now()
+	}
 	resp, err := client.Do(req)
+	if timing != nil {
+		timing.HeadersAfter(time.Since(started))
+	}
 	if err != nil {
 		if info.FirstByteWatch != nil {
 			info.FirstByteWatch.Stop()
@@ -578,6 +590,15 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	if resp == nil {
 		return nil, errors.New("resp is nil")
+	}
+	if timing != nil && resp.Body != nil {
+		contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+		// Never collect stream or error bodies as JSON usage. Some compatible
+		// providers omit the content type or use a structured +json suffix.
+		contentType, _, _ = strings.Cut(contentType, ";")
+		captureUsage := !info.IsStream && resp.StatusCode == http.StatusOK &&
+			(contentType == "" || contentType == "application/json" || strings.HasSuffix(contentType, "+json"))
+		resp.Body = timing.Wrap(resp.Body, captureUsage)
 	}
 	if info.FirstByteWatch != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
 		resp.Body = info.FirstByteWatch.Wrap(resp.Body)

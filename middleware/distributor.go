@@ -26,13 +26,15 @@ import (
 )
 
 type ModelRequest struct {
-	Model string `json:"model"`
-	Group string `json:"group,omitempty"`
+	Model  string `json:"model"`
+	Group  string `json:"group,omitempty"`
+	Stream bool   `json:"-"`
 }
 
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var channel *model.Channel
+		routing := service.GetTokenRouting(c)
 		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil {
@@ -53,6 +55,14 @@ func Distribute() func(c *gin.Context) {
 			if channel.Status != common.ChannelStatusEnabled {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
 				return
+			}
+			if routing != nil {
+				group := service.MatchTokenRoutingChannel(c, routing, channel, modelRequest.Model)
+				if group == "" || !channelSupportsRequestPath(channel, c.Request.URL.Path, modelRequest.Model) {
+					abortWithOpenAiMessage(c, http.StatusForbidden, "指定渠道不在此 API Key 的路由范围内")
+					return
+				}
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
 			}
 		} else {
 			// Select a channel for the user
@@ -107,7 +117,15 @@ func Distribute() func(c *gin.Context) {
 					preferred, err := model.CacheGetChannel(preferredChannelID)
 					if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled &&
 						channelSupportsRequestPath(preferred, c.Request.URL.Path, modelRequest.Model) {
-						if usingGroup == "auto" {
+						if routing != nil {
+							if service.ShouldProtectResponsesStateAffinity(c) {
+								if group := service.MatchTokenRoutingChannel(c, routing, preferred, modelRequest.Model); group != "" {
+									selectGroup, channel, affinityUsable = group, preferred, true
+									common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+									service.MarkChannelAffinityUsed(c, group, preferred.Id)
+								}
+							}
+						} else if usingGroup == "auto" {
 							userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 							autoGroups := service.GetUserAutoGroup(userGroup)
 							for i, g := range autoGroups {
@@ -153,6 +171,7 @@ func Distribute() func(c *gin.Context) {
 						ModelName:   modelRequest.Model,
 						TokenGroup:  usingGroup,
 						RequestPath: c.Request.URL.Path,
+						Stream:      modelRequest.Stream,
 						Retry:       common.GetPointer(0),
 					})
 					if err != nil {
@@ -246,10 +265,18 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	}
 	c.Request.Body = io.NopCloser(storage)
 
-	return &ModelRequest{
-		Model: model,
-		Group: group,
-	}, nil
+	request := &ModelRequest{Model: model, Group: group}
+	if service.GetTokenRouting(c) != nil {
+		// Match the DTO's case-insensitive boolean (last matching key wins).
+		// Defer invalid-value errors to the relay's normal validation.
+		gjson.ParseBytes(requestBody).ForEach(func(key, value gjson.Result) bool {
+			if strings.EqualFold(key.Str, "stream") {
+				request.Stream = value.Type == gjson.True
+			}
+			return true
+		})
+	}
+	return request, nil
 }
 
 func getJSONStringValue(result gjson.Result, field string) (string, error) {
@@ -389,6 +416,9 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if modelName != "" {
 			modelRequest.Model = modelName
 		}
+		if service.GetTokenRouting(c) != nil && (strings.HasSuffix(c.Request.URL.Path, ":generateContent") || strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent")) {
+			modelRequest.Stream = (&dto.GeminiChatRequest{}).IsStream(c)
+		}
 		c.Set("relay_mode", relayMode)
 	} else if !strings.HasPrefix(c.Request.URL.Path, "/v1/audio/transcriptions") && !strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
 		req, err := getModelFromRequest(c)
@@ -396,6 +426,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			return nil, false, err
 		}
 		modelRequest.Model = req.Model
+		modelRequest.Stream = req.Stream
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/realtime") {
 		//wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01
@@ -453,11 +484,13 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		}
 		modelRequest.Model = req.Model
 		modelRequest.Group = req.Group
+		modelRequest.Stream = req.Stream
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/responses/compact") && modelRequest.Model != "" {
 		modelRequest.Model = ratio_setting.WithCompactModelSuffix(modelRequest.Model)
+		modelRequest.Stream = false
 	}
 	return &modelRequest, shouldSelectChannel, nil
 }

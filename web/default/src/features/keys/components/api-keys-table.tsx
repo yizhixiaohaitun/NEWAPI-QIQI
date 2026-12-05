@@ -52,6 +52,8 @@ import {
   API_KEY_STATUSES,
   ERROR_MESSAGES,
 } from '../constants'
+import { getApiKeyRoutingSummary } from '../lib'
+import '../lib/api-key-routing-i18n'
 import type { ApiKey } from '../types'
 import { ApiKeyCell } from './api-keys-cells'
 import { useApiKeysColumns } from './api-keys-columns'
@@ -131,6 +133,7 @@ function ApiKeysMobileList({
         const apiKey = row.original
         const statusConfig = API_KEY_STATUSES[apiKey.status]
         const total = apiKey.used_quota + apiKey.remain_quota
+        const routing = getApiKeyRoutingSummary(t, apiKey.routing)
 
         return (
           <div
@@ -164,6 +167,19 @@ function ApiKeysMobileList({
               </div>
               <DataTableRowActions row={row} />
             </div>
+
+            {routing && (
+              <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                <StatusBadge
+                  label={routing.label}
+                  variant='info'
+                  copyable={false}
+                />
+                <span className='text-muted-foreground text-xs break-all'>
+                  {routing.details}
+                </span>
+              </div>
+            )}
 
             <div className='flex items-center justify-between gap-2 text-xs'>
               <span className='text-muted-foreground'>{t('Quota')}</span>

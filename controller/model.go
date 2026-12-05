@@ -128,8 +128,16 @@ func channelOwnerName(channelType int) string {
 	return strings.ToLower(constant.GetChannelTypeName(channelType))
 }
 
-func getPreferredModelOwners(modelNames []string, groups []string) map[string]string {
-	channelTypes, err := model.GetPreferredModelOwnerChannelTypes(modelNames, groups)
+func getPreferredModelOwners(modelNames []string, groups []string, route *model.TokenRouting) map[string]string {
+	var (
+		channelTypes map[string]int
+		err          error
+	)
+	if route != nil {
+		channelTypes, err = model.GetPreferredTokenRoutingModelOwnerChannelTypes(modelNames, groups, route)
+	} else {
+		channelTypes, err = model.GetPreferredModelOwnerChannelTypes(modelNames, groups)
+	}
 	if err != nil {
 		common.SysLog(fmt.Sprintf("GetPreferredModelOwnerChannelTypes error: %v", err))
 		return map[string]string{}
@@ -178,7 +186,8 @@ type modelListGroups struct {
 func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	tokenGroup := common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	if userGroup == "" && (tokenGroup == "" || tokenGroup == "auto") {
+	route := service.GetTokenRouting(c)
+	if userGroup == "" && (route != nil || tokenGroup == "" || tokenGroup == "auto") {
 		var err error
 		userGroup, err = model.GetUserGroup(c.GetInt("id"), false)
 		if err != nil {
@@ -186,6 +195,9 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 		}
 	}
 
+	if route != nil {
+		return modelListGroups{userGroup: userGroup, tokenGroup: "auto", ownerGroups: service.ResolveTokenRoutingGroups(userGroup, route)}, nil
+	}
 	if tokenGroup == "auto" {
 		return modelListGroups{
 			userGroup:   userGroup,
@@ -227,8 +239,52 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
+	route := service.GetTokenRouting(c)
 	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	if modelLimitEnable {
+	if route != nil {
+		visibleModels, hiddenModels := model.GetTokenRoutingModelVisibility(ownerGroups, route)
+		if modelLimitEnable {
+			visibleSet := make(map[string]struct{}, len(visibleModels))
+			for _, modelName := range visibleModels {
+				visibleSet[modelName] = struct{}{}
+			}
+			hiddenSet := make(map[string]struct{}, len(hiddenModels))
+			for _, modelName := range hiddenModels {
+				hiddenSet[modelName] = struct{}{}
+			}
+
+			s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+			var tokenModelLimit map[string]bool
+			if ok {
+				tokenModelLimit = s.(map[string]bool)
+			} else {
+				tokenModelLimit = map[string]bool{}
+			}
+			for allowModel := range tokenModelLimit {
+				if _, hidden := hiddenSet[allowModel]; hidden {
+					continue
+				}
+				if _, visible := visibleSet[allowModel]; !visible {
+					continue
+				}
+				if !acceptUnsetRatioModel {
+					if !helper.HasModelBillingConfig(allowModel) {
+						continue
+					}
+				}
+				userModelNames = append(userModelNames, allowModel)
+			}
+		} else {
+			for _, modelName := range visibleModels {
+				if !acceptUnsetRatioModel {
+					if !helper.HasModelBillingConfig(modelName) {
+						continue
+					}
+				}
+				userModelNames = append(userModelNames, modelName)
+			}
+		}
+	} else if modelLimitEnable {
 		hiddenModels := make(map[string]struct{})
 		for _, modelName := range model.GetHiddenMappedModelTargetsForGroups(ownerGroups) {
 			hiddenModels[modelName] = struct{}{}
@@ -278,7 +334,7 @@ func ListModels(c *gin.Context, modelType int) {
 
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
-		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
+		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups, route)
 	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {

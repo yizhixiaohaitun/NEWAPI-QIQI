@@ -31,12 +31,15 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
-import { getUserGroups } from '@/lib/api'
 import dayjs from '@/lib/dayjs'
 import { formatQuota } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
+import { getApiKeyGroups } from '../api'
 import { API_KEY_STATUSES } from '../constants'
+import { getApiKeyRoutingSummary } from '../lib'
+import '../lib/api-key-routing-i18n'
 import type { ApiKey } from '../types'
 import { ApiKeyTimestampCell } from './api-key-timestamp-cell'
 import {
@@ -53,9 +56,11 @@ function getQuotaProgressColor(percentage: number): string {
 }
 
 function useGroupRatios(): Record<string, number> {
+  const userId = useAuthStore((state) => state.auth.user?.id)
   const { data } = useQuery({
-    queryKey: ['user-groups'],
-    queryFn: getUserGroups,
+    queryKey: ['api-keys', 'user-groups', userId],
+    enabled: userId != null,
+    queryFn: ({ signal }) => getApiKeyGroups(signal),
     staleTime: 0,
     select: (res) => {
       if (!res.success || !res.data) return {}
@@ -200,6 +205,22 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
       header: t('Group'),
       cell: ({ row }) => {
         const apiKey = row.original
+        const routing = getApiKeyRoutingSummary(t, apiKey.routing)
+        if (routing) {
+          return (
+            <TruncatedCell
+              className='-ml-1.5'
+              tooltipContent={routing.details}
+              tooltipClassName='break-all'
+            >
+              <StatusBadge
+                label={routing.label}
+                variant='info'
+                copyable={false}
+              />
+            </TruncatedCell>
+          )
+        }
         const group = row.getValue('group') as string
         const ratio = group && group !== 'auto' ? groupRatios[group] : undefined
 

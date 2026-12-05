@@ -236,6 +236,8 @@ type RelayInfo struct {
 	// AdaptiveTransportDispatched distinguishes local request construction failures from upstream failures.
 	AdaptiveTransportDispatched bool
 	StreamStatus                *StreamStatus
+	// TokenRoutingTiming is nil on every legacy request and hedge lane.
+	TokenRoutingTiming *TokenRoutingTiming
 
 	ThinkingContentInfo
 	TokenCountMeta

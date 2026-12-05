@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { isAxiosError } from 'axios'
+
 import { api } from '@/lib/api'
 
 import type {
@@ -58,6 +60,84 @@ export async function searchApiKeys(
 export async function getApiKey(id: number): Promise<ApiResponse<ApiKey>> {
   const res = await api.get(`/api/token/${id}`)
   return res.data
+}
+
+type AutomaticProviderScope = {
+  scope: 'auto'
+  groups?: readonly string[]
+  excludedGroups?: readonly string[]
+}
+
+function concreteGroups(groups: readonly string[]): string[] {
+  return [
+    ...new Set(
+      groups
+        .map((group) => group.trim())
+        .filter((group) => group && group !== 'auto')
+    ),
+  ]
+}
+
+function isGroupList(value: unknown): value is readonly string[] {
+  return Array.isArray(value)
+}
+
+// Optional routing lookups must not redirect the editor on transient errors.
+async function getRoutingOptions<T>(url: string, signal?: AbortSignal) {
+  const { data } = await api
+    .get<ApiResponse<T>>(url, {
+      signal,
+      disableDuplicate: true,
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    })
+    .catch((error: unknown) => {
+      if (isAxiosError(error) && error.response?.status === 401) throw error
+      throw new Error('Could not load routing options', { cause: error })
+    })
+  return data
+}
+
+export function getApiKeyGroups(signal?: AbortSignal) {
+  return getRoutingOptions<
+    Record<string, { desc: string; ratio: number | string }>
+  >('/api/user/self/groups', signal)
+}
+
+// Fetch the published providers within the same scope as the key.
+export async function getApiKeyRoutingProviders(
+  scope?: AutomaticProviderScope | readonly string[] | AbortSignal,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const params = new URLSearchParams()
+  let requestSignal = signal
+  if (isGroupList(scope)) {
+    const groups = concreteGroups(scope)
+    if (groups.length === 0) return []
+    params.set('groups', groups.join(','))
+  } else if (scope && 'scope' in scope) {
+    params.set('scope', 'auto')
+    const groups = concreteGroups(scope.groups ?? [])
+    // A legacy automatic allowlist must not accidentally become unrestricted.
+    if (scope.groups?.length && !groups.length) return []
+    if (groups.length) params.set('groups', groups.join(','))
+    for (const group of concreteGroups(scope.excludedGroups ?? [])) {
+      params.append('excluded_groups', group)
+    }
+  } else {
+    requestSignal = scope ?? signal
+  }
+  const query = params.toString()
+  const url = `/api/token/routing/providers${query ? `?${query}` : ''}`
+  const data = await getRoutingOptions<string[]>(url, requestSignal)
+  if (
+    !data?.success ||
+    !Array.isArray(data.data) ||
+    !data.data.every((provider) => typeof provider === 'string')
+  ) {
+    throw new Error(data?.message || 'Could not load routing providers')
+  }
+  return data.data
 }
 
 // Create a new API key

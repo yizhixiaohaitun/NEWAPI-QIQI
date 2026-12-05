@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -168,9 +170,10 @@ func GetTokenUsage(c *gin.Context) {
 
 type tokenMutationRequest struct {
 	model.Token
-	UpstreamTimeout  *int `json:"upstream_timeout"`
-	FirstByteTimeout *int `json:"first_byte_timeout"`
-	FirstBytePresent bool `json:"-"`
+	UpstreamTimeout  *int    `json:"upstream_timeout"`
+	FirstByteTimeout *int    `json:"first_byte_timeout"`
+	FirstBytePresent bool    `json:"-"`
+	Routing          *string `json:"routing"`
 }
 
 func (r *tokenMutationRequest) UnmarshalJSON(data []byte) error {
@@ -188,6 +191,81 @@ func (r *tokenMutationRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func normalizeTokenRouting(raw string, userID int) (string, error) {
+	route, err := model.ParseTokenRouting(raw)
+	if err != nil || route == nil {
+		return "", err
+	}
+	userGroup, err := model.GetUserGroup(userID, false)
+	if err != nil {
+		return "", err
+	}
+	if len(route.Groups) > 0 && len(service.TokenRoutingGroups(userGroup, route.Groups)) != len(route.Groups) {
+		return "", fmt.Errorf("路由包含无权使用或已停用的分组")
+	}
+	if len(route.ExcludedGroups) > 0 && len(service.TokenRoutingGroups(userGroup, route.ExcludedGroups)) != len(route.ExcludedGroups) {
+		return "", fmt.Errorf("路由包含无权使用或已停用的排除分组")
+	}
+	allowedGroups := service.ResolveTokenRoutingGroups(userGroup, route)
+	if len(allowedGroups) == 0 {
+		return "", fmt.Errorf("至少保留一个可用路由分组")
+	}
+	if len(route.Providers) > 0 {
+		publishedProviders, err := model.PublishedTokenRoutingProviders(allowedGroups)
+		if err != nil {
+			return "", err
+		}
+		for _, provider := range route.Providers {
+			if !slices.Contains(publishedProviders, provider) {
+				return "", fmt.Errorf("路由包含所选分组中不可用的指定提供商")
+			}
+		}
+	}
+	encoded, err := common.Marshal(route)
+	return string(encoded), err
+}
+
+func parseRoutingGroupQuery(values ...[]string) []string {
+	var groups []string
+	seen := make(map[string]bool)
+	for _, list := range values {
+		for _, raw := range list {
+			for _, part := range strings.Split(raw, ",") {
+				group := strings.TrimSpace(part)
+				if group != "" && !seen[group] {
+					seen[group] = true
+					groups = append(groups, group)
+				}
+			}
+		}
+	}
+	return groups
+}
+
+func GetTokenRoutingProviders(c *gin.Context) {
+	userGroup, err := model.GetUserGroup(c.GetInt("id"), false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	query := c.Request.URL.Query()
+	route := model.TokenRouting{Mode: model.TokenRouteModeAuto, Groups: parseRoutingGroupQuery(query["groups"], query["group"])}
+	if len(route.Groups) == 0 && (query.Has("groups") || query.Has("group")) {
+		// Keep the legacy behavior of an explicitly empty filter.
+		common.ApiSuccess(c, []string{})
+		return
+	}
+	if query.Get("scope") == "auto" {
+		route.ExcludedGroups = parseRoutingGroupQuery(query["excluded_groups"])
+	}
+	providers, err := model.PublishedTokenRoutingProviders(service.ResolveTokenRoutingGroups(userGroup, &route))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, providers)
+}
+
 func AddToken(c *gin.Context) {
 	request := tokenMutationRequest{}
 	err := c.ShouldBindJSON(&request)
@@ -195,6 +273,13 @@ func AddToken(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if request.Routing != nil {
+		token.Routing, err = normalizeTokenRouting(*request.Routing, c.GetInt("id"))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	if len(token.Name) > 50 {
 		common.ApiErrorI18n(c, i18n.MsgTokenNameTooLong)
@@ -282,6 +367,7 @@ func AddToken(c *gin.Context) {
 		FirstByteTimeout:            token.FirstByteTimeout,
 		NonStreamUpstreamTimeout:    token.NonStreamUpstreamTimeout,
 		RequestCompatibilityEnabled: common.GetPointer(token.IsRequestCompatibilityEnabled()),
+		Routing:                     token.Routing,
 	}
 	if request.UpstreamTimeout != nil && *request.UpstreamTimeout == 0 {
 		err = cleanToken.InsertWithExplicitUnlimitedTimeout()
@@ -384,6 +470,13 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.AllowIps = token.AllowIps
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
+		if request.Routing != nil {
+			cleanToken.Routing, err = normalizeTokenRouting(*request.Routing, userId)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+		}
 		if token.RequestCompatibilityEnabled != nil {
 			cleanToken.RequestCompatibilityEnabled = token.RequestCompatibilityEnabled
 		}

@@ -9,9 +9,9 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 )
 
-// Versioned hashes may predate request_compatibility_enabled or first_byte_timeout. Reload once
-// rather than treating a missing field as on when SQL already stores false.
-const tokenCacheVersion = 3
+// Version 3 hashes predate token routing. Refill from SQL while preserving
+// per-key first-byte timeouts and request compatibility settings.
+const tokenCacheVersion = 4
 
 // Order this process's read-through fills against settings writes. In particular,
 // no delayed fill may overwrite the cache after an update API has succeeded.

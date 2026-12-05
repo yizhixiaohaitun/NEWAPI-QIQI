@@ -286,6 +286,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				eventName = strings.TrimSpace(strings.TrimPrefix(data, "event:"))
 				continue
 			}
+			if data == "[DONE]" {
+				info.TokenRoutingTiming.ObserveStreamFrame(data, "")
+			}
 			if len(data) < 6 || (data[:5] != "data:" && data[:6] != "[DONE]") {
 				continue
 			}
@@ -298,6 +301,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			if data == "" {
 				continue
 			}
+			info.TokenRoutingTiming.ObserveStreamFrame(data, name)
 			if !strings.HasPrefix(data, "[DONE]") {
 				info.SetFirstResponseTime()
 				info.ReceivedResponseCount++

@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm, type SubmitErrorHandler } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -61,15 +61,24 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { useStatus } from '@/hooks/use-status'
-import { getUserModels, getUserGroups } from '@/lib/api'
+import { getUserModels } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
-import { createApiKey, updateApiKey, getApiKey } from '../api'
+import {
+  createApiKey,
+  updateApiKey,
+  getApiKey,
+  getApiKeyGroups,
+  getApiKeyRoutingProviders,
+} from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
+  normalizeRoutingProviderGroups,
   getApiKeyFormSchema,
   type ApiKeyFormValues,
   getApiKeyFormDefaultValues,
@@ -81,8 +90,11 @@ import {
   ApiKeyGroupCombobox,
   type ApiKeyGroupOption,
 } from './api-key-group-combobox'
+import { ApiKeyRoutingFields } from './api-key-routing-fields'
 import { useApiKeys } from './api-keys-provider'
 import '@/i18n/token-request-compatibility'
+
+const NO_ROUTING_PROVIDERS: readonly string[] = []
 
 type ApiKeyMutateDrawerProps = {
   open: boolean
@@ -101,6 +113,11 @@ export function ApiKeysMutateDrawer({
   const { status } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState('general')
+  const [loadedRow, setLoadedRow] = useState<ApiKey>()
+  const [failedRow, setFailedRow] = useState<ApiKey>()
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  const formReady = !currentRow || loadedRow === currentRow
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
   // Fetch models
@@ -111,64 +128,156 @@ export function ApiKeysMutateDrawer({
     staleTime: 0,
   })
 
-  // Fetch groups
-  const { data: groupsData } = useQuery({
-    queryKey: ['user-groups'],
-    queryFn: getUserGroups,
-    enabled: open,
+  // Fetch the same user-specific groups used by the legacy selector.
+  const groupsQuery = useQuery({
+    queryKey: ['api-keys', 'user-groups', userId],
+    queryFn: ({ signal }) => getApiKeyGroups(signal),
+    enabled: open && userId != null,
     staleTime: 0,
   })
 
   const models = modelsData?.data || []
-  const groupsRaw = groupsData?.data || {}
-  const groups: ApiKeyGroupOption[] = Object.entries(groupsRaw).map(
-    ([key, info]) => ({
+  const groupsData = groupsQuery.data
+  const groups = useMemo<ApiKeyGroupOption[]>(() => {
+    if (!groupsData?.success || !groupsData.data) return []
+    return Object.entries(groupsData.data).map(([key, info]) => ({
       value: key,
       label: key,
       desc: info.desc || key,
       ratio: info.ratio,
-    })
+    }))
+  }, [groupsData])
+  const routingGroupOptions = useMemo(
+    () =>
+      groups.filter((group) => group.value !== 'auto' && group.value.trim()),
+    [groups]
   )
-  const backendHasAuto = groups.some((g) => g.value === 'auto')
-  const schema = getApiKeyFormSchema(t)
+  const groupsUnavailable =
+    groupsQuery.isError || !groupsData?.success || !groupsData.data
+  const availableRoutingGroups = useMemo(
+    () =>
+      groupsUnavailable
+        ? null
+        : routingGroupOptions.map((group) => group.value),
+    [groupsUnavailable, routingGroupOptions]
+  )
+  const schemaRef = useRef(getApiKeyFormSchema(t, availableRoutingGroups))
 
   const form = useForm<ApiKeyFormValues>({
-    resolver: zodResolver(schema),
-    defaultValues: getApiKeyFormDefaultValues(defaultUseAutoGroup),
+    resolver: (values, context, options) =>
+      zodResolver(schemaRef.current)(values, context, options),
+    defaultValues: getApiKeyFormDefaultValues(false),
   })
 
-  // Load existing data when updating
-  useEffect(() => {
-    if (open && isUpdate && currentRow) {
-      void getApiKey(currentRow.id).then((result) => {
-        if (result.success && result.data) {
-          form.reset(transformApiKeyToFormDefaults(result.data))
-        }
-      })
-    } else if (open && !isUpdate) {
-      form.reset(
-        getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
-      )
-    }
-  }, [open, isUpdate, currentRow, form, defaultUseAutoGroup, backendHasAuto])
+  const [
+    routingEnabled,
+    routingMode,
+    routingGroups,
+    automaticGroups,
+    excludedGroups,
+  ] = form.watch([
+    'routingEnabled',
+    'routingMode',
+    'routingGroups',
+    'automaticGroups',
+    'excludedGroups',
+  ])
+  const selectedProviderGroups = useMemo(
+    () =>
+      normalizeRoutingProviderGroups(
+        routingGroups ?? [],
+        availableRoutingGroups
+      ),
+    [routingGroups, availableRoutingGroups]
+  )
+  const isAutomatic = routingMode === 'auto'
+  const providerGroupsReady = isAutomatic || selectedProviderGroups.length > 0
+  const routingProvidersQuery = useQuery({
+    queryKey: [
+      'api-keys',
+      'routing-providers',
+      userId,
+      isAutomatic
+        ? ['auto', automaticGroups, excludedGroups]
+        : ['specific', selectedProviderGroups],
+    ],
+    queryFn: ({ signal }) =>
+      getApiKeyRoutingProviders(
+        isAutomatic
+          ? { scope: 'auto', groups: automaticGroups, excludedGroups }
+          : selectedProviderGroups,
+        signal
+      ),
+    enabled: open && userId != null && routingEnabled && providerGroupsReady,
+    retry: false,
+    staleTime: 0,
+  })
+  const availableRoutingProviders =
+    routingProvidersQuery.isFetching || routingProvidersQuery.isError
+      ? null
+      : (routingProvidersQuery.data ?? null)
+  schemaRef.current = getApiKeyFormSchema(
+    t,
+    availableRoutingGroups,
+    availableRoutingProviders
+  )
 
-  // Correct group after groups load: if the form value is not in available groups, fall back
+  // Do not save an edit until its details have loaded; defaults could clear routing.
   useEffect(() => {
-    if (groups.length === 0) return
-    const currentGroup = form.getValues('group')
-    if (currentGroup && !groups.some((g) => g.value === currentGroup)) {
-      const fallback =
-        groups.find((g) => g.value === 'default')?.value ??
-        groups[0]?.value ??
-        ''
-      form.setValue('group', fallback)
-      if (currentGroup === 'auto') {
-        form.setValue('cross_group_retry', false)
+    if (!open) return
+    setActiveTab('general')
+    if (!currentRow) {
+      form.reset(getApiKeyFormDefaultValues(false))
+      return
+    }
+
+    let active = true
+    async function loadToken(row: ApiKey) {
+      try {
+        const result = await getApiKey(row.id)
+        if (!active) return
+        if (!result.success || !result.data) {
+          setFailedRow(row)
+          return
+        }
+        form.reset(transformApiKeyToFormDefaults(result.data))
+        setLoadedRow(row)
+      } catch {
+        if (active) setFailedRow(row)
       }
     }
-  }, [groups, form])
+    void loadToken(currentRow)
+    return () => {
+      active = false
+      setLoadedRow(undefined)
+      setFailedRow(undefined)
+    }
+  }, [open, currentRow, form])
+
+  // Group-list refreshes may update the legacy fallback, never the routing draft.
+  useEffect(() => {
+    if (!open || !formReady || groups.length === 0) return
+    const group = form.getValues('group')
+    if (
+      !currentRow &&
+      defaultUseAutoGroup &&
+      !form.getFieldState('group').isDirty &&
+      groups.some((option) => option.value === 'auto')
+    ) {
+      if (group !== 'auto') {
+        form.setValue('group', 'auto')
+        form.setValue('cross_group_retry', true)
+      }
+    } else if (group && !groups.some((option) => option.value === group)) {
+      const fallback =
+        groups.find((option) => option.value === 'default') ?? groups[0]
+      form.setValue('group', fallback.value)
+      if (group === 'auto') form.setValue('cross_group_retry', false)
+    }
+  }, [open, formReady, groups, currentRow, defaultUseAutoGroup, form])
 
   const onSubmit = async (data: ApiKeyFormValues) => {
+    if (!formReady) return
     setIsSubmitting(true)
     try {
       const basePayload = transformFormDataToPayload(data)
@@ -223,7 +332,16 @@ export function ApiKeysMutateDrawer({
     }
   }
 
-  const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = () => {
+  const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = (errors) => {
+    setActiveTab(
+      errors.routingGroups ||
+        errors.automaticGroups ||
+        errors.excludedGroups ||
+        errors.routingProviders ||
+        errors.routingStrategy
+        ? 'routing'
+        : 'general'
+    )
     toast.error(t('Please fix the highlighted fields before saving'))
   }
 
@@ -262,7 +380,9 @@ export function ApiKeysMutateDrawer({
       }}
     >
       <SheetContent
-        className={sideDrawerContentClassName('max-w-none sm:!max-w-[620px]')}
+        className={sideDrawerContentClassName(
+          'max-w-dvw max-sm:right-auto max-sm:left-0 sm:!max-w-[620px]'
+        )}
       >
         <SheetHeader className={sideDrawerHeaderClassName()}>
           <SheetTitle>
@@ -274,468 +394,554 @@ export function ApiKeysMutateDrawer({
               : t('Add a new API key by providing necessary info.')}
           </SheetDescription>
         </SheetHeader>
-        <Form {...form}>
-          <form
-            id='api-key-form'
-            onSubmit={form.handleSubmit(onSubmit, onInvalid)}
-            className={sideDrawerFormClassName('gap-5')}
-          >
-            <SideDrawerSection>
-              <SideDrawerSectionHeader
-                title={t('Basic Information')}
-                description={t('Set API key basic information')}
-                icon={<KeyRound className='size-4' />}
-                iconTone='info'
-              />
-              <FormField
-                control={form.control}
-                name='name'
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Name')}</FormLabel>
-                    <FormControl>
-                      <Input {...field} placeholder={t('Enter a name')} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name='group'
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Group')}</FormLabel>
-                    <FormControl>
-                      <ApiKeyGroupCombobox
-                        options={groups}
-                        value={field.value}
-                        onValueChange={field.onChange}
-                        placeholder={t('Select a group')}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              {selectedGroup === 'auto' && (
-                <FormField
-                  control={form.control}
-                  name='cross_group_retry'
-                  render={({ field }) => (
-                    <FormItem className={sideDrawerSwitchItemClassName()}>
-                      <div className='flex flex-col gap-0.5'>
-                        <FormLabel className='text-sm'>
-                          {t('Cross-group retry')}
-                        </FormLabel>
-                        <FormDescription className='line-clamp-2 text-xs sm:line-clamp-none'>
-                          {t(
-                            'When enabled, if channels in the current group fail, it will try channels in the next group in order.'
-                          )}
-                        </FormDescription>
-                      </div>
-                      <FormControl>
-                        <Switch
-                          checked={!!field.value}
-                          onCheckedChange={field.onChange}
-                        />
-                      </FormControl>
-                    </FormItem>
-                  )}
-                />
-              )}
-
-              <FormField
-                control={form.control}
-                name='request_compatibility_enabled'
-                render={({ field }) => (
-                  <FormItem className={sideDrawerSwitchItemClassName()}>
-                    <div className='min-w-0 flex-1 space-y-1'>
-                      <FormLabel className='text-sm'>
-                        {t('Request compatibility')}
-                      </FormLabel>
-                      <FormDescription className='text-xs break-words'>
-                        <span
-                          className='block'
-                          title={t(
-                            'Adapts Claude thinking only for proven model capabilities.'
-                          )}
-                        >
-                          • {t('Thinking format adaptation')}
-                        </span>
-                        <span className='block'>
-                          {t(
-                            'Fable 5.2 uses adaptive thinking for disabled thinking or enabled thinking without a budget.'
-                          )}
-                        </span>
-                        <span
-                          className='block'
-                          title={t(
-                            'Removes temperature/top_p/top_k for Opus 4.7.'
-                          )}
-                        >
-                          • {t('Opus 4.7 sampling parameter adaptation')}
-                        </span>
-                        <span className='block'>
-                          {t('Omits non-default temperature for gpt-6-luna; keeps 1.')}
-                        </span>
-                        <span className='block'>
-                          {t('Only on the exact historical thinking signature error before output, removes thinking blocks from completed turns and retries once on the same channel; thinking stays enabled and success is not guaranteed.')}
-                          </span>
-                          <span className='block'>
-                          {t("For paired client-only tool continuations, on HTTP 400 or 429 with the exact invalid thinking signature error, before output and cancellation, compatibility may remove all assistant thinking and redacted thinking blocks and retry once on the same channel. This is lossy best effort; text, tools and settings stay intact, and upstream acceptance is not guaranteed. Ordinary rate limits do not trigger this recovery.")}
-                        </span>
-                        <span className='mt-1 block'>
-                          {t('Enabled for new tokens; you can turn it off.')}
-                        </span>
-                        <span className='mt-1 block'>
-                          {t(
-                            'Raw passthrough keeps the original request unchanged.'
-                          )}
-                        </span>
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Switch
-                        className='shrink-0'
-                        title={t(
-                          'Turning this off stops the adjustments above; normal protocol conversion remains.'
-                        )}
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
-
-              <FormField
-                control={form.control}
-                name='expired_time'
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Expiration Time')}</FormLabel>
-                    <div className='grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center'>
-                      <FormControl>
-                        <DateTimePicker
-                          value={field.value}
-                          onChange={field.onChange}
-                          placeholder={t('Never expires')}
-                          className='min-w-0 [&_input[type=time]]:w-24 sm:[&_input[type=time]]:w-32'
-                        />
-                      </FormControl>
-                      <div className='grid grid-cols-4 gap-2 sm:flex'>
-                        <Button
-                          type='button'
-                          variant='outline'
-                          size='sm'
-                          className='px-2 text-xs sm:px-3 sm:text-sm'
-                          onClick={() => handleSetExpiry(0, 0, 0)}
-                        >
-                          {t('Never')}
-                        </Button>
-                        <Button
-                          type='button'
-                          variant='outline'
-                          size='sm'
-                          className='px-2 text-xs sm:px-3 sm:text-sm'
-                          onClick={() => handleSetExpiry(1, 0, 0)}
-                        >
-                          {t('1 Month')}
-                        </Button>
-                        <Button
-                          type='button'
-                          variant='outline'
-                          size='sm'
-                          className='px-2 text-xs sm:px-3 sm:text-sm'
-                          onClick={() => handleSetExpiry(0, 1, 0)}
-                        >
-                          {t('1 Day')}
-                        </Button>
-                        <Button
-                          type='button'
-                          variant='outline'
-                          size='sm'
-                          className='px-2 text-xs sm:px-3 sm:text-sm'
-                          onClick={() => handleSetExpiry(0, 0, 1)}
-                        >
-                          {t('1 Hour')}
-                        </Button>
-                      </div>
-                    </div>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              {!isUpdate && (
-                <FormField
-                  control={form.control}
-                  name='tokenCount'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Quantity')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          type='number'
-                          min='1'
-                          placeholder={t('Number of keys to create')}
-                          onChange={(e) =>
-                            field.onChange(
-                              Number.parseInt(e.target.value, 10) || 1
-                            )
-                          }
-                        />
-                      </FormControl>
-                      <FormDescription>
-                        {t(
-                          'Create multiple API keys at once (random suffix will be added to names)'
-                        )}
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              )}
-            </SideDrawerSection>
-
-            <SideDrawerSection>
-              <SideDrawerSectionHeader
-                title={t('Quota Settings')}
-                description={t('Set quota amount and limits')}
-                icon={<WalletCards className='size-4' />}
-                iconTone='success'
-              />
-              {!unlimitedQuota && (
-                <FormField
-                  control={form.control}
-                  name='remain_quota_dollars'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{quotaLabel}</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          type='number'
-                          step={tokensOnly ? 1 : 0.01}
-                          placeholder={quotaPlaceholder}
-                          onChange={(e) =>
-                            field.onChange(
-                              Number.parseFloat(e.target.value) || 0
-                            )
-                          }
-                        />
-                      </FormControl>
-                      <FormDescription>
-                        {tokensOnly
-                          ? t('Enter the quota amount in tokens')
-                          : t('Enter the quota amount in {{currency}}', {
-                              currency: currencyLabel,
-                            })}
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              )}
-
-              <FormField
-                control={form.control}
-                name='unlimited_quota'
-                render={({ field }) => (
-                  <FormItem className={sideDrawerSwitchItemClassName()}>
-                    <div className='flex flex-col gap-0.5'>
-                      <FormLabel className='text-sm'>
-                        {t('Unlimited Quota')}
-                      </FormLabel>
-                      <FormDescription className='text-xs'>
-                        {t('Enable unlimited quota for this API key')}
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
-            </SideDrawerSection>
-
-            <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-              <SideDrawerSection>
-                <CollapsibleTrigger
-                  render={
-                    <button
-                      type='button'
-                      className='hover:bg-muted/40 flex w-full items-center gap-3 rounded-md py-1.5 text-left transition-colors'
-                    />
+        {!formReady && (
+          <p role='status' className='text-muted-foreground px-6 py-4 text-sm'>
+            {failedRow === currentRow
+              ? t(
+                  'Could not load this API key. Close and reopen the editor to try again.'
+                )
+              : t('Loading API key…')}
+          </p>
+        )}
+        {formReady && (
+          <Form {...form}>
+            <form
+              id='api-key-form'
+              onSubmit={form.handleSubmit(onSubmit, onInvalid)}
+              className={sideDrawerFormClassName('gap-5')}
+            >
+              <Tabs
+                value={activeTab}
+                onValueChange={(value) => {
+                  if (value === 'general' || value === 'routing') {
+                    setActiveTab(value)
                   }
-                >
-                  <SideDrawerSectionHeader
-                    className='flex-1'
-                    title={t('Advanced Settings')}
-                    description={t('Set API key access restrictions')}
-                    icon={<Settings2 className='size-4' />}
-                  />
-                  <ChevronDown
-                    className={cn(
-                      'text-muted-foreground size-4 shrink-0 transition-transform',
-                      advancedOpen && 'rotate-180'
+                }}
+              >
+                <TabsList>
+                  <TabsTrigger value='general'>{t('General')}</TabsTrigger>
+                  <TabsTrigger value='routing'>
+                    {t('Provider routing')}
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value='general' className='flex flex-col gap-5'>
+                  <SideDrawerSection>
+                    <SideDrawerSectionHeader
+                      title={t('Basic Information')}
+                      description={t('Set API key basic information')}
+                      icon={<KeyRound className='size-4' />}
+                      iconTone='info'
+                    />
+                    <FormField
+                      control={form.control}
+                      name='name'
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{t('Name')}</FormLabel>
+                          <FormControl>
+                            <Input {...field} placeholder={t('Enter a name')} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+
+                    {!routingEnabled && (
+                      <>
+                        <FormField
+                          control={form.control}
+                          name='group'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel>{t('Group')}</FormLabel>
+                              <FormControl>
+                                <ApiKeyGroupCombobox
+                                  options={groups}
+                                  value={field.value}
+                                  onValueChange={(value) =>
+                                    form.setValue('group', value, {
+                                      shouldDirty: true,
+                                    })
+                                  }
+                                  placeholder={t('Select a group')}
+                                />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+
+                        {selectedGroup === 'auto' && (
+                          <FormField
+                            control={form.control}
+                            name='cross_group_retry'
+                            render={({ field }) => (
+                              <FormItem
+                                className={sideDrawerSwitchItemClassName()}
+                              >
+                                <div className='flex flex-col gap-0.5'>
+                                  <FormLabel className='text-sm'>
+                                    {t('Cross-group retry')}
+                                  </FormLabel>
+                                  <FormDescription className='line-clamp-2 text-xs sm:line-clamp-none'>
+                                    {t(
+                                      'When enabled, if channels in the current group fail, it will try channels in the next group in order.'
+                                    )}
+                                  </FormDescription>
+                                </div>
+                                <FormControl>
+                                  <Switch
+                                    checked={!!field.value}
+                                    onCheckedChange={field.onChange}
+                                  />
+                                </FormControl>
+                              </FormItem>
+                            )}
+                          />
+                        )}
+                      </>
                     )}
-                  />
-                </CollapsibleTrigger>
-                <CollapsibleContent>
-                  <div className='flex flex-col gap-4 pt-2'>
+
                     <FormField
                       control={form.control}
-                      name='model_limits'
+                      name='request_compatibility_enabled'
                       render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>{t('Model Limits')}</FormLabel>
+                        <FormItem className={sideDrawerSwitchItemClassName()}>
+                          <div className='min-w-0 flex-1 space-y-1'>
+                            <FormLabel className='text-sm'>
+                              {t('Request compatibility')}
+                            </FormLabel>
+                            <FormDescription className='text-xs break-words'>
+                              <span
+                                className='block'
+                                title={t(
+                                  'Adapts Claude thinking only for proven model capabilities.'
+                                )}
+                              >
+                                • {t('Thinking format adaptation')}
+                              </span>
+                              <span className='block'>
+                                {t(
+                                  'Fable 5.2 uses adaptive thinking for disabled thinking or enabled thinking without a budget.'
+                                )}
+                              </span>
+                              <span
+                                className='block'
+                                title={t(
+                                  'Removes temperature/top_p/top_k for Opus 4.7.'
+                                )}
+                              >
+                                • {t('Opus 4.7 sampling parameter adaptation')}
+                              </span>
+                              <span className='block'>
+                                {t(
+                                  'Omits non-default temperature for gpt-6-luna; keeps 1.'
+                                )}
+                              </span>
+                              <span className='block'>
+                                {t(
+                                  'Only on the exact historical thinking signature error before output, removes thinking blocks from completed turns and retries once on the same channel; thinking stays enabled and success is not guaranteed.'
+                                )}
+                              </span>
+                              <span className='block'>
+                                {t(
+                                  'For paired client-only tool continuations, on HTTP 400 or 429 with the exact invalid thinking signature error, before output and cancellation, compatibility may remove all assistant thinking and redacted thinking blocks and retry once on the same channel. This is lossy best effort; text, tools and settings stay intact, and upstream acceptance is not guaranteed. Ordinary rate limits do not trigger this recovery.'
+                                )}
+                              </span>
+                              <span className='mt-1 block'>
+                                {t(
+                                  'Enabled for new tokens; you can turn it off.'
+                                )}
+                              </span>
+                              <span className='mt-1 block'>
+                                {t(
+                                  'Raw passthrough keeps the original request unchanged.'
+                                )}
+                              </span>
+                            </FormDescription>
+                          </div>
                           <FormControl>
-                            <MultiSelect
-                              options={models.map((m) => ({
-                                label: m,
-                                value: m,
-                              }))}
-                              selected={field.value}
-                              onChange={field.onChange}
-                              placeholder={t(
-                                'Select models (empty for allow all)'
+                            <Switch
+                              className='shrink-0'
+                              title={t(
+                                'Turning this off stops the adjustments above; normal protocol conversion remains.'
                               )}
+                              checked={field.value}
+                              onCheckedChange={field.onChange}
                             />
                           </FormControl>
-                          <FormDescription>
-                            {t('Limit which models can be used with this key')}
-                          </FormDescription>
-                          <FormMessage />
                         </FormItem>
                       )}
                     />
 
                     <FormField
                       control={form.control}
-                      name='upstream_timeout'
+                      name='expired_time'
                       render={({ field }) => (
                         <FormItem>
-                          <FormLabel>{t('流式/长任务总时长截断')}</FormLabel>
-                          <FormControl>
-                            <Input
-                              {...field}
-                              type='number'
-                              min='0'
-                              step='1'
-                              onChange={(event) =>
-                                field.onChange(
-                                  Number.parseInt(event.target.value, 10) || 0
-                                )
-                              }
-                            />
-                          </FormControl>
-                          <FormDescription>
-                            {t(
-                              '适用于流式、Realtime 和异步任务提交，单位：秒。填写 0 表示不限制总时长；该设置不同于全局流式空闲超时。'
-                            )}
-                          </FormDescription>
+                          <FormLabel>{t('Expiration Time')}</FormLabel>
+                          <div className='grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center'>
+                            <FormControl>
+                              <DateTimePicker
+                                value={field.value}
+                                onChange={field.onChange}
+                                placeholder={t('Never expires')}
+                                className='min-w-0 [&_input[type=time]]:w-24 sm:[&_input[type=time]]:w-32'
+                              />
+                            </FormControl>
+                            <div className='grid grid-cols-4 gap-2 sm:flex'>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                className='px-2 text-xs sm:px-3 sm:text-sm'
+                                onClick={() => handleSetExpiry(0, 0, 0)}
+                              >
+                                {t('Never')}
+                              </Button>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                className='px-2 text-xs sm:px-3 sm:text-sm'
+                                onClick={() => handleSetExpiry(1, 0, 0)}
+                              >
+                                {t('1 Month')}
+                              </Button>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                className='px-2 text-xs sm:px-3 sm:text-sm'
+                                onClick={() => handleSetExpiry(0, 1, 0)}
+                              >
+                                {t('1 Day')}
+                              </Button>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                className='px-2 text-xs sm:px-3 sm:text-sm'
+                                onClick={() => handleSetExpiry(0, 0, 1)}
+                              >
+                                {t('1 Hour')}
+                              </Button>
+                            </div>
+                          </div>
                           <FormMessage />
                         </FormItem>
                       )}
                     />
 
-                    <FormField
-                      control={form.control}
-                      name='first_byte_timeout'
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>{t('流式首字超时断开')}</FormLabel>
-                          <FormControl>
-                            <Input
-                              value={field.value ?? ''}
-                              type='number'
-                              min='0'
-                              step='1'
-                              placeholder={t('跟随全局设置')}
-                              onChange={(event) => {
-                                const value = event.target.value
-                                field.onChange(value === '' ? null : Number.parseInt(value, 10) || 0)
-                              }}
-                            />
-                          </FormControl>
-                          <FormDescription>
-                            {t('仅适用于流式请求，单位：秒。留空跟随全局设置，填写 0 表示关闭；首字前超时会直接断开且不切换渠道。')}
-                          </FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    <FormField
-                      control={form.control}
-                      name='non_stream_upstream_timeout'
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>{t('非流式请求超时截断')}</FormLabel>
-                          <FormControl>
-                            <Input
-                              {...field}
-                              type='number'
-                              min='0'
-                              step='1'
-                              onChange={(event) =>
-                                field.onChange(
-                                  Number.parseInt(event.target.value, 10) || 0
-                                )
-                              }
-                            />
-                          </FormControl>
-                          <FormDescription>
-                            {t(
-                              '仅适用于普通同步非流式请求，单位：秒。填写 0 表示不限制；不影响 Realtime、异步任务或流式请求。'
-                            )}
-                          </FormDescription>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    <FormField
-                      control={form.control}
-                      name='allow_ips'
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>
-                            {t('IP Whitelist (supports CIDR)')}
-                          </FormLabel>
-                          <FormControl>
-                            <Textarea
-                              {...field}
-                              className='min-h-20 resize-none'
-                              placeholder={t(
-                                'One IP per line (empty for no restriction)'
+                    {!isUpdate && (
+                      <FormField
+                        control={form.control}
+                        name='tokenCount'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Quantity')}</FormLabel>
+                            <FormControl>
+                              <Input
+                                {...field}
+                                type='number'
+                                min='1'
+                                placeholder={t('Number of keys to create')}
+                                onChange={(e) =>
+                                  field.onChange(
+                                    Number.parseInt(e.target.value, 10) || 1
+                                  )
+                                }
+                              />
+                            </FormControl>
+                            <FormDescription>
+                              {t(
+                                'Create multiple API keys at once (random suffix will be added to names)'
                               )}
-                              rows={3}
+                            </FormDescription>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    )}
+                  </SideDrawerSection>
+
+                  <SideDrawerSection>
+                    <SideDrawerSectionHeader
+                      title={t('Quota Settings')}
+                      description={t('Set quota amount and limits')}
+                      icon={<WalletCards className='size-4' />}
+                      iconTone='success'
+                    />
+                    {!unlimitedQuota && (
+                      <FormField
+                        control={form.control}
+                        name='remain_quota_dollars'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{quotaLabel}</FormLabel>
+                            <FormControl>
+                              <Input
+                                {...field}
+                                type='number'
+                                step={tokensOnly ? 1 : 0.01}
+                                placeholder={quotaPlaceholder}
+                                onChange={(e) =>
+                                  field.onChange(
+                                    Number.parseFloat(e.target.value) || 0
+                                  )
+                                }
+                              />
+                            </FormControl>
+                            <FormDescription>
+                              {tokensOnly
+                                ? t('Enter the quota amount in tokens')
+                                : t('Enter the quota amount in {{currency}}', {
+                                    currency: currencyLabel,
+                                  })}
+                            </FormDescription>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    )}
+
+                    <FormField
+                      control={form.control}
+                      name='unlimited_quota'
+                      render={({ field }) => (
+                        <FormItem className={sideDrawerSwitchItemClassName()}>
+                          <div className='flex flex-col gap-0.5'>
+                            <FormLabel className='text-sm'>
+                              {t('Unlimited Quota')}
+                            </FormLabel>
+                            <FormDescription className='text-xs'>
+                              {t('Enable unlimited quota for this API key')}
+                            </FormDescription>
+                          </div>
+                          <FormControl>
+                            <Switch
+                              checked={field.value}
+                              onCheckedChange={field.onChange}
                             />
                           </FormControl>
-                          <FormDescription>
-                            {t(
-                              'Do not over-trust this feature. IP may be spoofed. Please use with nginx, CDN and other gateways.'
-                            )}
-                          </FormDescription>
-                          <FormMessage />
                         </FormItem>
                       )}
                     />
-                  </div>
-                </CollapsibleContent>
-              </SideDrawerSection>
-            </Collapsible>
-          </form>
-        </Form>
+                  </SideDrawerSection>
+
+                  <Collapsible
+                    open={advancedOpen}
+                    onOpenChange={setAdvancedOpen}
+                  >
+                    <SideDrawerSection>
+                      <CollapsibleTrigger
+                        render={
+                          <button
+                            type='button'
+                            className='hover:bg-muted/40 flex w-full items-center gap-3 rounded-md py-1.5 text-left transition-colors'
+                          />
+                        }
+                      >
+                        <SideDrawerSectionHeader
+                          className='flex-1'
+                          title={t('Advanced Settings')}
+                          description={t('Set API key access restrictions')}
+                          icon={<Settings2 className='size-4' />}
+                        />
+                        <ChevronDown
+                          className={cn(
+                            'text-muted-foreground size-4 shrink-0 transition-transform',
+                            advancedOpen && 'rotate-180'
+                          )}
+                        />
+                      </CollapsibleTrigger>
+                      <CollapsibleContent>
+                        <div className='flex flex-col gap-4 pt-2'>
+                          <FormField
+                            control={form.control}
+                            name='model_limits'
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>{t('Model Limits')}</FormLabel>
+                                <FormControl>
+                                  <MultiSelect
+                                    options={models.map((m) => ({
+                                      label: m,
+                                      value: m,
+                                    }))}
+                                    selected={field.value}
+                                    onChange={field.onChange}
+                                    placeholder={t(
+                                      'Select models (empty for allow all)'
+                                    )}
+                                  />
+                                </FormControl>
+                                <FormDescription>
+                                  {t(
+                                    'Limit which models can be used with this key'
+                                  )}
+                                </FormDescription>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+
+                          <FormField
+                            control={form.control}
+                            name='upstream_timeout'
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>
+                                  {t('流式/长任务总时长截断')}
+                                </FormLabel>
+                                <FormControl>
+                                  <Input
+                                    {...field}
+                                    type='number'
+                                    min='0'
+                                    step='1'
+                                    onChange={(event) =>
+                                      field.onChange(
+                                        Number.parseInt(
+                                          event.target.value,
+                                          10
+                                        ) || 0
+                                      )
+                                    }
+                                  />
+                                </FormControl>
+                                <FormDescription>
+                                  {t(
+                                    '适用于流式、Realtime 和异步任务提交，单位：秒。填写 0 表示不限制总时长；该设置不同于全局流式空闲超时。'
+                                  )}
+                                </FormDescription>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+
+                          <FormField
+                            control={form.control}
+                            name='first_byte_timeout'
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>{t('流式首字超时断开')}</FormLabel>
+                                <FormControl>
+                                  <Input
+                                    value={field.value ?? ''}
+                                    type='number'
+                                    min='0'
+                                    step='1'
+                                    placeholder={t('跟随全局设置')}
+                                    onChange={(event) => {
+                                      const value = event.target.value
+                                      field.onChange(value === '' ? null : Number.parseInt(value, 10) || 0)
+                                    }}
+                                  />
+                                </FormControl>
+                                <FormDescription>
+                                  {t('仅适用于流式请求，单位：秒。留空跟随全局设置，填写 0 表示关闭；首字前超时会直接断开且不切换渠道。')}
+                                </FormDescription>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+
+                          <FormField
+                            control={form.control}
+                            name='non_stream_upstream_timeout'
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>{t('非流式请求超时截断')}</FormLabel>
+                                <FormControl>
+                                  <Input
+                                    {...field}
+                                    type='number'
+                                    min='0'
+                                    step='1'
+                                    onChange={(event) =>
+                                      field.onChange(
+                                        Number.parseInt(
+                                          event.target.value,
+                                          10
+                                        ) || 0
+                                      )
+                                    }
+                                  />
+                                </FormControl>
+                                <FormDescription>
+                                  {t(
+                                    '仅适用于普通同步非流式请求，单位：秒。填写 0 表示不限制；不影响 Realtime、异步任务或流式请求。'
+                                  )}
+                                </FormDescription>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+
+                          <FormField
+                            control={form.control}
+                            name='allow_ips'
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>
+                                  {t('IP Whitelist (supports CIDR)')}
+                                </FormLabel>
+                                <FormControl>
+                                  <Textarea
+                                    {...field}
+                                    className='min-h-20 resize-none'
+                                    placeholder={t(
+                                      'One IP per line (empty for no restriction)'
+                                    )}
+                                    rows={3}
+                                  />
+                                </FormControl>
+                                <FormDescription>
+                                  {t(
+                                    'Do not over-trust this feature. IP may be spoofed. Please use with nginx, CDN and other gateways.'
+                                  )}
+                                </FormDescription>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        </div>
+                      </CollapsibleContent>
+                    </SideDrawerSection>
+                  </Collapsible>
+                </TabsContent>
+                <TabsContent value='routing'>
+                  <SideDrawerSection>
+                    <ApiKeyRoutingFields
+                      groupOptions={
+                        groupsUnavailable ? [] : routingGroupOptions
+                      }
+                      groupsLoading={
+                        groupsQuery.isFetching && groupsUnavailable
+                      }
+                      groupsUnavailable={groupsUnavailable}
+                      retryGroups={() => void groupsQuery.refetch()}
+                      providers={
+                        availableRoutingProviders ?? NO_ROUTING_PROVIDERS
+                      }
+                      providersLoading={routingProvidersQuery.isFetching}
+                      providersUnavailable={routingProvidersQuery.isError}
+                      providersLoaded={
+                        routingProvidersQuery.isSuccess &&
+                        !routingProvidersQuery.isFetching
+                      }
+                      providerGroupsReady={providerGroupsReady}
+                      retryProviders={() =>
+                        void routingProvidersQuery.refetch()
+                      }
+                    />
+                  </SideDrawerSection>
+                </TabsContent>
+              </Tabs>
+            </form>
+          </Form>
+        )}
         <SheetFooter className={sideDrawerFooterClassName()}>
           <SheetClose
             render={<Button variant='outline' className='w-full sm:w-auto' />}
@@ -745,7 +951,7 @@ export function ApiKeysMutateDrawer({
           <Button
             type='button'
             onClick={form.handleSubmit(onSubmit, onInvalid)}
-            disabled={isSubmitting}
+            disabled={!formReady || isSubmitting}
             className='w-full sm:w-auto'
           >
             {isSubmitting ? t('Saving...') : t('Save changes')}

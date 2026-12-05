@@ -789,6 +789,9 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 
 func channelAffinityLookupGroups(c *gin.Context, usingGroup string, sourceType string) []string {
 	groups := []string{usingGroup}
+	if route := GetTokenRouting(c); route != nil && strings.EqualFold(strings.TrimSpace(sourceType), channelAffinityKeySourceResponsesState) {
+		return append(groups, ResolveTokenRoutingGroups(common.GetContextKeyString(c, constant.ContextKeyUserGroup), route)...)
+	}
 	if !operation_setting.IsAzureResponsesResourceAffinityEnabled() ||
 		!strings.EqualFold(strings.TrimSpace(sourceType), channelAffinityKeySourceResponsesState) ||
 		!strings.EqualFold(strings.TrimSpace(usingGroup), "auto") || c == nil {

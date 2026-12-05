@@ -16,7 +16,11 @@ type RetryParam struct {
 	TokenGroup  string
 	ModelName   string
 	RequestPath string
+	Stream      bool
 	Retry       *int
+
+	// A one-retry preference after the first multi-key channel failed; not a hard exclusion.
+	FirstFailedMultiKeyChannelID int
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -73,6 +77,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				failedChannels[channelID] = isFailed
 			}
 		}
+	}
+	if route := GetTokenRouting(param.Ctx); route != nil {
+		return selectTokenRoute(param, route, failedChannels)
 	}
 	if param.TokenGroup != "auto" {
 		channel, err := model.GetRandomSatisfiedChannelExcluding(param.TokenGroup, param.ModelName, param.GetRetry(), param.RequestPath, failedChannels)

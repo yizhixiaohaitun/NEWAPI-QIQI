@@ -28,6 +28,7 @@ type Token struct {
 	UsedQuota                   int            `json:"used_quota" gorm:"default:0"` // used quota
 	Group                       string         `json:"group" gorm:"default:''"`
 	CrossGroupRetry             bool           `json:"cross_group_retry"`                          // 跨分组重试，仅auto分组有效
+	Routing                     string         `json:"routing" gorm:"type:text"`                   // JSON string keeps token Redis hash caching primitive-safe
 	UpstreamTimeout             int            `json:"upstream_timeout" gorm:"not null;default:0"` // streaming/realtime total seconds; 0 disables the cutoff
 	FirstByteTimeout            *int           `json:"first_byte_timeout"`                         // nil inherits global timeout; 0 disables first-byte cutoff
 	NonStreamUpstreamTimeout    *int           `json:"non_stream_upstream_timeout"`                // nil inherits UpstreamTimeout for legacy rows; 0 disables
@@ -343,7 +344,7 @@ func (token *Token) Update() error {
 	defer tokenCacheMu.Unlock()
 	if err := DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "upstream_timeout",
-		"first_byte_timeout", "non_stream_upstream_timeout", "request_compatibility_enabled").Updates(token).Error; err != nil {
+		"first_byte_timeout", "non_stream_upstream_timeout", "request_compatibility_enabled", "routing").Updates(token).Error; err != nil {
 		return err
 	}
 	return refreshTokenCacheAfterUpdate(*token)

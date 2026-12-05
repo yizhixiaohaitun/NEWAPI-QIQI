@@ -155,7 +155,8 @@ func (w *raceStreamWriter) publish(c *gin.Context) error {
 // A race is limited to the first attempt and native HTTP SSE adapters. Use the
 // effective billing group, never a different auto group or a pinned resource.
 func canRaceStream(c *gin.Context, info *relaycommon.RelayInfo, channel *model.Channel) bool {
-	if info.PurityDetectionRequest || !info.IsStream || c.Writer.Written() || service.ShouldSkipRetryAfterChannelAffinityFailure(c) || service.ShouldProtectResponsesStateAffinity(c) {
+	// Legacy backup selection does not apply per-key provider restrictions.
+	if service.GetTokenRouting(c) != nil || info.PurityDetectionRequest || !info.IsStream || c.Writer.Written() || service.ShouldSkipRetryAfterChannelAffinityFailure(c) || service.ShouldProtectResponsesStateAffinity(c) {
 		return false
 	}
 	if _, pinned := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId); pinned {

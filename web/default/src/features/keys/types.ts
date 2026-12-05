@@ -22,6 +22,27 @@ import { z } from 'zod'
 // API Key Schema & Types
 // ============================================================================
 
+export const apiKeyRoutingStrategySchema = z.enum([
+  'default',
+  'price',
+  'latency',
+  'stability',
+  'throughput',
+])
+
+export const apiKeyRoutingModeSchema = z.enum(['auto', 'specific'])
+
+export const apiKeyRoutingSchema = z.object({
+  mode: apiKeyRoutingModeSchema.optional(),
+  providers: z.array(z.string()).optional(),
+  groups: z.array(z.string()).nullish(),
+  excluded_groups: z.array(z.string()).nullish(),
+  strategy: apiKeyRoutingStrategySchema.default('default'),
+  ignored_providers: z.array(z.string()).nullish(),
+})
+
+export type ApiKeyRouting = z.infer<typeof apiKeyRoutingSchema>
+
 export const apiKeySchema = z.object({
   id: z.number(),
   name: z.string(),
@@ -38,6 +59,7 @@ export const apiKeySchema = z.object({
   first_byte_timeout: z.number().nullish().default(null),
   non_stream_upstream_timeout: z.number().nullish().default(null),
   request_compatibility_enabled: z.boolean().nullish(),
+  routing: z.string().optional(),
   cross_group_retry: z
     .preprocess((v) => {
       if (v === 1) return true
@@ -96,6 +118,7 @@ export interface ApiKeyFormData {
   allow_ips: string
   group: string
   cross_group_retry: boolean
+  routing?: string // JSON-encoded ApiKeyRouting; empty string clears it.
   request_compatibility_enabled: boolean
   upstream_timeout: number
   first_byte_timeout: number | null

@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
@@ -130,6 +131,8 @@ type TaskSubmitResult struct {
 	//PerCallPrice   types.PriceData
 }
 
+const tokenRoutingOriginTaskRatios = "token_routing_origin_task_ratios"
+
 // ResolveOriginTask 处理基于已有任务的提交（remix / continuation）：
 // 查找原始任务、从中提取模型名称、将渠道锁定到原始任务的渠道
 // （通过 info.LockedChannel，重试时复用同一渠道并轮换 key），
@@ -187,9 +190,23 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if ch.Status != common.ChannelStatusEnabled {
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
+	routing := service.GetTokenRouting(c)
+	if routing != nil {
+		group := service.MatchTokenRoutingChannel(c, routing, ch, info.OriginModelName)
+		if group == "" {
+			return service.TaskErrorWrapperLocal(errors.New("original task channel is outside this API key's routing scope"), "task_channel_not_allowed", http.StatusForbidden)
+		}
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+		info.OriginTaskID = originTask.GetUpstreamTaskID()
+		// Remix may bypass ordinary selection in Distribute. Install the full
+		// channel context on its first attempt, not just the URL and key.
+		if setupErr := middleware.SetupContextForSelectedChannel(c, ch, info.OriginModelName); setupErr != nil {
+			return service.TaskErrorWrapperLocal(setupErr, "setup_locked_channel_failed", setupErr.StatusCode)
+		}
+	}
 	info.LockedChannel = ch
 
-	if originTask.ChannelId != info.ChannelId {
+	if routing == nil && originTask.ChannelId != info.ChannelId {
 		key, _, newAPIError := ch.GetNextEnabledKey()
 		if newAPIError != nil {
 			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode)
@@ -232,6 +249,9 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 				info.PriceData.AddOtherRatio("size", 1.666667)
 			}
 		}
+		if routing != nil {
+			c.Set(tokenRoutingOriginTaskRatios, info.PriceData.OtherRatios())
+		}
 	}
 
 	return nil
@@ -239,7 +259,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 
 // RelayTaskSubmit 完成 task 提交的全部流程（每次尝试调用一次）：
 // 刷新渠道元数据 → 确定 platform/adaptor → 验证请求 →
-// 估算计费(EstimateBilling) → 计算价格 → 预扣费（仅首次）→
+// 估算计费(EstimateBilling) → 计算价格 → 预扣费（自定义路由每次发出前校验）→
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 控制器负责 defer Refund 和成功后 Settle。
 func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
@@ -282,6 +302,14 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	info.PriceData = priceData
 
+	if originRatios, ok := c.Get(tokenRoutingOriginTaskRatios); ok {
+		if ratios, ok := originRatios.(map[string]float64); ok {
+			for name, ratio := range ratios {
+				info.PriceData.AddOtherRatio(name, ratio)
+			}
+		}
+	}
+
 	// 5. 计费估算：让适配器根据用户请求提供 OtherRatios（时长、分辨率等）
 	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
 	//    ResolveOriginTask 可能已在 remix 路径中预设了 OtherRatios，此处合并。
@@ -300,11 +328,19 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.PriceData.Quota = quota
 	noteTaskQuotaClamp(info, clamp)
 
-	// 7. 预扣费（仅首次 — 重试时 info.Billing 已存在，跳过）
-	if info.Billing == nil && !info.PriceData.FreeModel {
-		info.ForcePreConsume = true
-		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
-			return nil, service.TaskErrorFromAPIError(apiErr)
+	// 7. 自定义路由每次发出前检查当前尝试的价格；普通路由仍只在首次预扣。
+	if !info.PriceData.FreeModel {
+		if service.GetTokenRouting(c) != nil {
+			if apiErr := service.ReserveTokenRoutingBilling(c, info, info.PriceData.Quota); apiErr != nil {
+				taskErr := service.TaskErrorFromAPIError(apiErr)
+				taskErr.LocalError = true
+				return nil, taskErr
+			}
+		} else if info.Billing == nil {
+			info.ForcePreConsume = true
+			if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
+				return nil, service.TaskErrorFromAPIError(apiErr)
+			}
 		}
 	}
 
