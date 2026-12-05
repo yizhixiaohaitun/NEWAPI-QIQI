@@ -1372,6 +1372,41 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	return returnValue, nil
 }
 
+var ErrInsufficientSubscriptionReservation = errors.New("订阅额度不足或订阅已失效")
+
+// ReserveMoreSubscriptionQuota extends the original request's reservation.
+// Keep both amounts in the same transaction so failure can refund the whole
+// request exactly once, including any supplements for higher-priced attempts.
+func ReserveMoreSubscriptionQuota(requestID string, amount int64) error {
+	if amount <= 0 {
+		return fmt.Errorf("subscription reservation amount must be positive: %d", amount)
+	}
+	now := GetDBTimestamp()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var record SubscriptionPreConsumeRecord
+		if err := lockForUpdate(tx).Where("request_id = ?", requestID).First(&record).Error; err != nil {
+			return err
+		}
+		if record.Status != "consumed" {
+			return ErrInsufficientSubscriptionReservation
+		}
+		var sub UserSubscription
+		if err := lockForUpdate(tx).Where("id = ?", record.UserSubscriptionId).First(&sub).Error; err != nil {
+			return err
+		}
+		if sub.Status != "active" || sub.EndTime <= now ||
+			(sub.AmountTotal > 0 && amount > sub.AmountTotal-sub.AmountUsed) {
+			return ErrInsufficientSubscriptionReservation
+		}
+		sub.AmountUsed += amount
+		if err := tx.Save(&sub).Error; err != nil {
+			return err
+		}
+		record.PreConsumed += amount
+		return tx.Save(&record).Error
+	})
+}
+
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
 func RefundSubscriptionPreConsume(requestId string) error {
 	if strings.TrimSpace(requestId) == "" {
@@ -1390,7 +1425,17 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			record.Status = "refunded"
 			return tx.Save(&record).Error
 		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).
+			Where("id = ?", record.UserSubscriptionId).
+			First(&sub).Error; err != nil {
+			return err
+		}
+		sub.AmountUsed -= record.PreConsumed
+		if sub.AmountUsed < 0 {
+			sub.AmountUsed = 0
+		}
+		if err := tx.Save(&sub).Error; err != nil {
 			return err
 		}
 		record.Status = "refunded"

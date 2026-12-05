@@ -260,6 +260,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
+		var observationEvent string
 		for scanner.Scan() {
 			// 检查是否需要停止
 			select {
@@ -274,6 +275,18 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			data := scanner.Text()
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
+			// Observe event names for custom Keys without changing 89's
+			// existing data-only forwarding contract.
+			if info.TokenRoutingTiming != nil {
+				if data == "" {
+					observationEvent = ""
+				} else if name, ok := strings.CutPrefix(data, "event:"); ok {
+					observationEvent = strings.TrimSpace(name)
+				}
+			}
+			if data == "[DONE]" {
+				info.TokenRoutingTiming.ObserveStreamFrame(data, "")
+			}
 			if len(data) < 6 {
 				continue
 			}
@@ -285,6 +298,8 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			if data == "" {
 				continue
 			}
+			info.TokenRoutingTiming.ObserveStreamFrame(data, observationEvent)
+			observationEvent = ""
 			if !strings.HasPrefix(data, "[DONE]") {
 				if info.ClaimStreamOutput == nil || info.RelayFormat == types.RelayFormatClaude {
 					info.SetFirstResponseTime()

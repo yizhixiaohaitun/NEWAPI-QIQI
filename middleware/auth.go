@@ -467,6 +467,19 @@ func TokenAuth() func(c *gin.Context) {
 
 		userGroup := userCache.Group
 		tokenGroup := token.Group
+		routing, err := model.ParseTokenRouting(token.Routing)
+		if err != nil {
+			abortWithOpenAiMessage(c, http.StatusForbidden, "API Key 路由配置无效")
+			return
+		}
+		if routing != nil {
+			if len(service.ResolveTokenRoutingGroups(userGroup, routing)) == 0 {
+				abortWithOpenAiMessage(c, http.StatusForbidden, "API Key 没有可访问的路由分组")
+				return
+			}
+			service.SetTokenRouting(c, routing)
+			tokenGroup = "" // account scope for pre-distribution rate limiting
+		}
 		if tokenGroup != "" {
 			// check common.UserUsableGroups[userGroup]
 			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
@@ -489,6 +502,9 @@ func TokenAuth() func(c *gin.Context) {
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
 			return
+		}
+		if routing != nil {
+			common.SetContextKey(c, constant.ContextKeyTokenGroup, userGroup)
 		}
 		c.Next()
 	}

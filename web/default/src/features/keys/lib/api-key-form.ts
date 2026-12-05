@@ -22,13 +22,77 @@ import { z } from 'zod'
 import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import { DEFAULT_GROUP } from '../constants'
-import type { ApiKey, ApiKeyFormData } from '../types'
+import {
+  apiKeyRoutingModeSchema,
+  apiKeyRoutingSchema,
+  apiKeyRoutingStrategySchema,
+  type ApiKey,
+  type ApiKeyFormData,
+  type ApiKeyRouting,
+} from '../types'
 
 // ============================================================================
 // Form Schema
 // ============================================================================
 
-export function getApiKeyFormSchema(t: TFunction) {
+export function getApiKeyRoutingStrategyLabels(t: TFunction) {
+  return {
+    default: t('Default order'),
+    price: t('Prefer lower price'),
+    latency: t('Prefer lower latency'),
+    stability: t('Prefer stability'),
+    throughput: t('Prefer higher throughput'),
+  }
+}
+
+export function getApiKeyRoutingSummary(
+  t: TFunction,
+  routing: ApiKey['routing']
+) {
+  if (!routing) return null
+  try {
+    const parsed = apiKeyRoutingSchema.safeParse(JSON.parse(routing))
+    if (!parsed.success) return null
+    const route = parsed.data
+    const label =
+      route.mode === 'specific'
+        ? t('Specific providers')
+        : getApiKeyRoutingStrategyLabels(t)[route.strategy]
+    const scope = route.groups?.length
+      ? route.groups.join(', ')
+      : t('All available groups')
+    const excluded = route.excluded_groups?.length
+      ? t('Excluding groups: {{groups}}', {
+          groups: route.excluded_groups.join(', '),
+        })
+      : ''
+    return { label, details: [scope, excluded].filter(Boolean).join(' · ') }
+  } catch {
+    return null
+  }
+}
+
+export function normalizeRoutingProviderGroups(
+  groups: readonly string[],
+  availableRoutingGroups?: readonly string[] | null
+): string[] {
+  const allowed =
+    availableRoutingGroups == null ? null : new Set(availableRoutingGroups)
+  const normalized = new Set<string>()
+  for (const raw of groups) {
+    const group = raw.trim()
+    if (!group || group === 'auto') continue
+    if (allowed && !allowed.has(group)) continue
+    normalized.add(group)
+  }
+  return [...normalized].sort()
+}
+
+export function getApiKeyFormSchema(
+  t: TFunction,
+  availableRoutingGroups: readonly string[] | null = null,
+  availableRoutingProviders?: readonly string[] | null
+) {
   return z
     .object({
       name: z.string().min(1, t('Please enter a name')),
@@ -39,6 +103,14 @@ export function getApiKeyFormSchema(t: TFunction) {
       allow_ips: z.string().optional(),
       group: z.string().optional(),
       cross_group_retry: z.boolean().optional(),
+      routingEnabled: z.boolean(),
+      routingGroups: z.array(z.string()),
+      automaticGroups: z.array(z.string()),
+      excludedGroups: z.array(z.string()),
+      routingMode: apiKeyRoutingModeSchema,
+      routingProviders: z.array(z.string()),
+      routingStrategy: apiKeyRoutingStrategySchema,
+      ignoredProviders: z.array(z.string()),
       request_compatibility_enabled: z.boolean(),
       upstream_timeout: z.number().min(0, t('流式总时长不能为负数')),
       first_byte_timeout: z.number().min(0, t('首字超时时间不能为负数')).nullable(),
@@ -48,6 +120,133 @@ export function getApiKeyFormSchema(t: TFunction) {
       tokenCount: z.number().min(1).optional(),
     })
     .superRefine((data, ctx) => {
+      if (data.routingEnabled && data.routingMode === 'specific') {
+        let message: string | undefined
+        if (!availableRoutingGroups) {
+          message = t(
+            'Available routing groups have not loaded. Try again or turn off custom routing.'
+          )
+        } else if (data.routingGroups.length === 0) {
+          message = t('Select at least one routing group.')
+        } else if (
+          data.routingGroups.some(
+            (group) =>
+              !group.trim() ||
+              group === 'auto' ||
+              !availableRoutingGroups.includes(group)
+          )
+        ) {
+          message = t('Remove routing groups that are no longer available.')
+        }
+        if (message) {
+          ctx.addIssue({ code: 'custom', path: ['routingGroups'], message })
+        }
+      }
+
+      if (
+        data.routingEnabled &&
+        data.routingMode === 'auto' &&
+        data.automaticGroups.some(
+          (group) =>
+            availableRoutingGroups && !availableRoutingGroups.includes(group)
+        )
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['automaticGroups'],
+          message: t('Remove routing groups that are no longer available.'),
+        })
+      }
+
+      if (
+        data.routingEnabled &&
+        data.routingMode === 'auto' &&
+        data.excludedGroups.length > 0
+      ) {
+        const excluded = new Set(data.excludedGroups)
+        const scope = data.automaticGroups.length
+          ? data.automaticGroups
+          : availableRoutingGroups
+        let message: string | undefined
+        if (data.excludedGroups.length > 50) {
+          message = t('Exclude at most 50 groups.')
+        } else if (
+          data.excludedGroups.some(
+            (group) => !group || group !== group.trim() || group === 'auto'
+          )
+        ) {
+          message = t('Exclude only concrete groups.')
+        } else if (
+          availableRoutingGroups &&
+          data.excludedGroups.some(
+            (group) => !availableRoutingGroups.includes(group)
+          )
+        ) {
+          message = t('Remove routing groups that are no longer available.')
+        } else if (
+          scope?.length &&
+          scope.every((group) => excluded.has(group))
+        ) {
+          message = t('Keep at least one available routing group.')
+        }
+        if (message) {
+          ctx.addIssue({ code: 'custom', path: ['excludedGroups'], message })
+        }
+      }
+
+      if (data.routingEnabled && data.routingMode === 'specific') {
+        const excluded = new Set(
+          data.ignoredProviders.map((provider) => provider.trim().toLowerCase())
+        )
+        if (data.routingProviders.length === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['routingProviders'],
+            message: t('Select at least one provider.'),
+          })
+        } else if (
+          data.routingProviders.some((provider) =>
+            excluded.has(provider.trim().toLowerCase())
+          )
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['routingProviders'],
+            message: t('A provider cannot be both prioritized and excluded.'),
+          })
+        } else if (availableRoutingProviders !== undefined) {
+          if (availableRoutingProviders === null) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['routingProviders'],
+              message: t(
+                'Available routing providers have not loaded. Try again or switch to automatic routing.'
+              ),
+            })
+          } else {
+            const availableProviderSet = new Set(
+              availableRoutingProviders.map((provider) =>
+                provider.trim().toLowerCase()
+              )
+            )
+            if (
+              data.routingProviders.some(
+                (provider) =>
+                  !availableProviderSet.has(provider.trim().toLowerCase())
+              )
+            ) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['routingProviders'],
+                message: t(
+                  'Remove providers that are not available in the selected groups.'
+                ),
+              })
+            }
+          }
+        }
+      }
+
       if (data.unlimited_quota) {
         return
       }
@@ -80,6 +279,14 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   allow_ips: '',
   group: DEFAULT_GROUP,
   cross_group_retry: true,
+  routingEnabled: false,
+  routingGroups: [],
+  automaticGroups: [],
+  excludedGroups: [],
+  routingMode: 'auto',
+  routingProviders: [],
+  routingStrategy: 'default',
+  ignoredProviders: [],
   request_compatibility_enabled: true,
   upstream_timeout: 0,
   first_byte_timeout: null,
@@ -107,6 +314,23 @@ export function getApiKeyFormDefaultValues(
 export function transformFormDataToPayload(
   data: ApiKeyFormValues
 ): ApiKeyFormData {
+  const groups =
+    data.routingMode === 'specific' ? data.routingGroups : data.automaticGroups
+  const routing: ApiKeyRouting | undefined = data.routingEnabled
+    ? {
+        ...(groups.length > 0 && { groups }),
+        ...(data.routingMode === 'auto' &&
+          data.excludedGroups.length > 0 && {
+            excluded_groups: data.excludedGroups,
+          }),
+        mode: data.routingMode,
+        providers: data.routingMode === 'specific' ? data.routingProviders : [],
+        strategy:
+          data.routingMode === 'auto' ? data.routingStrategy : 'default',
+        ignored_providers: data.ignoredProviders,
+      }
+    : undefined
+
   return {
     name: data.name,
     remain_quota: data.unlimited_quota
@@ -121,6 +345,7 @@ export function transformFormDataToPayload(
     allow_ips: data.allow_ips || '',
     group: data.group || '',
     cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
+    routing: routing ? JSON.stringify(routing) : '',
     request_compatibility_enabled: data.request_compatibility_enabled,
     upstream_timeout: data.upstream_timeout,
     first_byte_timeout: data.first_byte_timeout ?? null,
@@ -134,6 +359,13 @@ export function transformFormDataToPayload(
 export function transformApiKeyToFormDefaults(
   apiKey: ApiKey
 ): ApiKeyFormValues {
+  // Do not turn an unreadable saved configuration into a disabled form.
+  const routing = apiKey.routing
+    ? apiKeyRoutingSchema.nullable().parse(JSON.parse(apiKey.routing))
+    : null
+  const routingMode = routing?.mode ?? 'auto'
+  const groups = routing?.groups ?? []
+
   return {
     name: apiKey.name,
     remain_quota_dollars: apiKey.unlimited_quota
@@ -150,6 +382,14 @@ export function transformApiKeyToFormDefaults(
     allow_ips: apiKey.allow_ips || '',
     group: apiKey.group || DEFAULT_GROUP,
     cross_group_retry: !!apiKey.cross_group_retry,
+    routingEnabled: routing != null,
+    routingGroups: routingMode === 'specific' ? [...groups] : [],
+    automaticGroups: [...groups],
+    excludedGroups: [...(routing?.excluded_groups ?? [])],
+    routingMode,
+    routingProviders: [...(routing?.providers ?? [])],
+    routingStrategy: routing?.strategy ?? 'default',
+    ignoredProviders: [...(routing?.ignored_providers ?? [])],
     // Missing/null is a legacy token; never replace an explicit false.
     request_compatibility_enabled: apiKey.request_compatibility_enabled ?? true,
     upstream_timeout: apiKey.upstream_timeout,

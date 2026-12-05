@@ -170,7 +170,7 @@ func (w *raceStreamWriter) publish(c *gin.Context) error {
 // A race is limited to the first attempt and native HTTP SSE adapters. Never
 // race a pinned resource or bypass an affinity rule that prevents retries.
 func canRaceStream(c *gin.Context, info *relaycommon.RelayInfo, channel *model.Channel, allProtocols bool) bool {
-	if info.PurityDetectionRequest || !info.IsStream || c.Writer.Written() || service.ShouldSkipRetryAfterChannelAffinityFailure(c) || service.ShouldProtectResponsesStateAffinity(c) {
+	if service.GetTokenRouting(c) != nil || info.PurityDetectionRequest || !info.IsStream || c.Writer.Written() || service.ShouldSkipRetryAfterChannelAffinityFailure(c) || service.ShouldProtectResponsesStateAffinity(c) {
 		return false
 	}
 	if _, pinned := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId); pinned {

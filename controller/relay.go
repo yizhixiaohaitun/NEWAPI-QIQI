@@ -150,20 +150,22 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	relayInfo.SetEstimatePromptTokens(tokens)
 
-	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
-	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
-		return
-	}
-
-	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
-
-	if priceData.FreeModel {
-		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
+	customRouting := service.GetTokenRouting(c) != nil
+	if customRouting {
+		relayInfo.ForcePreConsume = true
 	} else {
-		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
-		if newAPIError != nil {
+		priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+		if err != nil {
+			newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 			return
+		}
+		if priceData.FreeModel {
+			logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
+		} else {
+			newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
+			if newAPIError != nil {
+				return
+			}
 		}
 	}
 
@@ -183,6 +185,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
 		RequestPath: c.Request.URL.Path,
+		Stream:      relayInfo.IsStream,
 		Retry:       common.GetPointer(0),
 	}
 	relayInfo.RetryIndex = 0
@@ -220,6 +223,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 
+		// Price the channel actually selected for this attempt, before dispatch.
+		if customRouting {
+			_, newAPIError = repriceTokenRoutingAttempt(c, relayInfo, tokens, meta)
+			if newAPIError != nil {
+				break
+			}
+		}
 		addUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
@@ -238,7 +248,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// cancel the active real upstream without resetting the total budget.
 		var attempt *streamRaceAttempt
 		var racedBackups []*model.Channel
-		if retryParam.GetRetry() == 0 && retryLimit > 0 && hedgeDelayMS > 0 {
+		if !customRouting && retryParam.GetRetry() == 0 && retryLimit > 0 && hedgeDelayMS > 0 {
 			attempt, racedBackups = raceRelayStream(c, relayInfo, channel, requestUpstreamCtx, bodyStorage,
 				time.Duration(hedgeDelayMS)*time.Millisecond, hedgeSameChannelFirst,
 				hedgeParallelScope != operation_setting.StreamHedgeParallelOff,
@@ -255,6 +265,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			upstreamContextErr = attempt.contextErr
 			firstByteTimedOut = attempt.firstByteTimedOut
 		} else {
+			if customRouting {
+				relayInfo.TokenRoutingTiming = &relaycommon.TokenRoutingTiming{}
+			}
 			upstreamCtx, cancelUpstream := context.WithCancel(requestUpstreamCtx)
 			relayInfo.UpstreamContext = upstreamCtx
 			c.Set(string(constant.ContextKeyUpstreamCancel), context.CancelFunc(cancelUpstream))
@@ -289,6 +302,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if outcome != service.AdaptiveRoutingIgnore {
 			model.RecordAdaptiveRoutingOutcome(channel.Id, relayInfo.OriginModelName, outcome == service.AdaptiveRoutingSuccess)
 		}
+		recordTokenRoutingHTTPAttempt(c, channel.Id, relayInfo, outcome)
 		c.Set(string(constant.ContextKeyUpstreamCancel), context.CancelFunc(nil))
 		// A completed handler may finish billing after the client has read the
 		// response and closed its connection. Do not turn success into a 499.
@@ -324,6 +338,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		if !isMultiKey {
 			service.MarkChannelFailed(c, channel.Id)
+		} else if customRouting && retryParam.GetRetry() == 0 {
+			retryParam.FirstFailedMultiKeyChannelID = channel.Id
 		}
 		for _, backup := range racedBackups {
 			if backup.Id != channel.Id {
@@ -349,6 +365,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
 	}
+}
+
+func recordTokenRoutingHTTPAttempt(c *gin.Context, channelID int, info *relaycommon.RelayInfo, outcome service.AdaptiveRoutingOutcome) {
+	if info.TokenRoutingTiming == nil || outcome == service.AdaptiveRoutingIgnore {
+		return
+	}
+	sample := info.TokenRoutingTiming.Result(info.IsStream)
+	if !sample.Dispatched {
+		return
+	}
+	success := outcome == service.AdaptiveRoutingSuccess
+	// An HTTP 200/EOF alone is not evidence of a completed generation.
+	// Leave opaque, empty or unconfirmed streams out of the scores.
+	if success && info.IsStream && (!sample.Output || !sample.Terminal) {
+		return
+	}
+	service.RecordTokenRoutingAttempt(c, channelID, info.OriginModelName, model.TokenRoutingObservation{
+		Stream: info.IsStream, Success: success,
+		FirstWait: sample.FirstWait, OutputTokensPerSecond: sample.OutputTokensPerSecond,
+	})
 }
 
 func normalizeRelayContextError(relayErr *types.NewAPIError, requestContextErr, upstreamContextErr error) *types.NewAPIError {
@@ -431,10 +467,11 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			autoBanInt = 0
 		}
 		return &model.Channel{
-			Id:      c.GetInt("channel_id"),
-			Type:    c.GetInt("channel_type"),
-			Name:    c.GetString("channel_name"),
-			AutoBan: &autoBanInt,
+			Id:          c.GetInt("channel_id"),
+			Type:        c.GetInt("channel_type"),
+			Name:        c.GetString("channel_name"),
+			AutoBan:     &autoBanInt,
+			ChannelInfo: model.ChannelInfo{IsMultiKey: common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)},
 		}, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
@@ -799,10 +836,26 @@ func RelayTask(c *gin.Context) {
 
 		upstreamCtx, cancelUpstream := context.WithCancel(requestUpstreamCtx)
 		relayInfo.UpstreamContext = upstreamCtx
+		customRouting := service.GetTokenRouting(c) != nil
+		if customRouting {
+			relayInfo.TokenRoutingTiming = &relaycommon.TokenRoutingTiming{}
+		}
 		result, taskErr = relay.RelayTaskSubmit(c, relayInfo)
 		requestContextErr := c.Request.Context().Err()
 		upstreamContextErr := upstreamCtx.Err()
 		cancelUpstream()
+		if customRouting && relayInfo.TokenRoutingTiming.Result(false).Dispatched {
+			outcome := service.AdaptiveAssetOutcome(taskErr, requestContextErr, upstreamContextErr)
+			if outcome == service.AdaptiveRoutingFailure || (outcome == service.AdaptiveRoutingSuccess && result != nil) {
+				service.RecordTokenRoutingAttempt(c, channel.Id, relayInfo.OriginModelName, model.TokenRoutingObservation{
+					Success: outcome == service.AdaptiveRoutingSuccess,
+				})
+			}
+		}
+		// An accepted asynchronous task still has an upstream cost after the client disconnects.
+		if taskErr == nil && result != nil && service.GetTokenRouting(c) != nil {
+			break
+		}
 		if requestContextErr != nil {
 			taskErr = service.TaskErrorFromAPIError(service.NewClientClosedRequestError(requestContextErr))
 		} else if errors.Is(upstreamContextErr, context.DeadlineExceeded) {
@@ -821,6 +874,9 @@ func RelayTask(c *gin.Context) {
 
 		if !shouldRetryTaskRelay(c, channel.Id, taskErr, retryLimit-retryParam.GetRetry()) {
 			break
+		}
+		if service.GetTokenRouting(c) != nil && channel.ChannelInfo.IsMultiKey && retryParam.GetRetry() == 0 {
+			retryParam.FirstFailedMultiKeyChannelID = channel.Id
 		}
 		markChannelFailedForRetry(c, channel)
 		if !retryParam.IncreaseRetry() {
