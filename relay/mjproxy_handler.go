@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -206,6 +207,90 @@ func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjo
 	return
 }
 
+// prepareMidjourneyBilling keeps the legacy wallet check for ordinary keys and
+// reserves the final per-call price up front only for custom routing.
+func prepareMidjourneyBilling(c *gin.Context, info *relaycommon.RelayInfo, modelName string, routed, billable bool) (types.PriceData, *dto.MidjourneyResponse) {
+	if routed {
+		if info.ChannelId == 0 || info.ApiKey == "" {
+			return types.PriceData{}, service.MidjourneyErrorWrapper(constant.MjRequestError, "channel_no_available_key")
+		}
+		info.OriginModelName = modelName
+	}
+	price, err := helper.ModelPriceHelperPerCall(c, info)
+	if err != nil {
+		return price, service.MidjourneyErrorWrapper(constant.MjRequestError, err.Error())
+	}
+	quota, clamp := common.QuotaFromFloatChecked(price.ApplyOtherRatiosToFloat(float64(price.Quota)))
+	price.Quota = quota
+	if !routed {
+		userQuota, err := model.GetUserQuota(info.UserId, false)
+		if err != nil {
+			return price, service.MidjourneyErrorWrapper(constant.MjRequestError, err.Error())
+		}
+		if billable && userQuota-quota < 0 {
+			return price, service.MidjourneyErrorWrapper(constant.MjRequestError, "quota_not_enough")
+		}
+		return price, nil
+	}
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, info.UsingGroup)
+	if !billable {
+		return price, nil
+	}
+	if clamp != nil {
+		return price, service.MidjourneyErrorWrapper(constant.MjRequestError, clamp.Error())
+	}
+	if quota == 0 {
+		return price, nil
+	}
+	info.ForcePreConsume = true
+	// MJ tasks only store a quota, not a funding source; the existing poller
+	// refunds failed tasks to the wallet. Do not reserve from a subscription.
+	preference := info.UserSetting.BillingPreference
+	info.UserSetting.BillingPreference = "wallet_only"
+	apiErr := service.ReserveTokenRoutingBilling(c, info, quota)
+	info.UserSetting.BillingPreference = preference
+	if apiErr != nil {
+		if apiErr.GetErrorCode() == types.ErrorCodeInsufficientUserQuota || apiErr.GetErrorCode() == types.ErrorCodePreConsumeTokenQuotaFailed {
+			return price, service.MidjourneyErrorWrapper(constant.MjRequestError, "quota_not_enough")
+		}
+		return price, service.MidjourneyErrorWrapper(constant.MjRequestError, "reserve_midjourney_quota_failed")
+	}
+	return price, nil
+}
+
+func settleMidjourneyBilling(c *gin.Context, info *relaycommon.RelayInfo, quota int) *dto.MidjourneyResponse {
+	if info.Billing != nil {
+		if err := service.SettleBilling(c, info, quota); err != nil {
+			logger.LogError(c, "settle Midjourney quota: "+err.Error())
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "settle_midjourney_quota_failed")
+		}
+	}
+	return nil
+}
+
+func setupMidjourneyOriginChannel(c *gin.Context, route *model.TokenRouting, channel *model.Channel, modelName string) *dto.MidjourneyResponse {
+	group := service.MatchTokenRoutingChannel(c, route, channel, modelName)
+	if group == "" {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "origin_channel_outside_token_routing_scope")
+	}
+	if setupErr := middleware.SetupContextForSelectedChannel(c, channel, modelName); setupErr != nil {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "origin_channel_setup_failed")
+	}
+	if common.GetContextKeyString(c, constant.ContextKeyChannelKey) == "" {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "channel_no_available_key")
+	}
+	common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+	return nil
+}
+
+func doMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, url string) (*dto.MidjourneyResponseWithStatusCode, []byte, error) {
+	if service.GetTokenRouting(c) != nil {
+		return service.DoMidjourneyHttpRequest(c, timeout, url)
+	}
+	return service.DoMidjourneyHttpRequestDirect(c, timeout, url)
+}
+
 func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyResponse {
 	var swapFaceRequest dto.SwapFaceRequest
 	err := common.UnmarshalBodyReusable(c, &swapFaceRequest)
@@ -220,43 +305,29 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}
 	modelName := service.CovertMjpActionToModelName(constant.MjActionSwapFace)
 
-	priceData, err := helper.ModelPriceHelperPerCall(c, info)
-	if err == nil {
-		priceData.Quota, _ = common.QuotaFromFloatChecked(priceData.ApplyOtherRatiosToFloat(float64(priceData.Quota)))
+	routed := service.GetTokenRouting(c) != nil
+	priceData, mjErr := prepareMidjourneyBilling(c, info, modelName, routed, true)
+	if mjErr != nil {
+		return mjErr
 	}
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: err.Error(),
-		}
-	}
-
-	userQuota, err := model.GetUserQuota(info.UserId, false)
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: err.Error(),
-		}
-	}
-
-	if userQuota-priceData.Quota < 0 {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: "quota_not_enough",
-		}
+	if info.Billing != nil {
+		defer info.Billing.Refund(c)
 	}
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
-	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
+	mjResp, _, err := doMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		return &mjResp.Response
 	}
+	accepted := mjResp.StatusCode == http.StatusOK && mjResp.Response.Code == 1
+	settled := false
 	defer func() {
-		if mjResp.StatusCode == 200 && mjResp.Response.Code == 1 {
-			err := service.PostConsumeQuota(info, priceData.Quota, 0, true)
-			if err != nil {
-				common.SysLog("error consuming token remain quota: " + err.Error())
+		if (!routed && accepted) || settled {
+			if !routed {
+				if err := service.PostConsumeQuota(info, priceData.Quota, 0, true); err != nil {
+					common.SysLog("error consuming token remain quota: " + err.Error())
+				}
 			}
 
 			tokenName := c.GetString("token_name")
@@ -296,9 +367,19 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		ChannelId:   c.GetInt("channel_id"),
 		Quota:       priceData.Quota,
 	}
+	if routed && !accepted {
+		midjourneyTask.Quota = 0
+		midjourneyTask.FailReason = midjResponse.Description
+	}
 	err = midjourneyTask.Insert()
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
+	}
+	if routed && accepted {
+		if mjErr := settleMidjourneyBilling(c, info, priceData.Quota); mjErr != nil {
+			return mjErr
+		}
+		settled = true
 	}
 	c.Writer.WriteHeader(mjResp.StatusCode)
 	respBody, err := json.Marshal(midjResponse)
@@ -326,12 +407,19 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	if channel.Status != common.ChannelStatusEnabled {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "该任务所属渠道已被禁用")
 	}
-	c.Set("channel_id", originTask.ChannelId)
-	c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
+	if route := service.GetTokenRouting(c); route != nil {
+		modelName := service.CovertMjpActionToModelName(originTask.Action)
+		if mjErr := setupMidjourneyOriginChannel(c, route, channel, modelName); mjErr != nil {
+			return mjErr
+		}
+	} else {
+		c.Set("channel_id", originTask.ChannelId)
+		c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
+	}
 
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	fullRequestURL := fmt.Sprintf("%s%s", channel.GetBaseURL(), requestURL)
-	midjResponseWithStatus, _, err := service.DoMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
+	midjResponseWithStatus, _, err := doMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
 	if err != nil {
 		return &midjResponseWithStatus.Response
 	}
@@ -411,6 +499,8 @@ func RelayMidjourneyTask(c *gin.Context, relayMode int) *dto.MidjourneyResponse 
 }
 
 func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dto.MidjourneyResponse {
+	route := service.GetTokenRouting(c)
+	routed := route != nil
 	consumeQuota := true
 	var midjRequest dto.MidjourneyRequest
 	err := common.UnmarshalBodyReusable(c, &midjRequest)
@@ -500,9 +590,17 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			if channel.Status != common.ChannelStatusEnabled {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, "该任务所属渠道已被禁用")
 			}
-			c.Set("base_url", channel.GetBaseURL())
-			c.Set("channel_id", originTask.ChannelId)
-			c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
+			if routed {
+				modelName := service.CovertMjpActionToModelName(midjRequest.Action)
+				if mjErr := setupMidjourneyOriginChannel(c, route, channel, modelName); mjErr != nil {
+					return mjErr
+				}
+				relayInfo.InitChannelMeta(c)
+			} else {
+				c.Set("base_url", channel.GetBaseURL())
+				c.Set("channel_id", originTask.ChannelId)
+				c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
+			}
 			logger.LogDebug(c, "Midjourney action uses origin channel: id=%s, base_url=%s", strconv.Itoa(originTask.ChannelId), channel.GetBaseURL())
 		}
 		midjRequest.Prompt = originTask.Prompt
@@ -530,43 +628,27 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 
 	modelName := service.CovertMjpActionToModelName(midjRequest.Action)
 
-	priceData, err := helper.ModelPriceHelperPerCall(c, relayInfo)
-	if err == nil {
-		priceData.Quota, _ = common.QuotaFromFloatChecked(priceData.ApplyOtherRatiosToFloat(float64(priceData.Quota)))
+	priceData, mjErr := prepareMidjourneyBilling(c, relayInfo, modelName, routed, consumeQuota)
+	if mjErr != nil {
+		return mjErr
 	}
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: err.Error(),
-		}
+	if relayInfo.Billing != nil {
+		defer relayInfo.Billing.Refund(c)
 	}
 
-	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: err.Error(),
-		}
-	}
-
-	if consumeQuota && userQuota-priceData.Quota < 0 {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: "quota_not_enough",
-		}
-	}
-
-	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
+	midjResponseWithStatus, responseBody, err := doMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		return &midjResponseWithStatus.Response
 	}
 	midjResponse := &midjResponseWithStatus.Response
 
+	settled := false
 	defer func() {
-		if consumeQuota && midjResponseWithStatus.StatusCode == 200 {
-			err := service.PostConsumeQuota(relayInfo, priceData.Quota, 0, true)
-			if err != nil {
-				common.SysLog("error consuming token remain quota: " + err.Error())
+		if (!routed && consumeQuota && midjResponseWithStatus.StatusCode == http.StatusOK) || settled {
+			if !routed {
+				if err := service.PostConsumeQuota(relayInfo, priceData.Quota, 0, true); err != nil {
+					common.SysLog("error consuming token remain quota: " + err.Error())
+				}
 			}
 			tokenName := c.GetString("token_name")
 			logContent := fmt.Sprintf("模型固定价格 %.2f，分组倍率 %.2f，操作 %s，ID %s", priceData.ModelPrice, priceData.GroupRatioInfo.GroupRatio, midjRequest.Action, midjResponse.Result)
@@ -655,12 +737,22 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		midjourneyTask.Progress = "100%"
 		midjourneyTask.Status = "SUCCESS"
 	}
+	billAccepted := consumeQuota && midjResponseWithStatus.StatusCode == http.StatusOK
+	if routed && !billAccepted {
+		midjourneyTask.Quota = 0
+	}
 	err = midjourneyTask.Insert()
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,
 			Description: "insert_midjourney_task_failed",
 		}
+	}
+	if routed && billAccepted {
+		if mjErr := settleMidjourneyBilling(c, relayInfo, priceData.Quota); mjErr != nil {
+			return mjErr
+		}
+		settled = true
 	}
 
 	if midjResponse.Code == 22 { //22-排队中，说明任务已存在

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 )
 
 // Version 3 hashes predate token routing. Refill from SQL while preserving
@@ -51,19 +50,6 @@ func cacheDeleteToken(key string) error {
 		return err
 	}
 	return nil
-}
-
-func cacheIncrTokenQuota(key string, increment int64) error {
-	key = common.GenerateHMAC(key)
-	err := common.RedisHIncrBy(fmt.Sprintf("token:%s", key), constant.TokenFiledRemainQuota, increment)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func cacheDecrTokenQuota(key string, decrement int64) error {
-	return cacheIncrTokenQuota(key, -decrement)
 }
 
 func cacheSetTokenField(key string, field string, value string) error {

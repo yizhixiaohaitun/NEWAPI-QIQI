@@ -120,12 +120,37 @@ func MatchTokenRoutingChannel(c *gin.Context, route *model.TokenRouting, channel
 		return ""
 	}
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	for _, group := range ResolveTokenRoutingGroups(userGroup, route) {
-		if model.IsChannelEnabledForGroupModel(group, modelName, channel.Id) {
-			return group
+	return selectTokenRoutingGroup(
+		ResolveTokenRoutingGroups(userGroup, route),
+		route.Strategy,
+		func(group string) bool { return model.IsChannelEnabledForGroupModel(group, modelName, channel.Id) },
+		func(group string) float64 { return tokenRouteGroupPrice(userGroup, group) },
+	)
+}
+
+func selectTokenRoutingGroup(groups []string, strategy string, eligible func(string) bool, price func(string) float64) string {
+	matched := make([]string, 0, len(groups))
+	for _, group := range groups {
+		if eligible(group) {
+			matched = append(matched, group)
 		}
 	}
-	return ""
+	if len(matched) == 0 {
+		return ""
+	}
+	// Price routing chooses the cheapest group that can actually serve this
+	// locked channel. Other strategies retain their configured candidate order.
+	if strategy == model.TokenRoutePrice {
+		best := matched[0]
+		bestRatio := price(best)
+		for _, group := range matched[1:] {
+			if ratio := price(group); ratio < bestRatio {
+				best, bestRatio = group, ratio
+			}
+		}
+		return best
+	}
+	return matched[0]
 }
 
 func tokenRouteGroupPrice(userGroup, group string) float64 {

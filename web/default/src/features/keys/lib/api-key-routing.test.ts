@@ -17,11 +17,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
+import Module from 'node:module'
 import { describe, test } from 'node:test'
 
 import { AxiosError, type AxiosResponse } from 'axios'
-import type { TFunction } from 'i18next'
+import i18n, { type TFunction } from 'i18next'
+import * as React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { FormProvider, useForm, type UseFormReturn } from 'react-hook-form'
+import { initReactI18next } from 'react-i18next'
+import * as jsxRuntime from 'react/jsx-runtime'
 
+import type { Option } from '@/components/multi-select'
+import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
 
 import { getApiKeyRoutingProviders } from '../api'
@@ -33,8 +41,10 @@ import {
 import {
   getApiKeyFormDefaultValues,
   getApiKeyFormSchema,
+  normalizeRoutingProviderGroups,
   transformApiKeyToFormDefaults,
   transformFormDataToPayload,
+  type ApiKeyFormValues,
 } from './api-key-form'
 
 const token = {
@@ -366,5 +376,584 @@ describe('API key routing provider lookup', () => {
         !(error instanceof AxiosError) &&
         error.cause instanceof AxiosError
     )
+  })
+})
+
+if (!i18n.isInitialized) {
+  void i18n.use(initReactI18next).init({
+    lng: 'en',
+    fallbackLng: 'en',
+    resources: { en: { translation: {} } },
+  })
+}
+
+const moduleLoader = Module as typeof Module & {
+  _load: (request: string, parent: unknown, isMain: boolean) => unknown
+}
+const previousModuleLoad = moduleLoader._load
+moduleLoader._load = (request, parent, isMain) => {
+  if (request === '@hugeicons/core-free-icons') {
+    return {}
+  }
+  return previousModuleLoad(request, parent, isMain)
+}
+const routingFieldsModulePromise = import(
+  '../components/api-key-routing-fields'
+)
+
+type CapturedPicker = {
+  options: Option[]
+  selected: string[]
+  onChange: (groups: string[]) => void
+}
+
+async function createRoutingFieldsHarness(
+  initialValues: ApiKeyFormValues,
+  groups: readonly string[] = ['standard', 'economy', 'vip']
+) {
+  ;(globalThis as { React?: typeof React }).React = React
+  const { ApiKeyRoutingFields } = await routingFieldsModulePromise
+  const groupOptions: Option[] = groups.map((value) => ({
+    value,
+    label: value,
+  }))
+  const harnessSchema = getApiKeyFormSchema(t, groups, ['provider-a'])
+  let formRef: UseFormReturn<ApiKeyFormValues> | null = null
+  const radios = new Map<string, { checked: boolean; onChange: () => void }>()
+  const pickers = new Map<string, CapturedPicker>()
+  let releaseAllGroupsOnClick: (() => void) | null = null
+
+  function Root() {
+    const form = useForm<ApiKeyFormValues>({
+      defaultValues: initialValues,
+    })
+    form.control._state.mount = true
+    formRef = form
+    const values = form.getValues()
+    const selectedProviderGroups = normalizeRoutingProviderGroups(
+      values.routingGroups ?? [],
+      groups
+    )
+    const providerGroupsReady =
+      values.routingMode === 'auto' || selectedProviderGroups.length > 0
+
+    const Provider = FormProvider as React.ComponentType<
+      UseFormReturn<ApiKeyFormValues>
+    >
+    return React.createElement(
+      Provider,
+      form,
+      React.createElement(ApiKeyRoutingFields, {
+        groupOptions,
+        groupsLoading: false,
+        groupsUnavailable: false,
+        retryGroups: () => {},
+        providers: ['provider-a', 'provider-b'],
+        providersLoading: false,
+        providersUnavailable: false,
+        providersLoaded: true,
+        providerGroupsReady,
+        retryProviders: () => {},
+      })
+    )
+  }
+
+  function render() {
+    radios.clear()
+    pickers.clear()
+    releaseAllGroupsOnClick = null
+    let currentFieldName: string | null = null
+
+    const origCreateElement = React.createElement
+    const runtime = jsxRuntime as {
+      jsx: typeof jsxRuntime.jsx
+      jsxs: typeof jsxRuntime.jsxs
+    }
+    const origJsx = runtime.jsx
+    const origJsxs = runtime.jsxs
+
+    function interceptElement(
+      type: unknown,
+      rawProps: Record<string, unknown> | null | undefined,
+      childrenArgs: unknown[]
+    ): {
+      nextType: unknown
+      nextProps: Record<string, unknown> | null | undefined
+    } {
+      if (!rawProps) return { nextType: type, nextProps: rawProps }
+      let props = rawProps
+      if (
+        typeof props.name === 'string' &&
+        typeof props.render === 'function'
+      ) {
+        const fieldName = props.name
+        const origRender = props.render as (arg: unknown) => unknown
+        props = {
+          ...props,
+          render: (arg: unknown) => {
+            const prev = currentFieldName
+            currentFieldName = fieldName
+            try {
+              return origRender(arg)
+            } finally {
+              currentFieldName = prev
+            }
+          },
+        }
+      }
+      if (
+        type === 'input' &&
+        props.type === 'radio' &&
+        typeof props.value === 'string' &&
+        typeof props.onChange === 'function'
+      ) {
+        radios.set(props.value, {
+          checked: Boolean(props.checked),
+          onChange: props.onChange as () => void,
+        })
+      }
+      if (
+        typeof type === 'function' &&
+        type.name === 'MultiSelect' &&
+        currentFieldName &&
+        Array.isArray(props.options) &&
+        Array.isArray(props.selected) &&
+        typeof props.onChange === 'function'
+      ) {
+        pickers.set(currentFieldName, {
+          options: props.options as Option[],
+          selected: props.selected as string[],
+          onChange: props.onChange as (values: string[]) => void,
+        })
+        return { nextType: 'div', nextProps: {} }
+      }
+      if (type === Button && typeof props.onClick === 'function') {
+        const text =
+          childrenArgs.length > 0 ? childrenArgs[0] : props.children
+        if (text === 'Use all available groups') {
+          releaseAllGroupsOnClick = props.onClick as () => void
+        }
+      }
+      return { nextType: type, nextProps: props }
+    }
+
+    ;(React as { createElement: typeof React.createElement }).createElement = ((
+      type: unknown,
+      props: Record<string, unknown> | null | undefined,
+      ...children: unknown[]
+    ) => {
+      const { nextType, nextProps } = interceptElement(type, props, children)
+      return origCreateElement(
+        nextType as React.ElementType,
+        nextProps,
+        ...(children as React.ReactNode[])
+      )
+    }) as typeof React.createElement
+
+    runtime.jsx = ((
+      type: unknown,
+      props: Record<string, unknown> | null | undefined,
+      key?: React.Key
+    ) => {
+      const { nextType, nextProps } = interceptElement(type, props, [])
+      return origJsx(nextType as React.ElementType, nextProps, key)
+    }) as typeof jsxRuntime.jsx
+
+    runtime.jsxs = ((
+      type: unknown,
+      props: Record<string, unknown> | null | undefined,
+      key?: React.Key
+    ) => {
+      const { nextType, nextProps } = interceptElement(type, props, [])
+      return origJsxs(nextType as React.ElementType, nextProps, key)
+    }) as typeof jsxRuntime.jsxs
+
+    try {
+      renderToStaticMarkup(origCreateElement(Root))
+    } finally {
+      ;(React as { createElement: typeof React.createElement }).createElement =
+        origCreateElement
+      runtime.jsx = origJsx
+      runtime.jsxs = origJsxs
+    }
+  }
+
+  render()
+
+  function getValues(): ApiKeyFormValues {
+    assert.ok(formRef)
+    return structuredClone(formRef.getValues())
+  }
+
+  function stepRender() {
+    initialValues = getValues()
+    render()
+  }
+
+  return {
+    getValues,
+    selectChoice(choice: string) {
+      const radio = radios.get(choice)
+      assert.ok(radio, `Missing radio choice: ${choice}`)
+      radio.onChange()
+      stepRender()
+    },
+    getPicker(
+      name:
+        | 'routingGroups'
+        | 'automaticGroups'
+        | 'excludedGroups'
+        | 'routingProviders'
+        | 'ignoredProviders'
+    ) {
+      return pickers.get(name)
+    },
+    setPickerGroups(
+      name:
+        | 'routingGroups'
+        | 'automaticGroups'
+        | 'excludedGroups'
+        | 'routingProviders'
+        | 'ignoredProviders',
+      nextValues: string[]
+    ) {
+      const picker = pickers.get(name)
+      assert.ok(picker, `Missing picker: ${name}`)
+      picker.onChange(nextValues)
+      stepRender()
+    },
+    hasUseAllAvailableGroupsButton() {
+      return releaseAllGroupsOnClick != null
+    },
+    clickUseAllAvailableGroups() {
+      assert.ok(
+        releaseAllGroupsOnClick,
+        'Expected "Use all available groups" button to be rendered'
+      )
+      releaseAllGroupsOnClick()
+      stepRender()
+    },
+    serializeRouting() {
+      const parsed = harnessSchema.parse(getValues())
+      const rawPayload = JSON.stringify(transformFormDataToPayload(parsed))
+      const payload = JSON.parse(rawPayload) as ApiKeyFormData
+      if (!payload.routing) return null
+      return JSON.parse(payload.routing) as Record<string, unknown>
+    },
+    async loadProviderOptions() {
+      const values = getValues()
+      if (!values.routingEnabled) return []
+      return getApiKeyRoutingProviders(
+        values.routingMode === 'auto'
+          ? {
+              scope: 'auto',
+              groups: values.automaticGroups,
+              excludedGroups: values.excludedGroups,
+            }
+          : normalizeRoutingProviderGroups(values.routingGroups, groups)
+      )
+    },
+  }
+}
+
+describe('KR-F6 API key routing component callback and serialization regressions', () => {
+  test('new or dynamic all-group keys temporarily visiting specific mode with draft group A do not treat A as a saved automatic allowlist', async (context) => {
+    const previousAdapter = api.defaults.adapter
+    context.after(() => {
+      api.defaults.adapter = previousAdapter
+    })
+    const requestedUrls: string[] = []
+    api.defaults.adapter = async (config) => {
+      requestedUrls.push(config.url ?? '')
+      return {
+        data: { success: true, data: ['provider-a'] },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+      } satisfies AxiosResponse
+    }
+
+    const allGroups = ['standard', 'economy', 'vip']
+    const dynamicCandidates: {
+      label: string
+      initial: ApiKeyFormValues
+      expectedExcluded: string[]
+    }[] = [
+      {
+        label: 'new key (default single group)',
+        initial: {
+          ...getApiKeyFormDefaultValues(false),
+          name: 'new-key',
+        },
+        expectedExcluded: [],
+      },
+      {
+        label: 'new key (site auto group)',
+        initial: {
+          ...getApiKeyFormDefaultValues(true),
+          name: 'new-auto-key',
+        },
+        expectedExcluded: [],
+      },
+      {
+        label: 'saved dynamic all-group automatic routing key',
+        initial: transformApiKeyToFormDefaults(
+          apiKeySchema.parse({
+            ...token,
+            routing: JSON.stringify({
+              mode: 'auto',
+              strategy: 'default',
+              excluded_groups: ['vip'],
+              providers: [],
+              ignored_providers: [],
+            }),
+          })
+        ),
+        expectedExcluded: ['vip'],
+      },
+      {
+        label: 'saved legacy auto-group key without custom routing',
+        initial: transformApiKeyToFormDefaults(
+          apiKeySchema.parse({
+            ...token,
+            group: 'auto',
+            cross_group_retry: true,
+            routing: '',
+          })
+        ),
+        expectedExcluded: [],
+      },
+    ]
+
+    for (const candidate of dynamicCandidates) {
+      const ui = await createRoutingFieldsHarness(candidate.initial, allGroups)
+
+      // 1. Temporarily switch to specific providers and pick draft group 'economy' (A) without saving.
+      ui.selectChoice('specific')
+      ui.setPickerGroups('routingGroups', ['economy'])
+      ui.setPickerGroups('routingProviders', ['provider-a'])
+      await ui.loadProviderOptions()
+      assert.equal(
+        requestedUrls.at(-1),
+        '/api/token/routing/providers?groups=economy',
+        candidate.label
+      )
+
+      // 2. Click every automatic strategy; draft group 'economy' must never become automaticGroups.
+      for (const strategy of [
+        'default',
+        'price',
+        'latency',
+        'stability',
+        'throughput',
+      ] as const) {
+        ui.selectChoice(strategy)
+        assert.deepEqual(
+          ui.getValues().automaticGroups,
+          [],
+          `${candidate.label} (${strategy})`
+        )
+        assert.equal(ui.getPicker('automaticGroups'), undefined)
+        assert.equal(ui.hasUseAllAvailableGroupsButton(), false)
+        assert.deepEqual(
+          ui.getPicker('excludedGroups')?.options.map((o) => o.value),
+          allGroups
+        )
+        assert.deepEqual(
+          ui.getValues().excludedGroups,
+          candidate.expectedExcluded
+        )
+
+        await ui.loadProviderOptions()
+        const expectedQuery =
+          candidate.expectedExcluded.length > 0
+            ? `/api/token/routing/providers?scope=auto&excluded_groups=${candidate.expectedExcluded[0]}`
+            : '/api/token/routing/providers?scope=auto'
+        assert.equal(requestedUrls.at(-1), expectedQuery)
+
+        const serialized = ui.serializeRouting()
+        assert.ok(serialized)
+        assert.equal('groups' in serialized, false)
+        assert.equal(serialized.mode, 'auto')
+        assert.equal(serialized.strategy, strategy)
+      }
+
+      // 3. Excluding draft group 'economy' in auto mode must remain valid and omit groups.
+      ui.setPickerGroups('excludedGroups', ['economy'])
+      await ui.loadProviderOptions()
+      assert.equal(
+        requestedUrls.at(-1),
+        '/api/token/routing/providers?scope=auto&excluded_groups=economy'
+      )
+      const withExclusion = ui.serializeRouting()
+      assert.ok(withExclusion)
+      assert.equal('groups' in withExclusion, false)
+      assert.deepEqual(withExclusion.excluded_groups, ['economy'])
+    }
+  })
+
+  test('persisted automatic allowlists and persisted single/multi-group specific keys preserve their saved scope in auto mode until explicitly released, and never silently restore it on later mode switches', async (context) => {
+    const previousAdapter = api.defaults.adapter
+    context.after(() => {
+      api.defaults.adapter = previousAdapter
+    })
+    const requestedUrls: string[] = []
+    api.defaults.adapter = async (config) => {
+      requestedUrls.push(config.url ?? '')
+      return {
+        data: { success: true, data: ['provider-a'] },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+      } satisfies AxiosResponse
+    }
+
+    const allGroups = ['standard', 'economy', 'vip']
+    const persistedScopedKeys: {
+      label: string
+      routing: Record<string, unknown>
+      savedGroups: string[]
+    }[] = [
+      {
+        label: 'persisted automatic allowlist',
+        routing: {
+          mode: 'auto',
+          groups: ['economy', 'standard'],
+          strategy: 'default',
+          providers: [],
+          ignored_providers: [],
+        },
+        savedGroups: ['economy', 'standard'],
+      },
+      {
+        label: 'persisted single-group specific provider key',
+        routing: {
+          mode: 'specific',
+          groups: ['economy'],
+          providers: ['provider-a'],
+          strategy: 'default',
+          ignored_providers: [],
+        },
+        savedGroups: ['economy'],
+      },
+      {
+        label: 'persisted multi-group specific provider key',
+        routing: {
+          mode: 'specific',
+          groups: ['economy', 'standard'],
+          providers: ['provider-a'],
+          strategy: 'default',
+          ignored_providers: ['provider-b'],
+        },
+        savedGroups: ['economy', 'standard'],
+      },
+    ]
+
+    for (const item of persistedScopedKeys) {
+      const initial = transformApiKeyToFormDefaults(
+        apiKeySchema.parse({
+          ...token,
+          routing: JSON.stringify(item.routing),
+        })
+      )
+      const ui = await createRoutingFieldsHarness(initial, allGroups)
+
+      // Even if the user edits draft routingGroups in specific mode before switching to auto,
+      // switching to auto must preserve the persisted effective group range.
+      ui.selectChoice('specific')
+      ui.setPickerGroups('routingGroups', ['vip'])
+      ui.selectChoice('latency')
+
+      assert.deepEqual(
+        ui.getValues().automaticGroups,
+        item.savedGroups,
+        item.label
+      )
+      assert.equal(ui.hasUseAllAvailableGroupsButton(), true, item.label)
+      assert.deepEqual(
+        ui
+          .getPicker('excludedGroups')
+          ?.options.map((o) => o.value)
+          .sort(),
+        [...item.savedGroups].sort(),
+        item.label
+      )
+
+      await ui.loadProviderOptions()
+      assert.equal(
+        requestedUrls.at(-1),
+        `/api/token/routing/providers?scope=auto&groups=${encodeURIComponent(item.savedGroups.join(','))}`,
+        item.label
+      )
+      const preservedPayload = ui.serializeRouting()
+      assert.ok(preservedPayload)
+      assert.deepEqual(preservedPayload.groups, item.savedGroups, item.label)
+      assert.equal(preservedPayload.mode, 'auto')
+      assert.equal(preservedPayload.strategy, 'latency')
+
+      // Narrowing automaticGroups via its picker drops out-of-scope exclusions;
+      // attempting to clear automaticGroups via MultiSelect without the explicit button is ignored.
+      if (item.savedGroups.length > 1) {
+        ui.setPickerGroups('excludedGroups', ['economy'])
+        ui.setPickerGroups('automaticGroups', ['standard'])
+        assert.deepEqual(ui.getValues().automaticGroups, ['standard'])
+        assert.deepEqual(ui.getValues().excludedGroups, [])
+      }
+      ui.setPickerGroups('automaticGroups', [])
+      assert.equal(ui.getValues().automaticGroups.length > 0, true)
+
+      // Explicitly clicking "Use all available groups" releases the saved scope.
+      ui.clickUseAllAvailableGroups()
+      assert.deepEqual(ui.getValues().automaticGroups, [], item.label)
+      assert.equal(ui.getPicker('automaticGroups'), undefined, item.label)
+      assert.equal(ui.hasUseAllAvailableGroupsButton(), false, item.label)
+      assert.deepEqual(
+        ui.getPicker('excludedGroups')?.options.map((o) => o.value),
+        allGroups,
+        item.label
+      )
+
+      await ui.loadProviderOptions()
+      assert.equal(
+        requestedUrls.at(-1),
+        '/api/token/routing/providers?scope=auto',
+        item.label
+      )
+      const releasedPayload = ui.serializeRouting()
+      assert.ok(releasedPayload)
+      assert.equal('groups' in releasedPayload, false, item.label)
+
+      // Subsequent mode switches (auto -> specific -> auto, auto -> legacy -> auto)
+      // must never silently restore the original allowlist or promote specific draft groups.
+      ui.selectChoice('specific')
+      assert.equal(ui.getValues().routingGroups.length > 0, true)
+      ui.setPickerGroups('routingGroups', item.savedGroups)
+      ui.selectChoice('price')
+      assert.deepEqual(ui.getValues().automaticGroups, [], item.label)
+      assert.equal(ui.hasUseAllAvailableGroupsButton(), false, item.label)
+
+      ui.selectChoice('legacy')
+      ui.selectChoice('throughput')
+      assert.deepEqual(ui.getValues().automaticGroups, [], item.label)
+      assert.equal(ui.hasUseAllAvailableGroupsButton(), false, item.label)
+      assert.deepEqual(
+        ui.getPicker('excludedGroups')?.options.map((o) => o.value),
+        allGroups,
+        item.label
+      )
+
+      await ui.loadProviderOptions()
+      assert.equal(
+        requestedUrls.at(-1),
+        '/api/token/routing/providers?scope=auto',
+        item.label
+      )
+      const afterSwitchPayload = ui.serializeRouting()
+      assert.ok(afterSwitchPayload)
+      assert.equal('groups' in afterSwitchPayload, false, item.label)
+      assert.equal(afterSwitchPayload.strategy, 'throughput')
+    }
   })
 })

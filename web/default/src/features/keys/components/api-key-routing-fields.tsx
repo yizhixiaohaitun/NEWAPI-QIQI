@@ -52,15 +52,9 @@ type ApiKeyRoutingFieldsProps = {
 export function ApiKeyRoutingFields(props: ApiKeyRoutingFieldsProps) {
   const { t } = useTranslation()
   const { control, setValue } = useFormContext<ApiKeyFormValues>()
-  const [enabled, mode, strategy, routingGroups, automaticGroups] = useWatch({
+  const [enabled, mode, strategy] = useWatch({
     control,
-    name: [
-      'routingEnabled',
-      'routingMode',
-      'routingStrategy',
-      'routingGroups',
-      'automaticGroups',
-    ],
+    name: ['routingEnabled', 'routingMode', 'routingStrategy'],
   })
   const id = useId()
   const labels = getApiKeyRoutingStrategyLabels(t)
@@ -79,14 +73,6 @@ export function ApiKeyRoutingFields(props: ApiKeyRoutingFieldsProps) {
     const dirty = { shouldDirty: true }
     setValue('routingEnabled', value !== 'legacy', dirty)
     if (value === 'legacy') return
-    if (
-      value !== 'specific' &&
-      mode === 'specific' &&
-      automaticGroups.length === 0 &&
-      routingGroups.length > 0
-    ) {
-      setValue('automaticGroups', routingGroups, dirty)
-    }
     setValue('routingMode', value === 'specific' ? 'specific' : 'auto', dirty)
     if (value !== 'specific') setValue('routingStrategy', value, dirty)
   }
@@ -258,7 +244,7 @@ function RoutingGroupPicker(props: {
   options: Option[]
 }) {
   const { t } = useTranslation()
-  const { control } = useFormContext<ApiKeyFormValues>()
+  const { control, getValues, setValue } = useFormContext<ApiKeyFormValues>()
   let label = t('Routing groups')
   let placeholder = t('Select routing groups')
   let hint = t(
@@ -287,8 +273,21 @@ function RoutingGroupPicker(props: {
               selected={field.value}
               onChange={(groups) => {
                 // Clearing an old allowlist to use all groups requires an explicit action.
-                if (props.name !== 'automaticGroups' || groups.length > 0) {
+                if (props.name !== 'automaticGroups') {
                   field.onChange(groups)
+                  return
+                }
+                if (groups.length > 0) {
+                  field.onChange(groups)
+                  const excluded = getValues('excludedGroups')
+                  const nextExcluded = excluded.filter((group) =>
+                    groups.includes(group)
+                  )
+                  if (nextExcluded.length !== excluded.length) {
+                    setValue('excludedGroups', nextExcluded, {
+                      shouldDirty: true,
+                    })
+                  }
                 }
               }}
               placeholder={placeholder}

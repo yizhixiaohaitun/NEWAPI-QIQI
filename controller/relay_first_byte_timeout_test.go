@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -32,6 +33,7 @@ func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
 	oldTimeout, oldIdle := constant.FirstByteTimeout, constant.StreamingTimeout
 	oldRatios, oldPrices := ratio_setting.GroupRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	oldQiqi := *operation_setting.GetQiqiSetting()
+	oldAutoChatToResponses := model_setting.GetGlobalSettings().AutoChatToResponsesEnabled
 	oldPing := operation_setting.GetGeneralSetting().PingIntervalEnabled
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
@@ -40,6 +42,7 @@ func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
 		common.RetryTimes, constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled = oldRetry, oldCount, oldLog, oldError
 		constant.FirstByteTimeout, constant.StreamingTimeout = oldTimeout, oldIdle
 		*operation_setting.GetQiqiSetting() = oldQiqi
+		model_setting.GetGlobalSettings().AutoChatToResponsesEnabled = oldAutoChatToResponses
 		operation_setting.GetGeneralSetting().PingIntervalEnabled = oldPing
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
@@ -51,6 +54,8 @@ func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
 	common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled = false, false, false
 	common.RetryTimes, constant.CountToken, common.LogConsumeEnabled, constant.ErrorLogEnabled = 0, false, true, false
 	constant.FirstByteTimeout, constant.StreamingTimeout = 1, 30
+	// The chat fixture below emits Chat Completions, not Responses frames.
+	model_setting.GetGlobalSettings().AutoChatToResponsesEnabled = false
 	operation_setting.GetQiqiSetting().ResponsesStreamErrorRetryEnabled = true
 	operation_setting.GetQiqiSetting().ResponsesStreamErrorRetryTimes = 2
 	operation_setting.GetGeneralSetting().PingIntervalEnabled = false
@@ -60,11 +65,17 @@ func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
 	require.NoError(t, db.Create(&model.Token{Id: 892, UserId: 891, Key: "first-byte-local", RemainQuota: 1000000, Status: common.TokenStatusEnabled}).Error)
 	var callsA, callsB atomic.Int32
 	var scenario atomic.Int32
+	disabledAttemptStarted := make(chan struct{}, 1)
 	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callsA.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		switch scenario.Load() {
-		case 1, 4, 5:
+		case 5:
+			select {
+			case disabledAttemptStarted <- struct{}{}:
+			default:
+			}
+		case 1, 4:
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.(http.Flusher).Flush()
 		case 7:
@@ -156,12 +167,19 @@ func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
 			if tc.mode == 5 {
 				constant.FirstByteTimeout = 0
 			}
-			deadline := 5 * time.Second
-			if tc.mode == 5 {
-				deadline = 200 * time.Millisecond
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), deadline)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			if tc.mode == 5 {
+				// Cancel after the primary receives the request, not while it
+				// may still be en route on a loaded test runner.
+				go func() {
+					select {
+					case <-disabledAttemptStarted:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
 			path, payload := "/v1/chat/completions", `{"model":"first-byte-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 			if tc.mode == 4 {
 				path, payload = "/v1/responses", `{"model":"first-byte-model","stream":true,"input":"hi"}`

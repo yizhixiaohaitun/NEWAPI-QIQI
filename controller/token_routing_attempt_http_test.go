@@ -38,7 +38,10 @@ var tokenRoutingAttemptModelID atomic.Uint64
 
 func setupTokenRoutingAttemptHTTP(t *testing.T, modelPrefix, strategy string) (*gorm.DB, string) {
 	t.Helper()
+	oldTranslate := common.TranslateMessage
 	require.NoError(t, i18n.Init())
+	common.TranslateMessage = i18n.T
+	t.Cleanup(func() { common.TranslateMessage = oldTranslate })
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldCache, oldRedis, oldBatch := common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled

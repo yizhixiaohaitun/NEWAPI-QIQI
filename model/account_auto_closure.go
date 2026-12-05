@@ -35,29 +35,25 @@ func updateUserBalance(tx *gorm.DB, userID int, balance any, other map[string]an
 
 	result := &gorm.DB{}
 	err := tx.Transaction(func(inner *gorm.DB) error {
-		var user User
-		if err := lockForUpdate(inner).First(&user, "id = ?", userID).Error; err != nil {
-			return err
+		// Write first to lock the current row. In SQLite, reading before the
+		// write can leave the transaction unable to upgrade its snapshot if
+		// a concurrent reservation has just committed.
+		result = inner.Model(&User{}).Where("id = ?", userID).Updates(updates)
+		if result.Error != nil {
+			return result.Error
 		}
-		write := inner.Model(&User{}).Where("id = ?", userID).Updates(updates)
-		result = write
-		if write.Error != nil {
-			return write.Error
+		var user User
+		if err := inner.Select("quota", "account_review_tracked", "account_qualified_at", "created_at").
+			Take(&user, userID).Error; err != nil {
+			return err
 		}
 
 		now := inner.NowFunc().Unix()
 		if user.AccountReviewTracked && user.AccountQualifiedAt == 0 &&
-			user.CreatedAt > now-int64(accountReviewWindow/time.Second) && user.CreatedAt <= now {
-			var current User
-			if err := inner.Select("quota").First(&current, "id = ?", userID).Error; err != nil {
-				return err
-			}
-			if float64(current.Quota) > common.QuotaPerUnit {
-				if err := inner.Model(&User{}).Where("id = ? AND account_qualified_at = 0", userID).
-					Update("account_qualified_at", now).Error; err != nil {
-					return err
-				}
-			}
+			user.CreatedAt > now-int64(accountReviewWindow/time.Second) && user.CreatedAt <= now &&
+			float64(user.Quota) > common.QuotaPerUnit {
+			return inner.Model(&User{}).Where("id = ? AND account_qualified_at = 0", userID).
+				Update("account_qualified_at", now).Error
 		}
 		return nil
 	})
@@ -68,15 +64,6 @@ func updateUserBalance(tx *gorm.DB, userID int, balance any, other map[string]an
 		return result
 	}
 	return result
-}
-
-func isAccountReviewTracked(userID int) bool {
-	var count int64
-	if err := DB.Model(&User{}).Where("id = ? AND account_review_tracked = ?", userID, true).Count(&count).Error; err != nil {
-		common.SysLog("failed to check account review state: " + err.Error())
-		return true
-	}
-	return count > 0
 }
 
 // GetActiveUserStatus does not consult Redis or a session's old status. A
