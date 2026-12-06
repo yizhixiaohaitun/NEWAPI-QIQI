@@ -683,7 +683,8 @@ export function ApiKeysMutateDrawer({
                               <Input
                                 {...field}
                                 type='number'
-                                step={tokensOnly ? 1 : 0.01}
+                                min={0}
+                                step={tokensOnly ? 1 : 'any'}
                                 placeholder={quotaPlaceholder}
                                 onChange={(e) =>
                                   field.onChange(
