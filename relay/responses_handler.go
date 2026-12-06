@@ -57,6 +57,11 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			PromptCacheOptions:   req.PromptCacheOptions,
 			PromptCacheRetention: req.PromptCacheRetention,
 		}
+		// Compatible endpoints can share Responses conversations with compact.
+		// Keep ordinary callers' existing compact field allowlist unchanged.
+		if service.GetTokenRouting(c) != nil {
+			responsesReq.Conversation = req.Conversation
+		}
 	default:
 		return types.NewErrorWithStatusCode(
 			fmt.Errorf("invalid request type, expected dto.OpenAIResponsesRequest or dto.OpenAIResponsesCompactionRequest, got %T", info.Request),

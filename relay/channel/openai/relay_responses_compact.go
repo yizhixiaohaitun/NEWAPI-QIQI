@@ -29,6 +29,7 @@ func OaiResponsesCompactionHandler(c *gin.Context, info *relaycommon.RelayInfo, 
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 	recordResponsesStateChannelAffinity(c, info, service.CollectResponsesCompactionAffinityAliases(&compactResp))
+	recordTrustedResponsesStateChannelAffinity(c, info, service.CollectTrustedResponsesCompactionAffinityAliases(c, &compactResp))
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 

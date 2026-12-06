@@ -29,6 +29,7 @@ const (
 	ginKeyResponsesStateUnresolved  = "responses_state_affinity_unresolved"
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
+	responsesStateAffinityCacheNamespace    = "new-api:responses_state_affinity:v2"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
 
 	channelAffinityKeySourceResponsesState = "responses_state"
@@ -37,6 +38,8 @@ const (
 var (
 	channelAffinityCacheOnce sync.Once
 	channelAffinityCache     *cachex.HybridCache[int]
+	responsesStateCacheOnce  sync.Once
+	responsesStateCache      *cachex.HybridCache[int]
 
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
@@ -84,32 +87,45 @@ type ChannelAffinityCacheStats struct {
 
 func getChannelAffinityCache() *cachex.HybridCache[int] {
 	channelAffinityCacheOnce.Do(func() {
-		setting := operation_setting.GetChannelAffinitySetting()
-		capacity := setting.MaxEntries
-		if capacity <= 0 {
-			capacity = 100_000
-		}
-		defaultTTLSeconds := setting.DefaultTTLSeconds
-		if defaultTTLSeconds <= 0 {
-			defaultTTLSeconds = 3600
-		}
-
-		channelAffinityCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
-			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
-			Redis:     common.RDB,
-			RedisEnabled: func() bool {
-				return common.RedisEnabled && common.RDB != nil
-			},
-			RedisCodec: cachex.IntCodec{},
-			Memory: func() *hot.HotCache[string, int] {
-				return hot.NewHotCache[string, int](hot.LRU, capacity).
-					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
-					WithJanitor().
-					Build()
-			},
-		})
+		channelAffinityCache = newChannelAffinityCache(channelAffinityCacheNamespace)
 	})
 	return channelAffinityCache
+}
+
+// State aliases observed in upstream responses are proof of origin. The old
+// namespace cannot distinguish those aliases from caller-supplied soft keys.
+func getResponsesStateAffinityCache() *cachex.HybridCache[int] {
+	responsesStateCacheOnce.Do(func() {
+		responsesStateCache = newChannelAffinityCache(responsesStateAffinityCacheNamespace)
+	})
+	return responsesStateCache
+}
+
+func newChannelAffinityCache(namespace string) *cachex.HybridCache[int] {
+	setting := operation_setting.GetChannelAffinitySetting()
+	capacity := setting.MaxEntries
+	if capacity <= 0 {
+		capacity = 100_000
+	}
+	defaultTTLSeconds := setting.DefaultTTLSeconds
+	if defaultTTLSeconds <= 0 {
+		defaultTTLSeconds = 3600
+	}
+
+	return cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		Namespace: cachex.Namespace(namespace),
+		Redis:     common.RDB,
+		RedisEnabled: func() bool {
+			return common.RedisEnabled && common.RDB != nil
+		},
+		RedisCodec: cachex.IntCodec{},
+		Memory: func() *hot.HotCache[string, int] {
+			return hot.NewHotCache[string, int](hot.LRU, capacity).
+				WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
+				WithJanitor().
+				Build()
+		},
+	})
 }
 
 func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
@@ -145,20 +161,13 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 		byRuleName[name] = 0
 	}
 
-	keys, err := cache.Keys()
-	if err != nil {
-		common.SysError(fmt.Sprintf("channel affinity cache list keys failed: err=%v", err))
-		keys = nil
-	}
+	keys := listChannelAffinityKeys(cache)
+	keys = append(keys, listChannelAffinityKeys(getResponsesStateAffinityCache())...)
 	total := len(keys)
 	unknown := 0
 	for _, k := range keys {
-		prefix := channelAffinityCacheNamespace + ":"
-		if !strings.HasPrefix(k, prefix) {
-			unknown++
-			continue
-		}
-		rest := strings.TrimPrefix(k, prefix)
+		rest := strings.TrimPrefix(k, channelAffinityCacheNamespace+":")
+		rest = strings.TrimPrefix(rest, responsesStateAffinityCacheNamespace+":")
 		parts := strings.Split(rest, ":")
 		if len(parts) < 2 {
 			unknown++
@@ -199,19 +208,27 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 	}
 }
 
-func ClearChannelAffinityCacheAll() int {
-	cache := getChannelAffinityCache()
+func listChannelAffinityKeys(cache *cachex.HybridCache[int]) []string {
 	keys, err := cache.Keys()
 	if err != nil {
 		common.SysError(fmt.Sprintf("channel affinity cache list keys failed: err=%v", err))
-		keys = nil
+		return nil
 	}
-	if len(keys) > 0 {
-		if _, err := cache.DeleteMany(keys); err != nil {
-			common.SysError(fmt.Sprintf("channel affinity cache delete many failed: err=%v", err))
+	return keys
+}
+
+func ClearChannelAffinityCacheAll() int {
+	total := 0
+	for _, cache := range []*cachex.HybridCache[int]{getChannelAffinityCache(), getResponsesStateAffinityCache()} {
+		keys := listChannelAffinityKeys(cache)
+		if len(keys) > 0 {
+			if _, err := cache.DeleteMany(keys); err != nil {
+				common.SysError(fmt.Sprintf("channel affinity cache delete many failed: err=%v", err))
+			}
 		}
+		total += len(keys)
 	}
-	return len(keys)
+	return total
 }
 
 func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
@@ -241,12 +258,12 @@ func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 		return 0, fmt.Errorf("该规则未启用 include_rule_name，无法按规则清空缓存")
 	}
 
-	cache := getChannelAffinityCache()
-	deleted, err := cache.DeleteByPrefix(ruleName)
+	deleted, err := getChannelAffinityCache().DeleteByPrefix(ruleName)
 	if err != nil {
 		return 0, err
 	}
-	return deleted, nil
+	stateDeleted, err := getResponsesStateAffinityCache().DeleteByPrefix(ruleName)
+	return deleted + stateDeleted, err
 }
 
 func matchAnyRegexCached(patterns []string, s string) bool {
@@ -666,6 +683,12 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		userAgent = c.Request.UserAgent()
 	}
 
+	if GetTokenRouting(c) != nil {
+		if !operation_setting.IsAzureResponsesResourceAffinityEnabled() {
+			return 0, false
+		}
+		return preferredTokenResponsesStateChannel(c, setting, modelName, usingGroup, path, userAgent)
+	}
 	for _, rule := range setting.Rules {
 		if !matchAnyRegexCached(rule.ModelRegex, modelName) {
 			continue
@@ -789,9 +812,6 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 
 func channelAffinityLookupGroups(c *gin.Context, usingGroup string, sourceType string) []string {
 	groups := []string{usingGroup}
-	if route := GetTokenRouting(c); route != nil && strings.EqualFold(strings.TrimSpace(sourceType), channelAffinityKeySourceResponsesState) {
-		return append(groups, ResolveTokenRoutingGroups(common.GetContextKeyString(c, constant.ContextKeyUserGroup), route)...)
-	}
 	if !operation_setting.IsAzureResponsesResourceAffinityEnabled() ||
 		!strings.EqualFold(strings.TrimSpace(sourceType), channelAffinityKeySourceResponsesState) ||
 		!strings.EqualFold(strings.TrimSpace(usingGroup), "auto") || c == nil {
@@ -862,6 +882,9 @@ func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 		return false
 	}
 
+	if GetTokenRouting(c) != nil || strings.HasPrefix(cacheKey, responsesStateAffinityCacheNamespace+":") {
+		return false
+	}
 	cache := getChannelAffinityCache()
 	deleted, err := cache.DeleteMany([]string{cacheKey})
 	if err != nil {
@@ -923,7 +946,7 @@ func AppendChannelAffinityAdminInfo(c *gin.Context, adminInfo map[string]interfa
 }
 
 func RecordChannelAffinity(c *gin.Context, channelID int) {
-	if channelID <= 0 {
+	if channelID <= 0 || GetTokenRouting(c) != nil {
 		return
 	}
 	setting := operation_setting.GetChannelAffinitySetting()
@@ -952,7 +975,7 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 }
 
 func RecordResponsesStateChannelAffinity(c *gin.Context, channelID int, modelName string, usingGroup string, values []string) {
-	if channelID <= 0 {
+	if channelID <= 0 || GetTokenRouting(c) != nil {
 		return
 	}
 	setting := operation_setting.GetChannelAffinitySetting()

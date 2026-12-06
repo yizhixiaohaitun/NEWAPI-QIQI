@@ -44,6 +44,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		c.Set("image_generation_call_size", responsesResponse.GetSize())
 	}
 	recordResponsesStateChannelAffinity(c, info, service.CollectOpenAIResponsesAffinityAliases(&responsesResponse))
+	if service.IsCompletedResponsesState(&responsesResponse) {
+		recordTrustedResponsesStateChannelAffinity(c, info, service.CollectTrustedOpenAIResponsesAffinityAliases(&responsesResponse))
+	}
 
 	// compute usage before writing so the public response can use the same
 	// deduction semantics while settlement retains this original value.
@@ -88,7 +91,8 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		retryWriter = newUpstreamStreamRetryWriter(delivery)
 		c.Writer = retryWriter
 	}
-	var affinityAliases []string
+	var affinityAliases, stateAliases []string
+	stateCompleted := false
 	addAffinityAliases := func(values ...string) {
 		affinityAliases = append(affinityAliases, values...)
 	}
@@ -172,6 +176,21 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		addResponseAffinityAliases(streamResponse.Response)
+		if err == nil {
+			switch streamResponse.Type {
+			case "response.created", "response.in_progress":
+				stateAliases = append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...)
+			case "response.completed", "response.incomplete":
+				stateCompleted = service.IsCompletedResponsesState(streamResponse.Response)
+				if stateCompleted {
+					stateAliases = append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...)
+				}
+			case dto.ResponsesOutputTypeItemDone:
+				if streamResponse.Item != nil {
+					stateAliases = append(stateAliases, streamResponse.Item.ID)
+				}
+			}
+		}
 		if streamResponse.Item != nil {
 			addAffinityAliases(streamResponse.Item.ID)
 		}
@@ -220,6 +239,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, streamErr
 	}
 	recordResponsesStateChannelAffinity(c, info, affinityAliases)
+	if stateCompleted && len(info.StreamStatus.UpstreamErrors()) == 0 {
+		recordTrustedResponsesStateChannelAffinity(c, info, stateAliases)
+	}
 
 	if usage.CompletionTokens == 0 {
 		// 计算输出文本的 token 数量
@@ -489,4 +511,11 @@ func recordResponsesStateChannelAffinity(c *gin.Context, info *relaycommon.Relay
 		return
 	}
 	service.RecordResponsesStateChannelAffinity(c, info.ChannelId, info.OriginModelName, info.UsingGroup, aliases)
+}
+
+func recordTrustedResponsesStateChannelAffinity(c *gin.Context, info *relaycommon.RelayInfo, aliases []string) {
+	if info == nil || info.ChannelMeta == nil {
+		return
+	}
+	service.RecordTrustedResponsesStateChannelAffinity(c, info.ChannelId, info.OriginModelName, aliases)
 }
