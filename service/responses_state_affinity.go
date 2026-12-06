@@ -166,7 +166,10 @@ func RecordTrustedResponsesStateChannelAffinity(c *gin.Context, channelID int, m
 			if rule.ValueRegex != "" && !matchAnyRegexCached([]string{rule.ValueRegex}, alias) {
 				continue
 			}
-			if _, err := cache.SetIfAbsentOrSameWithTTL(responsesStateAffinityKey(rule, userID, logicalModel, alias), channelID, ttl); err != nil {
+			// A non-positive entry is unresolved, never a usable channel. Keep
+			// that marker until expiry rather than guessing from the first writer.
+			const conflictedOrigin = -1
+			if err := cache.RecordUniqueWithTTL(responsesStateAffinityKey(rule, userID, logicalModel, alias), channelID, conflictedOrigin, ttl); err != nil {
 				common.SysError(fmt.Sprintf("responses origin write failed: %v", err))
 				return
 			}

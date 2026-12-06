@@ -168,26 +168,34 @@ func GetTokenUsage(c *gin.Context) {
 	})
 }
 
+type tokenQuotaEdit struct {
+	RemainQuota            *int  `json:"remain_quota"`
+	UnlimitedQuota         *bool `json:"unlimited_quota"`
+	ExpectedRemainQuota    *int  `json:"expected_remain_quota"`
+	ExpectedUnlimitedQuota *bool `json:"expected_unlimited_quota"`
+}
+
 type tokenMutationRequest struct {
 	model.Token
-	UpstreamTimeout  *int    `json:"upstream_timeout"`
-	FirstByteTimeout *int    `json:"first_byte_timeout"`
-	FirstBytePresent bool    `json:"-"`
-	Routing          *string `json:"routing"`
+	UpstreamTimeout  *int            `json:"upstream_timeout"`
+	FirstByteTimeout *int            `json:"first_byte_timeout"`
+	FirstBytePresent bool            `json:"-"`
+	Routing          *string         `json:"routing"`
+	QuotaUpdate      *tokenQuotaEdit `json:"quota_update"`
+	fields           map[string]json.RawMessage
 }
 
 func (r *tokenMutationRequest) UnmarshalJSON(data []byte) error {
 	type alias tokenMutationRequest
 	var decoded alias
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	if err := common.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
 	*r = tokenMutationRequest(decoded)
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	if err := common.Unmarshal(data, &r.fields); err != nil {
 		return err
 	}
-	_, r.FirstBytePresent = fields["first_byte_timeout"]
+	_, r.FirstBytePresent = r.fields["first_byte_timeout"]
 	return nil
 }
 
@@ -431,72 +439,110 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
-	if !token.UnlimitedQuota {
-		if token.RemainQuota < 0 {
-			common.ApiErrorI18n(c, i18n.MsgTokenQuotaNegative)
-			return
-		}
-		maxQuotaValue := int((1000000000 * common.QuotaPerUnit))
-		if token.RemainQuota > maxQuotaValue {
-			common.ApiErrorI18n(c, i18n.MsgTokenQuotaExceedMax, map[string]any{"Max": maxQuotaValue})
-			return
-		}
-	}
 	cleanToken, err := model.GetTokenByIds(token.Id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if token.Status == common.TokenStatusEnabled {
-		if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
-			common.ApiErrorI18n(c, i18n.MsgTokenExpiredCannotEnable)
-			return
-		}
-		if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
-			common.ApiErrorI18n(c, i18n.MsgTokenExhaustedCannotEable)
-			return
-		}
-	}
 	if statusOnly != "" {
+		if token.Status == common.TokenStatusEnabled {
+			if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
+				common.ApiErrorI18n(c, i18n.MsgTokenExpiredCannotEnable)
+				return
+			}
+			if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
+				common.ApiErrorI18n(c, i18n.MsgTokenExhaustedCannotEable)
+				return
+			}
+		}
 		cleanToken.Status = token.Status
+		err = cleanToken.UpdateStatus()
 	} else {
-		// If you add more fields, please also update token.Update()
-		cleanToken.Name = token.Name
-		cleanToken.ExpiredTime = token.ExpiredTime
-		cleanToken.RemainQuota = token.RemainQuota
-		cleanToken.UnlimitedQuota = token.UnlimitedQuota
-		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
-		cleanToken.ModelLimits = token.ModelLimits
-		cleanToken.AllowIps = token.AllowIps
-		cleanToken.Group = token.Group
-		cleanToken.CrossGroupRetry = token.CrossGroupRetry
+		fields := make(map[string]any)
+		for key, value := range map[string]any{
+			"name": token.Name, "expired_time": token.ExpiredTime,
+			"model_limits_enabled": token.ModelLimitsEnabled, "model_limits": token.ModelLimits,
+			"allow_ips": token.AllowIps, "group": token.Group, "cross_group_retry": token.CrossGroupRetry,
+		} {
+			if _, supplied := request.fields[key]; supplied {
+				fields[key] = value
+			}
+		}
 		if request.Routing != nil {
-			cleanToken.Routing, err = normalizeTokenRouting(*request.Routing, userId)
+			routing, err := normalizeTokenRouting(*request.Routing, userId)
 			if err != nil {
 				common.ApiError(c, err)
 				return
 			}
+			fields["routing"] = routing
 		}
 		if token.RequestCompatibilityEnabled != nil {
-			cleanToken.RequestCompatibilityEnabled = token.RequestCompatibilityEnabled
+			fields["request_compatibility_enabled"] = *token.RequestCompatibilityEnabled
 		}
 		if request.UpstreamTimeout != nil {
-			cleanToken.UpstreamTimeout = token.UpstreamTimeout
+			fields["upstream_timeout"] = token.UpstreamTimeout
 		}
 		if request.FirstBytePresent {
-			cleanToken.FirstByteTimeout = request.FirstByteTimeout
+			fields["first_byte_timeout"] = request.FirstByteTimeout
 		}
 		if token.NonStreamUpstreamTimeout != nil {
-			cleanToken.NonStreamUpstreamTimeout = token.NonStreamUpstreamTimeout
+			fields["non_stream_upstream_timeout"] = *token.NonStreamUpstreamTimeout
 		}
-		// If the dedicated field is omitted, preserve the stored value. A legacy
-		// NULL row continues to inherit UpstreamTimeout at request time; an
-		// already-independent value must not be overwritten by old clients.
-	}
-	if statusOnly != "" {
-		err = cleanToken.UpdateStatus()
-	} else {
-		err = cleanToken.Update()
+		var expected *model.TokenQuotaSnapshot
+		var remain *int
+		var unlimited *bool
+		if edit := request.QuotaUpdate; edit != nil {
+			if edit.ExpectedRemainQuota == nil || edit.ExpectedUnlimitedQuota == nil || (edit.RemainQuota == nil && edit.UnlimitedQuota == nil) {
+				common.ApiErrorMsg(c, "修改 API Key 额度时，请提供修改前的额度和额度模式")
+				return
+			}
+			expected = &model.TokenQuotaSnapshot{RemainQuota: *edit.ExpectedRemainQuota, UnlimitedQuota: *edit.ExpectedUnlimitedQuota}
+			remain, unlimited = edit.RemainQuota, edit.UnlimitedQuota
+			if unlimited != nil && !*unlimited && expected.UnlimitedQuota && remain == nil {
+				common.ApiErrorMsg(c, "切换到有限额度时，请填写剩余额度")
+				return
+			}
+		} else if _, includesRouting := request.fields["routing"]; !includesRouting && len(fields) == 0 {
+			// An old full editor always echoed its quota snapshot, even if
+			// the user only touched another setting. Only quota-only legacy
+			// calls can use these fields without an explicit snapshot.
+			if raw, supplied := request.fields["remain_quota"]; supplied && string(raw) != "null" {
+				remain = &token.RemainQuota
+			}
+			if raw, supplied := request.fields["unlimited_quota"]; supplied && string(raw) != "null" {
+				unlimited = &token.UnlimitedQuota
+			}
+		}
+		unlimitedMode := cleanToken.UnlimitedQuota
+		if expected != nil {
+			unlimitedMode = expected.UnlimitedQuota
+		}
+		if unlimited != nil {
+			unlimitedMode = *unlimited
+		}
+		if remain != nil && !unlimitedMode {
+			if *remain < 0 {
+				common.ApiErrorI18n(c, i18n.MsgTokenQuotaNegative)
+				return
+			}
+			maxQuotaValue := int(1000000000 * common.QuotaPerUnit)
+			if *remain > maxQuotaValue {
+				common.ApiErrorI18n(c, i18n.MsgTokenQuotaExceedMax, map[string]any{"Max": maxQuotaValue})
+				return
+			}
+		}
+		if remain != nil && (expected == nil || *remain != expected.RemainQuota) {
+			fields["remain_quota"] = *remain
+		}
+		if unlimited != nil && (expected == nil || *unlimited != expected.UnlimitedQuota) {
+			fields["unlimited_quota"] = *unlimited
+		}
+		if _, writesRemain := fields["remain_quota"]; !writesRemain {
+			if _, writesMode := fields["unlimited_quota"]; !writesMode {
+				expected = nil
+			}
+		}
+		err = cleanToken.UpdateSettings(fields, expected)
 	}
 	if err != nil {
 		common.ApiError(c, err)

@@ -44,6 +44,7 @@ import {
   normalizeRoutingProviderGroups,
   transformApiKeyToFormDefaults,
   transformFormDataToPayload,
+  transformFormDataToUpdatePayload,
   type ApiKeyFormValues,
 } from './api-key-form'
 
@@ -86,6 +87,51 @@ function wireRouting(form: Parameters<typeof transformFormDataToPayload>[0]) {
 }
 
 describe('API key routing form', () => {
+  test('saving routing or ordinary settings does not carry quota fields', () => {
+    for (const unlimited of [false, true]) {
+      const snapshot = apiKeySchema.parse({
+        ...token,
+        remain_quota: 100007,
+        unlimited_quota: unlimited,
+      })
+      const form = transformApiKeyToFormDefaults(snapshot)
+      for (const routingEnabled of [false, true]) {
+        const update = transformFormDataToUpdatePayload(
+          { ...form, routingEnabled, routingStrategy: 'price' },
+          snapshot
+        )
+        assert.equal(update.id, snapshot.id)
+        assert.equal(Boolean(update.routing), routingEnabled)
+        assert.equal('remain_quota' in update, false)
+        assert.equal('unlimited_quota' in update, false)
+        assert.equal('quota_update' in update, false)
+      }
+    }
+  })
+
+  test('intentional quota changes carry the raw snapshot and only changed fields', () => {
+    const snapshot = apiKeySchema.parse({ ...token, remain_quota: 100007, unlimited_quota: false })
+    const form = transformApiKeyToFormDefaults(snapshot)
+    const next = { ...form, remain_quota_dollars: 2 }
+    assert.deepEqual(transformFormDataToUpdatePayload(next, snapshot).quota_update, {
+      expected_remain_quota: 100007,
+      expected_unlimited_quota: false,
+      remain_quota: transformFormDataToPayload(next).remain_quota,
+    })
+    assert.deepEqual(transformFormDataToUpdatePayload({ ...form, unlimited_quota: true }, snapshot).quota_update, {
+      expected_remain_quota: 100007,
+      expected_unlimited_quota: false,
+      unlimited_quota: true,
+    })
+    const unlimited = { ...snapshot, unlimited_quota: true }
+    assert.deepEqual(transformFormDataToUpdatePayload({ ...form, remain_quota_dollars: 0 }, unlimited).quota_update, {
+      expected_remain_quota: 100007,
+      expected_unlimited_quota: true,
+      remain_quota: 0,
+      unlimited_quota: false,
+    })
+  })
+
   test('legacy tokens and create defaults keep single/automatic grouping', () => {
     const legacy = transformApiKeyToFormDefaults(
       apiKeySchema.parse({ ...token, group: 'economy' })

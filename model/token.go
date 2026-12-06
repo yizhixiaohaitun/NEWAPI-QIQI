@@ -348,16 +348,47 @@ func (token *Token) InsertWithExplicitUnlimitedTimeout() error {
 	})
 }
 
-// Update Make sure your token's fields is completed, because this will update non-zero values
-func (token *Token) Update() error {
+type TokenQuotaSnapshot struct {
+	RemainQuota    int
+	UnlimitedQuota bool
+}
+
+var ErrTokenQuotaChanged = errors.New("API Key 额度已变动，请重新打开编辑页确认最新额度后再保存")
+
+// UpdateSettings persists only the settings the caller supplied. If a quota
+// edit has a snapshot, its comparison and all field writes are one SQL update.
+// A competing debit or refund cannot be overwritten by a stale edit.
+func (token *Token) UpdateSettings(fields map[string]any, expected *TokenQuotaSnapshot) error {
+	if len(fields) == 0 {
+		return nil
+	}
 	tokenCacheMu.Lock()
 	defer tokenCacheMu.Unlock()
-	if err := DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "upstream_timeout",
-		"first_byte_timeout", "non_stream_upstream_timeout", "request_compatibility_enabled", "routing").Updates(token).Error; err != nil {
+	scope := func() *gorm.DB {
+		return DB.Model(&Token{}).Where("id = ? AND user_id = ?", token.Id, token.UserId)
+	}
+	write := scope()
+	if expected != nil {
+		write = write.Where("COALESCE(remain_quota, 0) = ? AND COALESCE(unlimited_quota, ?) = ?", expected.RemainQuota, false, expected.UnlimitedQuota)
+	}
+	result := write.Updates(fields)
+	if result.Error != nil {
+		return result.Error
+	}
+	// A guarded write always changes the quota or the mode. For unguarded
+	// settings, MySQL can report zero affected rows for an unchanged save.
+	if expected != nil && result.RowsAffected == 0 {
+		return ErrTokenQuotaChanged
+	}
+	var stored Token
+	if err := scope().First(&stored).Error; err != nil {
+		if common.RedisEnabled {
+			_ = cacheDeleteToken(token.Key)
+		}
 		return err
 	}
-	return refreshTokenCacheAfterUpdate(*token)
+	*token = stored
+	return refreshTokenCacheAfterUpdate(stored)
 }
 
 // UpdateStatus never republishes settings from the controller's earlier read.
@@ -433,9 +464,7 @@ func DisableModelLimits(tokenId int) error {
 	if err != nil {
 		return err
 	}
-	token.ModelLimitsEnabled = false
-	token.ModelLimits = ""
-	return token.Update()
+	return token.UpdateSettings(map[string]any{"model_limits_enabled": false, "model_limits": ""}, nil)
 }
 
 func DeleteTokenById(id int, userId int) (err error) {

@@ -29,7 +29,7 @@ const (
 	ginKeyResponsesStateUnresolved  = "responses_state_affinity_unresolved"
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
-	responsesStateAffinityCacheNamespace    = "new-api:responses_state_affinity:v2"
+	responsesStateAffinityCacheNamespace    = "new-api:responses_state_affinity:v3"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
 
 	channelAffinityKeySourceResponsesState = "responses_state"

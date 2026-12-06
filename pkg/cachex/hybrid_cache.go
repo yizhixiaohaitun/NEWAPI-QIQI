@@ -131,32 +131,39 @@ func (c *HybridCache[V]) SetWithTTL(key string, v V, ttl time.Duration) error {
 	return nil
 }
 
-var setIfAbsentOrSame = redis.NewScript(`
+var recordUnique = redis.NewScript(`
 local current = redis.call('GET', KEYS[1])
-if current and current ~= ARGV[1] then return 0 end
-redis.call('PSETEX', KEYS[1], ARGV[2], ARGV[1])
-return 1
+local value = ARGV[1]
+if current and current ~= value then value = ARGV[2] end
+return redis.call('SET', KEYS[1], value, 'PX', ARGV[3])
 `)
 
-// SetIfAbsentOrSameWithTTL remembers the first value for a key while it is live.
-// Only the owner can renew its TTL. The codec defines equality on both backends.
-func (c *HybridCache[V]) SetIfAbsentOrSameWithTTL(key string, v V, ttl time.Duration) (bool, error) {
+// RecordUniqueWithTTL remembers an observed value, or a distinct conflict
+// marker once different values are observed. Each observation renews the TTL;
+// no observation can turn a live conflict marker back into a value.
+func (c *HybridCache[V]) RecordUniqueWithTTL(key string, v, conflict V, ttl time.Duration) error {
 	full := c.ns.FullKey(key)
 	if full == "" {
-		return false, nil
+		return nil
 	}
 	if c.redisCodec == nil || ttl.Milliseconds() <= 0 {
-		return false, errors.New("conditional cache write requires a codec and positive TTL in milliseconds")
+		return errors.New("unique cache write requires a codec and positive TTL in milliseconds")
 	}
 	value, err := c.redisCodec.Encode(v)
 	if err != nil {
-		return false, err
+		return err
+	}
+	marker, err := c.redisCodec.Encode(conflict)
+	if err != nil {
+		return err
+	}
+	if value == marker {
+		return errors.New("unique cache value must differ from its conflict marker")
 	}
 	if c.redisOn() {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultRedisOpTimeout)
 		defer cancel()
-		n, err := setIfAbsentOrSame.Run(ctx, c.redis, []string{full}, value, ttl.Milliseconds()).Int64()
-		return n == 1, err
+		return recordUnique.Run(ctx, c.redis, []string{full}, value, marker, ttl.Milliseconds()).Err()
 	}
 
 	c.memMu.Lock()
@@ -164,16 +171,19 @@ func (c *HybridCache[V]) SetIfAbsentOrSameWithTTL(key string, v V, ttl time.Dura
 	cache := c.memCache()
 	current, found, err := cache.Get(full)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if found {
 		encoded, err := c.redisCodec.Encode(current)
-		if err != nil || encoded != value {
-			return false, err
+		if err != nil {
+			return err
+		}
+		if encoded != value {
+			v = conflict
 		}
 	}
 	cache.SetWithTTL(full, v, ttl)
-	return true, nil
+	return nil
 }
 
 // Keys returns keys with valid values. In Redis, it returns all matching keys.

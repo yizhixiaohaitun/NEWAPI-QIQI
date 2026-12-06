@@ -125,6 +125,19 @@ export interface ApiKeyFormData {
   non_stream_upstream_timeout: number
 }
 
+export type ApiKeyUpdateData = Omit<
+  ApiKeyFormData,
+  'remain_quota' | 'unlimited_quota'
+> & {
+  id: number
+  quota_update?: {
+    expected_remain_quota: number
+    expected_unlimited_quota: boolean
+    remain_quota?: number
+    unlimited_quota?: boolean
+  }
+}
+
 // ============================================================================
 // Dialog Types
 // ============================================================================

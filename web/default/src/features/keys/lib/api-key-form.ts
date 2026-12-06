@@ -29,6 +29,7 @@ import {
   type ApiKey,
   type ApiKeyFormData,
   type ApiKeyRouting,
+  type ApiKeyUpdateData,
 } from '../types'
 
 // ============================================================================
@@ -352,6 +353,36 @@ export function transformFormDataToPayload(
     upstream_timeout: data.upstream_timeout,
     first_byte_timeout: data.first_byte_timeout ?? null,
     non_stream_upstream_timeout: data.non_stream_upstream_timeout,
+  }
+}
+
+// A settings save is not a quota edit. Compare to the displayed amount to
+// avoid manufacturing edits via currency rounding; send the raw SQL units
+// only as the snapshot for an intentional edit.
+export function transformFormDataToUpdatePayload(
+  data: ApiKeyFormValues,
+  snapshot: ApiKey
+): ApiKeyUpdateData {
+  const { remain_quota, unlimited_quota, ...settings } =
+    transformFormDataToPayload(data)
+  const modeChanged = unlimited_quota !== snapshot.unlimited_quota
+  const amountChanged =
+    !unlimited_quota &&
+    (modeChanged ||
+      (data.remain_quota_dollars ?? 0) !== quotaUnitsToDollars(snapshot.remain_quota))
+  return {
+    ...settings,
+    id: snapshot.id,
+    ...(modeChanged || amountChanged
+      ? {
+          quota_update: {
+            expected_remain_quota: snapshot.remain_quota,
+            expected_unlimited_quota: snapshot.unlimited_quota,
+            ...(modeChanged && { unlimited_quota }),
+            ...(amountChanged && { remain_quota }),
+          },
+        }
+      : {}),
   }
 }
 

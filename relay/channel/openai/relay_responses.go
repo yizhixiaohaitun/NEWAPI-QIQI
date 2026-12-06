@@ -92,7 +92,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		c.Writer = retryWriter
 	}
 	var affinityAliases, stateAliases []string
-	stateCompleted := false
 	addAffinityAliases := func(values ...string) {
 		affinityAliases = append(affinityAliases, values...)
 	}
@@ -152,6 +151,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 		}
 
+		// A client can resume immediately on a terminal frame, before upstream EOF.
+		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.incomplete") &&
+			service.IsCompletedResponsesState(streamResponse.Response) && len(info.StreamStatus.UpstreamErrors()) == 0 {
+			recordTrustedResponsesStateChannelAffinity(c, info,
+				append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...))
+		}
 		if !moderationFrame && streamResponse.Response != nil && streamResponse.Response.Usage != nil {
 			data = patchResponsesUsageForClient(data, info, streamResponse.Response.Usage, true)
 		}
@@ -180,11 +185,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			switch streamResponse.Type {
 			case "response.created", "response.in_progress":
 				stateAliases = append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...)
-			case "response.completed", "response.incomplete":
-				stateCompleted = service.IsCompletedResponsesState(streamResponse.Response)
-				if stateCompleted {
-					stateAliases = append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...)
-				}
 			case dto.ResponsesOutputTypeItemDone:
 				if streamResponse.Item != nil {
 					stateAliases = append(stateAliases, streamResponse.Item.ID)
@@ -239,9 +239,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, streamErr
 	}
 	recordResponsesStateChannelAffinity(c, info, affinityAliases)
-	if stateCompleted && len(info.StreamStatus.UpstreamErrors()) == 0 {
-		recordTrustedResponsesStateChannelAffinity(c, info, stateAliases)
-	}
 
 	if usage.CompletionTokens == 0 {
 		// 计算输出文本的 token 数量
