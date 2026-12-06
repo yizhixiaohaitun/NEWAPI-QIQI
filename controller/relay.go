@@ -296,6 +296,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 		}
 		outcome := service.AdaptiveRelayOutcome(newAPIError, relayInfo.StreamStatus, requestContextErr, requestUpstreamCtx.Err(), firstByteTimedOut)
+		// A routed key that stops waiting before the site's deadline has not
+		// observed a shared channel failure. Keep the request's timeout and retry behavior.
+		if keyLimit := relayInfo.FirstByteTimeout; customRouting && firstByteTimedOut && keyLimit != nil && *keyLimit > 0 && (constant.FirstByteTimeout <= 0 || *keyLimit < constant.FirstByteTimeout) {
+			outcome = service.AdaptiveRoutingIgnore
+		}
 		if newAPIError != nil && newAPIError.GetErrorCode() == types.ErrorCodeDoRequestFailed && !relayInfo.AdaptiveTransportDispatched {
 			outcome = service.AdaptiveRoutingIgnore
 		}
@@ -467,11 +472,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			autoBanInt = 0
 		}
 		return &model.Channel{
-			Id:          c.GetInt("channel_id"),
-			Type:        c.GetInt("channel_type"),
-			Name:        c.GetString("channel_name"),
-			AutoBan:     &autoBanInt,
-			ChannelInfo: model.ChannelInfo{IsMultiKey: common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)},
+			Id:      c.GetInt("channel_id"),
+			Type:    c.GetInt("channel_type"),
+			Name:    c.GetString("channel_name"),
+			AutoBan: &autoBanInt,
+			// Only routed keys opt into rotating keys on the first serial retry.
+			// A legacy request must still exclude the failed first channel.
+			ChannelInfo: model.ChannelInfo{IsMultiKey: service.GetTokenRouting(c) != nil && common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)},
 		}, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)

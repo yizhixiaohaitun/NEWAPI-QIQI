@@ -37,6 +37,7 @@ type HybridCache[V any] struct {
 	redisCodec   ValueCodec[V]
 	redisEnabled func() bool
 
+	memMu   sync.Mutex
 	memOnce sync.Once
 	memInit func() *hot.HotCache[string, V]
 	mem     *hot.HotCache[string, V]
@@ -124,8 +125,55 @@ func (c *HybridCache[V]) SetWithTTL(key string, v V, ttl time.Duration) error {
 		return c.redis.Set(ctx, full, raw, ttl).Err()
 	}
 
+	c.memMu.Lock()
+	defer c.memMu.Unlock()
 	c.memCache().SetWithTTL(full, v, ttl)
 	return nil
+}
+
+var setIfAbsentOrSame = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current and current ~= ARGV[1] then return 0 end
+redis.call('PSETEX', KEYS[1], ARGV[2], ARGV[1])
+return 1
+`)
+
+// SetIfAbsentOrSameWithTTL remembers the first value for a key while it is live.
+// Only the owner can renew its TTL. The codec defines equality on both backends.
+func (c *HybridCache[V]) SetIfAbsentOrSameWithTTL(key string, v V, ttl time.Duration) (bool, error) {
+	full := c.ns.FullKey(key)
+	if full == "" {
+		return false, nil
+	}
+	if c.redisCodec == nil || ttl.Milliseconds() <= 0 {
+		return false, errors.New("conditional cache write requires a codec and positive TTL in milliseconds")
+	}
+	value, err := c.redisCodec.Encode(v)
+	if err != nil {
+		return false, err
+	}
+	if c.redisOn() {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRedisOpTimeout)
+		defer cancel()
+		n, err := setIfAbsentOrSame.Run(ctx, c.redis, []string{full}, value, ttl.Milliseconds()).Int64()
+		return n == 1, err
+	}
+
+	c.memMu.Lock()
+	defer c.memMu.Unlock()
+	cache := c.memCache()
+	current, found, err := cache.Get(full)
+	if err != nil {
+		return false, err
+	}
+	if found {
+		encoded, err := c.redisCodec.Encode(current)
+		if err != nil || encoded != value {
+			return false, err
+		}
+	}
+	cache.SetWithTTL(full, v, ttl)
+	return true, nil
 }
 
 // Keys returns keys with valid values. In Redis, it returns all matching keys.

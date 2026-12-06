@@ -153,7 +153,19 @@ func waitTokenRoutingAttemptUpstream(ctx context.Context, delay time.Duration) b
 }
 
 func TestTokenRoutingR02HTTPRotatesMultiKey(t *testing.T) {
+	testTokenRoutingMultiKeyFirstFailure(t, true)
+}
+
+func TestTokenRoutingDisabledKeepsLegacyMultiKeyFirstFailure(t *testing.T) {
+	testTokenRoutingMultiKeyFirstFailure(t, false)
+}
+
+func testTokenRoutingMultiKeyFirstFailure(t *testing.T, custom bool) {
+	t.Helper()
 	db, modelName := setupTokenRoutingAttemptHTTP(t, "chat", model.TokenRouteDefault)
+	if !custom {
+		require.NoError(t, db.Model(&model.Token{}).Where("user_id = ?", 1).Updates(map[string]any{"group": tokenRoutingAttemptGroup, "routing": ""}).Error)
+	}
 	keys := make(chan string, 2)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("Authorization")
@@ -177,6 +189,14 @@ func TestTokenRoutingR02HTTPRotatesMultiKey(t *testing.T) {
 	body, err := io.ReadAll(response.Body)
 	require.NoError(t, err)
 	finish()
+	if !custom {
+		// The original serial path excludes the first failed channel, even if
+		// it has more keys. Opting out must restore that behavior.
+		require.Len(t, keys, 1, "disabled routing must not retry another key on the excluded channel: %s", body)
+		assert.Equal(t, "Bearer local-first", <-keys)
+		assert.GreaterOrEqual(t, response.StatusCode, http.StatusBadRequest)
+		return
+	}
 	require.Len(t, keys, 2, "expected a fallback dispatch to the second upstream key: %s", body)
 	assert.Equal(t, []string{"Bearer local-first", "Bearer local-second"}, []string{<-keys, <-keys})
 	assert.Equal(t, http.StatusOK, response.StatusCode, string(body))
@@ -499,6 +519,70 @@ func TestTokenRoutingHTTPPaidChatFallback(t *testing.T) {
 				var key model.Token
 				return walletErr == nil && db.Where("user_id = 1").Take(&key).Error == nil && wallet == tc.wallet*unit-finalDebit && key.RemainQuota == tc.token*unit-finalDebit && key.UsedQuota == finalDebit
 			}, time.Second, 10*time.Millisecond, "charge the winning price only, or release all quota")
+		})
+	}
+}
+
+// A timeout selected by this key is a request policy, not evidence that the
+// channel would have missed the site's deadline for other keys.
+func TestTokenRoutingHTTPFirstByteAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		siteSeconds, keySeconds      int
+		providerRejects, wantPenalty bool
+	}{
+		{"shorter_key_deadline", 30, 1, false, false},
+		{"site_has_no_deadline", 0, 1, false, false},
+		{"site_deadline", 1, 0, false, true},
+		{"real_upstream_503", 30, 1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, modelName := setupTokenRoutingAttemptHTTP(t, "chat-ttfb-"+tc.name, model.TokenRouteStability)
+			operation_setting.GetAdaptiveRoutingSetting().Enabled = true
+			constant.FirstByteTimeout = tc.siteSeconds
+			if tc.keySeconds > 0 {
+				require.NoError(t, db.Model(&model.Token{}).Where("user_id = ?", 1).Update("first_byte_timeout", tc.keySeconds).Error)
+			}
+			var dispatched atomic.Int32
+			stop := make(chan struct{})
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				dispatched.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.providerRejects {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"fixture unavailable"}}`)
+					return
+				}
+				select {
+				case <-r.Context().Done():
+				case <-stop:
+				}
+			}))
+			t.Cleanup(func() { close(stop); up.Close() })
+			const id = 9761
+			addTokenRoutingAttemptChannel(t, db, modelName, model.Channel{Id: id, Type: constant.ChannelTypeOpenAI, Name: "first-byte-fixture", Key: "fixture", BaseURL: &up.URL})
+			for range 5 {
+				model.RecordAdaptiveRoutingOutcome(id, modelName, true)
+				model.RecordTokenRoutingObservation(id, modelName, model.TokenRoutingObservation{Stream: true, Success: true})
+			}
+			request := newTokenRoutingAttemptGateway(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+			resp, finish := request(tokenRoutingAttemptKey, fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":"fixture"}]}`, modelName))
+			_, err := io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			finish()
+			require.Positive(t, dispatched.Load(), "the attempt must have reached the local upstream")
+			require.GreaterOrEqual(t, resp.StatusCode, 400)
+			global := model.AdaptiveRoutingMultiplier(id, modelName)
+			routed, ok := model.TokenRoutingExperience(id, modelName, model.TokenRouteStability, true, time.Now())
+			require.True(t, ok)
+			if tc.wantPenalty {
+				assert.Less(t, global, 1.0)
+				assert.Less(t, routed, 1.0)
+			} else {
+				assert.Equal(t, 1.0, global, "a key's short deadline must not penalize ordinary keys")
+				assert.Equal(t, 1.0, routed, "a key's short deadline must not penalize other routed keys")
+			}
 		})
 	}
 }
