@@ -83,6 +83,7 @@ import {
   type ApiKeyFormValues,
   getApiKeyFormDefaultValues,
   transformFormDataToPayload,
+  transformFormDataToUpdatePayload,
   transformApiKeyToFormDefaults,
 } from '../lib'
 import type { ApiKey } from '../types'
@@ -114,10 +115,10 @@ export function ApiKeysMutateDrawer({
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [activeTab, setActiveTab] = useState('general')
-  const [loadedRow, setLoadedRow] = useState<ApiKey>()
+  const [loadedEdit, setLoadedEdit] = useState<{ row: ApiKey; snapshot: ApiKey }>()
   const [failedRow, setFailedRow] = useState<ApiKey>()
   const userId = useAuthStore((state) => state.auth.user?.id)
-  const formReady = !currentRow || loadedRow === currentRow
+  const formReady = !currentRow || loadedEdit?.row === currentRow
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
   // Fetch models
@@ -241,7 +242,7 @@ export function ApiKeysMutateDrawer({
           return
         }
         form.reset(transformApiKeyToFormDefaults(result.data))
-        setLoadedRow(row)
+        setLoadedEdit({ row, snapshot: result.data })
       } catch {
         if (active) setFailedRow(row)
       }
@@ -249,7 +250,7 @@ export function ApiKeysMutateDrawer({
     void loadToken(currentRow)
     return () => {
       active = false
-      setLoadedRow(undefined)
+      setLoadedEdit(undefined)
       setFailedRow(undefined)
     }
   }, [open, currentRow, form])
@@ -277,16 +278,14 @@ export function ApiKeysMutateDrawer({
   }, [open, formReady, groups, currentRow, defaultUseAutoGroup, form])
 
   const onSubmit = async (data: ApiKeyFormValues) => {
-    if (!formReady) return
+    const snapshot = loadedEdit?.row === currentRow ? loadedEdit?.snapshot : undefined
+    if (isUpdate && !snapshot) return
     setIsSubmitting(true)
     try {
-      const basePayload = transformFormDataToPayload(data)
-
-      if (isUpdate && currentRow) {
-        const result = await updateApiKey({
-          ...basePayload,
-          id: currentRow.id,
-        })
+      if (snapshot) {
+        const result = await updateApiKey(
+          transformFormDataToUpdatePayload(data, snapshot)
+        )
         if (result.success) {
           toast.success(t(SUCCESS_MESSAGES.API_KEY_UPDATED))
           onOpenChange(false)
@@ -296,6 +295,7 @@ export function ApiKeysMutateDrawer({
         }
       } else {
         // Create mode - handle batch creation
+        const basePayload = transformFormDataToPayload(data)
         const count = data.tokenCount || 1
         let successCount = 0
 

@@ -152,8 +152,7 @@ func TestTokenRequestCompatibilityUpdateFailureContracts(t *testing.T) {
 				hook.failWrite = true
 				hook.failDelete = failure == "redis-refresh-and-invalidation"
 			}
-			token.RequestCompatibilityEnabled = common.GetPointer(false)
-			err := token.Update()
+			err := token.UpdateSettings(map[string]any{"request_compatibility_enabled": false}, nil)
 			require.Error(t, err, "an unsuccessful SQL+cache chain must not report success")
 			var stored Token
 			require.NoError(t, db.First(&stored, token.Id).Error)
@@ -189,11 +188,29 @@ func TestTokenRequestCompatibilityUpdateFailureContracts(t *testing.T) {
 	}
 }
 
+func TestTokenSettingsDoNotRestoreStaleQuotaInSQLOrRedis(t *testing.T) {
+	db, _, token, _ := requestCompatibilityCacheFixture(t)
+	require.NoError(t, db.Model(token).UpdateColumn("remain_quota", 100).Error)
+	token.RemainQuota = 100
+	require.NoError(t, cacheSetToken(*token))
+	stale := *token
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 30))
+	require.ErrorIs(t, stale.UpdateSettings(map[string]any{"name": "must not save", "remain_quota": 120}, &TokenQuotaSnapshot{100, true}), ErrTokenQuotaChanged)
+	require.NoError(t, stale.UpdateSettings(map[string]any{"routing": `{"mode":"auto","strategy":"price"}`}, nil))
+	require.Equal(t, 70, stale.RemainQuota)
+	require.Equal(t, 30, stale.UsedQuota)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	require.Equal(t, stale.RemainQuota, cached.RemainQuota)
+	require.Equal(t, stale.UsedQuota, cached.UsedQuota)
+	require.Equal(t, stale.Routing, cached.Routing)
+	require.Equal(t, token.Name, cached.Name)
+}
+
 func TestTokenRequestCompatibilitySelectUpdateDoesNotRestoreOldSettings(t *testing.T) {
 	_, _, token, _ := requestCompatibilityCacheFixture(t)
 	stale := *token
-	token.RequestCompatibilityEnabled = common.GetPointer(false)
-	require.NoError(t, token.Update())
+	require.NoError(t, token.UpdateSettings(map[string]any{"request_compatibility_enabled": false}, nil))
 	stale.AccessedTime = common.GetTimestamp()
 	require.NoError(t, stale.SelectUpdate())
 	loaded, err := GetTokenByKey(token.Key, false)

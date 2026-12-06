@@ -89,7 +89,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}()
 	}
 	var affinityAliases, stateAliases []string
-	stateCompleted := false
 	addAffinityAliases := func(values ...string) {
 		affinityAliases = append(affinityAliases, values...)
 	}
@@ -182,6 +181,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 		}
 
+		// Make a confirmed binding (or conflict) visible before forwarding
+		// the terminal frame: a client may resume without waiting for EOF.
+		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.incomplete") &&
+			(info.ClaimStreamOutput == nil || info.EffectiveStreamOutputClaimed) &&
+			service.IsCompletedResponsesState(streamResponse.Response) && len(info.StreamStatus.UpstreamErrors()) == 0 {
+			recordTrustedResponsesStateChannelAffinity(c, info,
+				append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...))
+		}
 		sendErr := error(nil)
 		if !moderationFrame {
 			sendErr = sendResponsesStreamData(c, info, streamResponse, data)
@@ -191,11 +198,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			switch streamResponse.Type {
 			case "response.created", "response.in_progress":
 				stateAliases = append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...)
-			case "response.completed", "response.incomplete":
-				stateCompleted = service.IsCompletedResponsesState(streamResponse.Response)
-				if stateCompleted {
-					stateAliases = append(stateAliases, service.CollectTrustedOpenAIResponsesAffinityAliases(streamResponse.Response)...)
-				}
 			case dto.ResponsesOutputTypeItemDone:
 				if streamResponse.Item != nil {
 					stateAliases = append(stateAliases, streamResponse.Item.ID)
@@ -253,9 +255,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 	if info.ClaimStreamOutput == nil || info.EffectiveStreamOutputClaimed {
 		recordResponsesStateChannelAffinity(c, info, affinityAliases)
-		if stateCompleted && len(info.StreamStatus.UpstreamErrors()) == 0 {
-			recordTrustedResponsesStateChannelAffinity(c, info, stateAliases)
-		}
 	}
 
 	info.ResponsesDeliveredText = len(observed.spans) != 0

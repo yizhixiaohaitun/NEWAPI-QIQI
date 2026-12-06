@@ -85,7 +85,16 @@ func TestTokenRoutingHTTPResponsesStateOriginAndBilling(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			const usage = `"usage":{"input_tokens":7,"output_tokens":11,"total_tokens":18}`
 			if r.URL.Path == "/v1/responses/compact" {
-				_, _ = fmt.Fprintf(w, `{"id":"resp_compact_origin","object":"response.compaction","conversation":{"id":"conv_compact_origin"},"output":[{"type":"message","id":"item_input_only"},{"type":"compaction","id":"item_compaction_origin"}],%s}`, usage)
+				output := `{"type":"compaction","id":"item_compaction_origin"}`
+				if input, ok := body["input"].([]any); ok {
+					for _, value := range input {
+						if item, ok := value.(map[string]any); ok && item["id"] == "item_input_only" {
+							output = `{"type":"message","id":"item_input_only"},` + output
+							break
+						}
+					}
+				}
+				_, _ = fmt.Fprintf(w, `{"id":"resp_compact_origin","object":"response.compaction","conversation":{"id":"conv_compact_origin"},"output":[%s],%s}`, output, usage)
 				return
 			}
 			if body["stream"] == true {
@@ -104,7 +113,7 @@ func TestTokenRoutingHTTPResponsesStateOriginAndBilling(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"id":"resp_other_origin","object":"response","status":"completed","output":[{"type":"message","id":"item_other_origin"}],%s}`, usage)
 				return
 			}
-			// Independent providers may return the same alias. The first origin must remain pinned.
+			// Independent providers deliberately return the same aliases.
 			_, _ = fmt.Fprintf(w, `{"id":"resp_json_fixture","object":"response","status":"completed","conversation":{"id":"conv_json_fixture"},"output":[{"type":"message","id":"item_json_fixture"}],%s}`, usage)
 		}))
 		t.Cleanup(provider.Close)
@@ -152,7 +161,6 @@ func TestTokenRoutingHTTPResponsesStateOriginAndBilling(t *testing.T) {
 	}
 
 	run(tokenRoutingAttemptKey, `"input":"first"`, false, originID, from)
-	run(limitedKey, `"input":"another first"`, false, otherID, to)
 	switched := run(resumeKey, `"conversation":{"id":"conv_json_fixture"},"input":"next"`, false, originID, to)
 	assert.Equal(t, map[string]any{"id": "conv_json_fixture"}, switched.body["conversation"])
 	run(resumeKey, `"previous_response_id":"resp_json_fixture","input":"next"`, false, originID, to)
@@ -163,6 +171,22 @@ func TestTokenRoutingHTTPResponsesStateOriginAndBilling(t *testing.T) {
 	run(resumeKey, `"conversation":"conv_json_fixture","input":[{"id":"item_json_fixture"}]`, false, originID, to)
 	run(resumeKey, `"previous_response_id":"resp_json_fixture","input":[{"type":"item_reference","id":"item_other_origin"}]`, false, 0, "")
 	run(resumeKey, `"input":[{"type":"item_reference","id":"item_json_fixture"},{"type":"item_reference","id":"item_missing_fixture"}]`, false, 0, "")
+	switched = run(resumeKey, `"conversation":"conv_json_fixture","input":"next"`, true, originID, to)
+	assert.Equal(t, "conv_json_fixture", switched.body["conversation"])
+
+	// After the second provider returns the same resource IDs, neither
+	// provider is a safe target, even if the current Key could use both.
+	for _, obs := range []struct {
+		key     string
+		channel int
+		group   string
+	}{{limitedKey, otherID, to}, {tokenRoutingAttemptKey, originID, from}} {
+		run(obs.key, `"input":"another first"`, false, obs.channel, obs.group)
+		run(resumeKey, `"previous_response_id":"resp_json_fixture","input":"next"`, false, 0, "")
+		run(resumeKey, `"conversation":"conv_json_fixture","input":"next"`, true, 0, "")
+		run(resumeKey, `"input":[{"type":"item_reference","id":"item_json_fixture"}]`, false, 0, "")
+	}
+	run(resumeKey, `"previous_response_id":"resp_other_origin","input":"separate origin"`, false, otherID, to)
 
 	run(tokenRoutingAttemptKey, `"stream":true,"input":"sse"`, false, originID, from)
 	run(resumeKey, `"conversation":"conv_stream_fixture","input":"next"`, false, originID, to)
@@ -170,10 +194,29 @@ func TestTokenRoutingHTTPResponsesStateOriginAndBilling(t *testing.T) {
 	run(tokenRoutingAttemptKey, `"stream":true,"input":"partial"`, false, originID, from)
 	run(resumeKey, `"conversation":"conv_partial_fixture","input":"next"`, false, 0, "")
 
-	run(tokenRoutingAttemptKey, `"input":[{"type":"message","id":"item_input_only","role":"user","content":"fixture"}]`, true, originID, from)
+	compactWithInput := run(tokenRoutingAttemptKey, `"input":[{"type":"message","id":"item_input_only","role":"user","content":"fixture"}]`, true, originID, from)
+	echoedInput, ok := compactWithInput.body["input"].([]any)
+	require.True(t, ok)
+	require.Len(t, echoedInput, 1)
+	echoedItem, ok := echoedInput[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "item_input_only", echoedItem["id"])
 	run(resumeKey, `"conversation":"conv_compact_origin","input":"next"`, false, originID, to)
 	run(resumeKey, `"input":[{"type":"item_reference","id":"item_compaction_origin"}]`, false, originID, to)
 	run(resumeKey, `"input":[{"type":"item_reference","id":"item_input_only"}]`, false, 0, "")
-	switched = run(resumeKey, `"conversation":"conv_json_fixture","input":"next"`, true, originID, to)
-	assert.Equal(t, "conv_json_fixture", switched.body["conversation"])
+	// A second completed stream and compaction can each create a collision.
+	run(limitedKey, `"stream":true,"input":"sse"`, false, otherID, to)
+	run(resumeKey, `"conversation":"conv_stream_fixture","input":"next"`, false, 0, "")
+	run(resumeKey, `"input":[{"type":"item_reference","id":"item_stream_fixture"}]`, true, 0, "")
+	run(limitedKey, `"input":"another compact"`, true, otherID, to)
+	run(resumeKey, `"previous_response_id":"resp_compact_origin","input":"next"`, false, 0, "")
+	run(resumeKey, `"input":[{"type":"item_reference","id":"item_compaction_origin"}]`, true, 0, "")
+
+	// A conflict is scoped to the account and public model. The same ID can
+	// still be independently written and resolved outside that scope.
+	run(secondAccountKey, `"input":"new account"`, false, otherID, to)
+	run(secondAccountKey, `"previous_response_id":"resp_json_fixture","input":"next"`, false, otherID, to)
+	run(tokenRoutingAttemptKey, `"input":"new model"`, false, originID, from, secondModel)
+	run(resumeKey, `"previous_response_id":"resp_json_fixture","input":"next"`, false, originID, to, secondModel)
+	run(resumeKey, `"previous_response_id":"resp_json_fixture","input":"next"`, false, 0, "")
 }

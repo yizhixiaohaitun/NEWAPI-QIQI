@@ -67,6 +67,7 @@ const EditTokenModal = (props) => {
   const [loading, setLoading] = useState(false);
   const isMobile = useIsMobile();
   const formApiRef = useRef(null);
+  const quotaSnapshotRef = useRef(null);
   const [models, setModels] = useState([]);
   const [groups, setGroups] = useState([]);
   const [showQuotaInput, setShowQuotaInput] = useState(false);
@@ -162,11 +163,16 @@ const EditTokenModal = (props) => {
     }
   };
 
-  const loadToken = async () => {
+  const loadToken = async (id, isCurrent) => {
     setLoading(true);
-    let res = await API.get(`/api/token/${props.editingToken.id}`);
-    const { success, message, data } = res.data;
-    if (success) {
+    try {
+      const res = await API.get(`/api/token/${id}`);
+      if (!isCurrent()) return;
+      const { success, message, data } = res.data;
+      if (!success || Number(data?.id) !== Number(id)) {
+        showError(message || t('获取令牌失败'));
+        return;
+      }
       if (data.expired_time !== -1) {
         data.expired_time = timestamp2string(data.expired_time);
       }
@@ -178,6 +184,12 @@ const EditTokenModal = (props) => {
       data.remain_amount = Number(
         quotaToDisplayAmount(data.remain_quota || 0).toFixed(6),
       );
+      quotaSnapshotRef.current = {
+        id: Number(data.id),
+        remainQuota: data.remain_quota,
+        unlimited: data.unlimited_quota,
+        displayedAmount: data.remain_amount,
+      };
       if (data.first_byte_timeout == null) {
         data.first_byte_timeout = null;
       }
@@ -189,10 +201,11 @@ const EditTokenModal = (props) => {
           withRequestCompatibility({ ...getInitValues(), ...data }),
         );
       }
-    } else {
-      showError(message);
+    } catch (error) {
+      if (isCurrent()) showError(error);
+    } finally {
+      if (isCurrent()) setLoading(false);
     }
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -206,15 +219,19 @@ const EditTokenModal = (props) => {
   }, [props.editingToken.id]);
 
   useEffect(() => {
-    if (props.visiable) {
-      if (isEdit) {
-        loadToken();
-      } else {
-        formApiRef.current?.setValues(getInitValues());
-      }
+    let current = true;
+    quotaSnapshotRef.current = null;
+    if (props.visiable && isEdit) {
+      void loadToken(props.editingToken.id, () => current);
     } else {
-      formApiRef.current?.reset();
+      setLoading(false);
+      if (props.visiable) formApiRef.current?.setValues(getInitValues());
+      else formApiRef.current?.reset();
     }
+    return () => {
+      current = false;
+      quotaSnapshotRef.current = null;
+    };
   }, [props.visiable, props.editingToken.id]);
 
   const generateRandomSuffix = () => {
@@ -230,17 +247,36 @@ const EditTokenModal = (props) => {
   };
 
   const submit = async (values) => {
+    if (isEdit && quotaSnapshotRef.current?.id !== Number(props.editingToken.id)) {
+      return;
+    }
     setLoading(true);
     if (isEdit) {
-      let { tokenCount: _tc, ...localInputs } =
-        withRequestCompatibility(values);
-      localInputs.remain_quota = localInputs.unlimited_quota
-        ? 0
-        : displayAmountToQuota(localInputs.remain_amount);
-      if (!localInputs.unlimited_quota && localInputs.remain_quota <= 0) {
+      const snapshot = quotaSnapshotRef.current;
+      let {
+        tokenCount: _tc,
+        remain_quota: _rawQuota,
+        remain_amount: remainAmount,
+        unlimited_quota: unlimited,
+        routing: _routing,
+        ...localInputs
+      } = withRequestCompatibility(values);
+      const modeChanged = unlimited !== snapshot.unlimited;
+      const amountChanged =
+        !unlimited && (modeChanged || Number(remainAmount) !== snapshot.displayedAmount);
+      const newQuota = amountChanged ? displayAmountToQuota(remainAmount) : 0;
+      if (amountChanged && !(newQuota > 0)) {
         showError(t('请输入金额'));
         setLoading(false);
         return;
+      }
+      if (modeChanged || amountChanged) {
+        localInputs.quota_update = {
+          expected_remain_quota: snapshot.remainQuota,
+          expected_unlimited_quota: snapshot.unlimited,
+          ...(modeChanged ? { unlimited_quota: unlimited } : {}),
+          ...(amountChanged ? { remain_quota: newQuota } : {}),
+        };
       }
       if (localInputs.expired_time !== -1) {
         let time = Date.parse(localInputs.expired_time);

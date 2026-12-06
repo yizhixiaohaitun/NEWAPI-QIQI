@@ -28,5 +28,6 @@ export {
   API_KEY_FORM_DEFAULT_VALUES,
   getApiKeyFormDefaultValues,
   transformFormDataToPayload,
+  transformFormDataToUpdatePayload,
   transformApiKeyToFormDefaults,
 } from './api-key-form'
