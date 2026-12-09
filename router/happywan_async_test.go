@@ -31,15 +31,22 @@ import (
 )
 
 func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
+	t.Run("free-single-key", func(t *testing.T) { testHappyWanAsyncTaskLifecycle(t, false) })
+	t.Run("positive-price-dual-key", func(t *testing.T) { testHappyWanAsyncTaskLifecycle(t, true) })
+}
+
+func testHappyWanAsyncTaskLifecycle(t *testing.T, multiKey bool) {
 	gin.SetMode(gin.TestMode)
 	const (
-		ownerToken  = "happywanfixtureowner"
-		viewerToken = "happywanfixtureviewer"
-		providerKey = "mock-provider-only"
-		upstreamID  = "wan/42"
-		videoBytes  = "mock video bytes"
+		ownerToken       = "happywanfixtureowner"
+		viewerToken      = "happywanfixtureviewer"
+		providerKey      = "mock-provider-used"
+		otherProviderKey = "mock-provider-unused"
+		upstreamID       = "wan/42"
+		videoBytes       = "mock video bytes"
+		initialQuota     = 1_000_000
 	)
-	var submissions, polls, downloads atomic.Int32
+	var submissions, polls, downloads, wrongProviderAuth atomic.Int32
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		downloads.Add(1)
 		assert.Equal(t, http.MethodGet, r.Method)
@@ -51,7 +58,11 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	t.Cleanup(cdn.Close)
 	videoURL := cdn.URL + "/clip.mp4?fixture=1"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "Bearer "+providerKey, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer "+providerKey {
+			wrongProviderAuth.Add(1)
+			http.Error(w, "unexpected fixture credential", http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/gateway/v1/videos":
@@ -102,7 +113,7 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Task{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.UserSubscription{}))
 	mainDBType, logDBType := common.MainDatabaseType(), common.LogDatabaseType()
 	t.Cleanup(func() {
 		common.SetMainDatabaseType(mainDBType)
@@ -114,7 +125,11 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	require.NoError(t, model.InitLogDB()) // Initialize SQL column quoting against the same isolated DB.
 	common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled, common.RetryTimes = false, false, false, 0
 	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"happywan":0,"happywan-720p-per-video":0}`))
+	clipPrice := 0.0
+	if multiKey {
+		clipPrice = 0.01 // Positive fixture price; the only upstream is the loopback test server.
+	}
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(fmt.Sprintf(`{"happywan":0,"happywan-720p-per-video":%g}`, clipPrice)))
 	constant.TaskQueryLimit = 10
 	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor {
 		return relay.GetTaskAdaptor(platform)
@@ -125,8 +140,8 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	service.InitHttpClient()
 
 	require.NoError(t, db.Create(&[]model.User{
-		{Id: 1, Username: "fixture-owner", AffCode: "wan1", Group: "default", Status: common.UserStatusEnabled, Quota: 100},
-		{Id: 2, Username: "fixture-viewer", AffCode: "wan2", Group: "default", Status: common.UserStatusEnabled, Quota: 100},
+		{Id: 1, Username: "fixture-owner", AffCode: "wan1", Group: "default", Status: common.UserStatusEnabled, Quota: initialQuota},
+		{Id: 2, Username: "fixture-viewer", AffCode: "wan2", Group: "default", Status: common.UserStatusEnabled, Quota: initialQuota},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Token{
 		{UserId: 1, Key: ownerToken, Group: "default", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true},
@@ -137,6 +152,14 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 		Group: "default", Models: "happywan", Status: common.ChannelStatusEnabled,
 		BaseURL:      common.GetPointer(upstream.URL + "/gateway/v1/videos/"),
 		ModelMapping: common.GetPointer(`{"happywan":"seedance-2.0"}`),
+	}
+	if multiKey {
+		ch.Key = otherProviderKey + "\n" + providerKey
+		ch.ChannelInfo = model.ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 2,
+			MultiKeyMode:       constant.MultiKeyModePolling,
+			MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled},
+		}
 	}
 	require.NoError(t, ch.Insert())
 
@@ -176,6 +199,8 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 		require.Equal(t, http.StatusOK, out.Code, out.Body.String())
 		assert.NotContains(t, out.Body.String(), upstreamID)
 		assert.NotContains(t, out.Body.String(), providerKey)
+		assert.NotContains(t, out.Body.String(), otherProviderKey)
+		assert.NotContains(t, out.Body.String(), "happywan_key_fingerprint")
 		var response asyncResponse
 		require.NoError(t, common.Unmarshal(out.Body.Bytes(), &response))
 		require.True(t, response.Success)
@@ -206,7 +231,20 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	require.NoError(t, db.Where("task_id = ?", created.TaskID).First(&stored).Error)
 	assert.Equal(t, constant.TaskPlatform(constant.TaskPlatformHappyWan), stored.Platform)
 	assert.Equal(t, upstreamID, stored.GetUpstreamTaskID())
-	assert.Zero(t, stored.Quota, "the protocol fixture is free")
+	assert.Equal(t, model.HappyWanKeyFingerprint(providerKey), stored.PrivateData.HappyWanKeyFingerprint)
+	assert.Empty(t, stored.PrivateData.Key, "HappyWan must not persist the plaintext provider credential")
+	expectedCharge := int(clipPrice * common.QuotaPerUnit)
+	if multiKey {
+		require.Positive(t, expectedCharge)
+	}
+	require.Equal(t, expectedCharge, stored.Quota, "charge once for the selected clip tier, not seconds or upstream usage")
+	checkCharge := func() {
+		t.Helper()
+		var owner model.User
+		require.NoError(t, db.First(&owner, 1).Error)
+		require.Equal(t, initialQuota-expectedCharge, owner.Quota)
+	}
+	checkCharge()
 	// Changing the channel after submission must not switch existing tasks to another wire protocol.
 	ch.SetSetting(dto.ChannelSettings{VideoUpstreamProtocol: dto.VideoUpstreamProtocolSeedanceDiscount})
 	require.NoError(t, db.Model(ch).Updates(map[string]any{"setting": ch.Setting, "type": constant.ChannelTypeGemini}).Error)
@@ -225,9 +263,21 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	}
 	poll()
 	processing := decode(do(http.MethodGet, queryPath, ownerToken, "")).Data
-	assert.Equal(t, "in_progress", processing.Status)
+	require.Equal(t, "in_progress", processing.Status, "poll must reach the fixture with the original submission key")
 	assert.Equal(t, 63, processing.Progress)
 	assert.Empty(t, processing.VideoURL)
+
+	if multiKey {
+		// Simulate removal and then reordering of keys in the isolated fixture.
+		// Never poll the task through a different credential in the interim.
+		require.NoError(t, db.Model(ch).Update("key", otherProviderKey).Error)
+		poll()
+		require.Zero(t, wrongProviderAuth.Load(), "do not use another credential if the selected one disappears")
+		require.EqualValues(t, 1, polls.Load())
+		assert.Equal(t, "in_progress", decode(do(http.MethodGet, queryPath, ownerToken, "")).Data.Status)
+		checkCharge()
+		require.NoError(t, db.Model(ch).Update("key", providerKey+"\n"+otherProviderKey).Error)
+	}
 
 	poll() // A non-200 query must leave the task pollable, not mark it failed.
 	assert.Equal(t, "in_progress", decode(do(http.MethodGet, queryPath, ownerToken, "")).Data.Status)
@@ -241,6 +291,8 @@ func TestHappyWanAsyncTaskLifecycle(t *testing.T) {
 	assert.Equal(t, "10", string(completed.Usage.OutputVideoDuration))
 	assert.Equal(t, "123.4567890123456789", string(completed.Usage.SR))
 	assert.EqualValues(t, 3, polls.Load())
+	assert.Zero(t, wrongProviderAuth.Load())
+	checkCharge()
 
 	assert.Equal(t, http.StatusUnauthorized, do(http.MethodGet, contentPath, "", "").Code)
 	assert.Equal(t, http.StatusNotFound, do(http.MethodGet, contentPath, viewerToken, "").Code)

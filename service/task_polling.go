@@ -443,10 +443,30 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		logger.LogError(ctx, fmt.Sprintf("Task %s not found in taskM", taskId))
 		return fmt.Errorf("task %s not found", taskId)
 	}
+	happyWan := task.Platform == constant.TaskPlatformHappyWan
 	key := ch.Key
-
 	privateData := task.PrivateData
-	if privateData.Key != "" {
+	if happyWan {
+		fingerprint := privateData.HappyWanKeyFingerprint
+		key = ""
+		if fingerprint != "" {
+			candidates := []string{ch.Key}
+			if ch.ChannelInfo.IsMultiKey {
+				candidates = ch.GetKeys()
+			}
+			// Never advance the submit-selection cursor or use another key. A
+			// configured key can finish its own in-flight tasks after reordering.
+			for _, candidate := range candidates {
+				if model.HappyWanKeyFingerprint(candidate) == fingerprint {
+					key = candidate
+					break
+				}
+			}
+		}
+		if key == "" {
+			return errors.New("HappyWan submission credential unavailable for polling")
+		}
+	} else if privateData.Key != "" {
 		key = privateData.Key
 	}
 	resp, err := adaptor.FetchTask(baseURL, key, map[string]any{
@@ -469,7 +489,6 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	taskResult := &relaycommon.TaskInfo{}
 	failureOrigin := TaskFailureUnconfirmed
 	// HappyWan has a flat provider response, not a New API task envelope.
-	happyWan := task.Platform == constant.TaskPlatformHappyWan
 	var responseItems dto.TaskResponse[model.Task]
 	if !happyWan && common.Unmarshal(responseBody, &responseItems) == nil && responseItems.IsSuccess() {
 		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
