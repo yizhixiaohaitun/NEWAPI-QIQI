@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -141,20 +142,34 @@ func isPublicVideoCompatibilityPath(path string) bool {
 }
 
 func GetTaskPlatform(c *gin.Context) constant.TaskPlatform {
-	// Public compatibility routes may infer a platform from the requested model
-	// before a channel is selected. An explicit per-channel wire protocol must
-	// win over that inference; otherwise a Seedance model sent through an
-	// OpenAI-compatible /v1/videos upstream is incorrectly posted to
-	// /async/tasks. Native protocol routes keep their explicit platform.
-	if c.Request != nil && isPublicVideoCompatibilityPath(c.Request.URL.Path) {
-		if setting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok {
+	if c.Request != nil {
+		path := c.Request.URL.Path
+		// Only this model on the async submit route needs the HappyWan
+		// specialization of /v1/videos. Leave native Seedance and legacy
+		// /v1/video* requests on their existing wire protocols.
+		happyWanAsync := path == "/async/tasks" && c.Request.Method == http.MethodPost &&
+			strings.EqualFold(c.GetString("original_model"), taskseedance.HappyWanModel)
+		if happyWanAsync || isPublicVideoCompatibilityPath(path) {
+			setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 			switch setting.VideoUpstreamProtocol {
-			case dto.VideoUpstreamProtocolOpenAI, dto.VideoUpstreamProtocolMegabyVideo, dto.VideoUpstreamProtocolXinshujuContent:
-				return constant.TaskPlatformOpenAIVideo
 			case dto.VideoUpstreamProtocolSeedanceAsync:
 				return constant.TaskPlatformSeedance
 			case dto.VideoUpstreamProtocolSeedanceDiscount:
 				return constant.TaskPlatformSeedanceDiscount
+			case dto.VideoUpstreamProtocolOpenAI:
+				if !happyWanAsync {
+					return constant.TaskPlatformOpenAIVideo
+				}
+				return constant.TaskPlatformHappyWan
+			case "", dto.VideoUpstreamProtocolDefault:
+				if happyWanAsync {
+					return constant.TaskPlatformHappyWan
+				}
+			case dto.VideoUpstreamProtocolMegabyVideo, dto.VideoUpstreamProtocolXinshujuContent:
+				// These explicit production protocols retain their legacy dispatch.
+				if !happyWanAsync {
+					return constant.TaskPlatformOpenAIVideo
+				}
 			}
 		}
 	}
@@ -180,6 +195,8 @@ func GetTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 		return &taskseedance.TaskAdaptor{Protocol: string(dto.VideoUpstreamProtocolSeedanceAsync)}
 	case constant.TaskPlatformSeedanceDiscount:
 		return &taskseedance.TaskAdaptor{Protocol: string(dto.VideoUpstreamProtocolSeedanceDiscount)}
+	case constant.TaskPlatformHappyWan:
+		return &taskseedance.HappyWanAdaptor{}
 	}
 	if channelType, err := strconv.ParseInt(string(platform), 10, 64); err == nil {
 		switch channelType {

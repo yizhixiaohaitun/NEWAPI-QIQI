@@ -223,6 +223,17 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types
 		}
 	}
 
+	return taskPerCallQuota(groupRatioInfo, modelPrice, modelRatio, usePrice, festivalDiscountEnabled, festivalDiscountFactor)
+}
+
+// TaskFixedPrice uses an explicitly selected per-video tier without changing model identity.
+func TaskFixedPrice(c *gin.Context, info *relaycommon.RelayInfo, price float64) (types.PriceData, error) {
+	groupRatioInfo := HandleGroupRatio(c, info)
+	festivalDiscountEnabled, festivalDiscountFactor := requestFestivalDiscount(info)
+	return taskPerCallQuota(groupRatioInfo, price, 0, true, festivalDiscountEnabled, festivalDiscountFactor)
+}
+
+func taskPerCallQuota(groupRatioInfo types.GroupRatioInfo, modelPrice, modelRatio float64, usePrice, festivalDiscountEnabled bool, festivalDiscountFactor float64) (types.PriceData, error) {
 	var quota int
 	freeModel := false
 

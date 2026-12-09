@@ -468,9 +468,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 
 	taskResult := &relaycommon.TaskInfo{}
 	failureOrigin := TaskFailureUnconfirmed
-	// try parse as New API response format
+	// HappyWan has a flat provider response, not a New API task envelope.
+	happyWan := task.Platform == constant.TaskPlatformHappyWan
 	var responseItems dto.TaskResponse[model.Task]
-	if err = common.Unmarshal(responseBody, &responseItems); err == nil && responseItems.IsSuccess() {
+	if !happyWan && common.Unmarshal(responseBody, &responseItems) == nil && responseItems.IsSuccess() {
 		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
 		t := responseItems.Data
 		taskResult.TaskID = t.TaskID
@@ -486,7 +487,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		failureOrigin = TaskFailureUpstreamConfirmed
 	}
 
-	task.Data = redactVideoResponseBody(responseBody)
+	task.Data = redactVideoResponseBody(responseBody, happyWan)
 
 	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
 
@@ -601,9 +602,14 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	return nil
 }
 
-func redactVideoResponseBody(body []byte) []byte {
+func redactVideoResponseBody(body []byte, preserveNumbers bool) []byte {
 	var m map[string]any
-	if err := common.Unmarshal(body, &m); err != nil {
+	unmarshal := common.Unmarshal
+	if preserveNumbers {
+		// HappyWan publishes SR and measured duration as provider numbers.
+		unmarshal = common.UnmarshalUseNumber
+	}
+	if err := unmarshal(body, &m); err != nil {
 		return body
 	}
 	resp, _ := m["response"].(map[string]any)
