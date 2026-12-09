@@ -34,7 +34,7 @@ func persistedVideoDownloadURL(task *model.Task, channel *model.Channel, baseURL
 	switch task.Platform {
 	case constant.TaskPlatformOpenAIVideo:
 		return fmt.Sprintf("%s/v1/videos/%s/content", strings.TrimRight(baseURL, "/"), url.PathEscape(task.GetUpstreamTaskID())), true, true
-	case constant.TaskPlatformSeedance, constant.TaskPlatformSeedanceDiscount:
+	case constant.TaskPlatformSeedance, constant.TaskPlatformSeedanceDiscount, constant.TaskPlatformHappyWan:
 		return task.GetResultURL(), false, true
 	default:
 		return "", false, false

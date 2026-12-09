@@ -198,7 +198,6 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
-	festivalDiscountEnabled, festivalDiscountFactor := requestFestivalDiscount(info)
 
 	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)
 	usePrice := success
@@ -223,6 +222,16 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types
 		}
 	}
 
+	return taskPerCallQuota(info, groupRatioInfo, modelPrice, modelRatio, usePrice)
+}
+
+// TaskFixedPrice uses an explicitly selected per-video tier without changing model identity.
+func TaskFixedPrice(c *gin.Context, info *relaycommon.RelayInfo, price float64) (types.PriceData, error) {
+	return taskPerCallQuota(info, HandleGroupRatio(c, info), price, 0, true)
+}
+
+func taskPerCallQuota(info *relaycommon.RelayInfo, groupRatioInfo types.GroupRatioInfo, modelPrice, modelRatio float64, usePrice bool) (types.PriceData, error) {
+	festivalDiscountEnabled, festivalDiscountFactor := requestFestivalDiscount(info)
 	var quota int
 	freeModel := false
 

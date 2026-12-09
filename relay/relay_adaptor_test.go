@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
@@ -89,5 +90,34 @@ func TestChannelDefaultPreservesOpenAIVideoDispatchEvenForSeedanceModelName(t *t
 		platform := GetTaskPlatform(context)
 		assert.Equal(t, constant.TaskPlatform(strconv.Itoa(channelType)), platform)
 		assert.IsType(t, &tasksora.TaskAdaptor{}, GetTaskAdaptor(platform))
+	}
+}
+
+func TestHappyWanAsyncProtocolIsScopedToThePublicModelAndRoute(t *testing.T) {
+	for _, test := range []struct {
+		name, path, model string
+		setting           dto.VideoUpstreamProtocol
+		platform          constant.TaskPlatform
+	}{
+		{"HappyWan unset protocol", "/async/tasks", "happywan", "", constant.TaskPlatformHappyWan},
+		{"HappyWan channel default", "/async/tasks", "happywan", dto.VideoUpstreamProtocolDefault, constant.TaskPlatformHappyWan},
+		{"HappyWan OpenAI video channel", "/async/tasks", "happywan", dto.VideoUpstreamProtocolOpenAI, constant.TaskPlatformHappyWan},
+		{"HappyWan with explicit official wire", "/async/tasks", "happywan", dto.VideoUpstreamProtocolSeedanceAsync, constant.TaskPlatformSeedance},
+		{"HappyWan with explicit discount wire", "/async/tasks", "happywan", dto.VideoUpstreamProtocolSeedanceDiscount, constant.TaskPlatformSeedanceDiscount},
+		{"native Seedance async", "/async/tasks", "seedance-2.0", dto.VideoUpstreamProtocolOpenAI, constant.TaskPlatformSeedance},
+		{"HappyWan explicit Megaby", "/async/tasks", "happywan", dto.VideoUpstreamProtocolMegabyVideo, constant.TaskPlatformOpenAIVideo},
+		{"legacy Xinshuju", "/v1/videos", "seedance-2.0", dto.VideoUpstreamProtocolXinshujuContent, constant.TaskPlatformOpenAIVideo},
+		{"HappyWan legacy submit", "/v1/videos", "happywan", dto.VideoUpstreamProtocolOpenAI, constant.TaskPlatformOpenAIVideo},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(nil)
+			ctx.Request = httptest.NewRequest(http.MethodPost, test.path, nil)
+			ctx.Set("original_model", test.model)
+			if test.path == "/async/tasks" {
+				ctx.Set("platform", string(constant.TaskPlatformSeedance))
+			}
+			common.SetContextKey(ctx, constant.ContextKeyChannelSetting, dto.ChannelSettings{VideoUpstreamProtocol: test.setting})
+			assert.Equal(t, test.platform, GetTaskPlatform(ctx))
+		})
 	}
 }

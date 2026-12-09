@@ -3,7 +3,7 @@ name: Build NEWAPI-QIQI image
 on:
   push:
     branches:
-      - release/stream-retry-89-20261120
+      - release/89-happywan-20261209
   workflow_dispatch:
 
 permissions:

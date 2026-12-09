@@ -10,12 +10,14 @@ const (
 	TaskPlatformOpenAIVideo                   = "openai_video"
 	TaskPlatformSeedance                      = "seedance_async"
 	TaskPlatformSeedanceDiscount              = "seedance_discount"
+	TaskPlatformHappyWan                      = "happywan_video"
 )
 
 // IsVideoTaskPlatform reports whether platform is a known persisted video-task
 // platform. Unknown and non-video platforms must remain refundable.
 func IsVideoTaskPlatform(platform TaskPlatform) bool {
-	if platform == TaskPlatformOpenAIVideo || platform == TaskPlatformSeedance || platform == TaskPlatformSeedanceDiscount {
+	switch platform {
+	case TaskPlatformOpenAIVideo, TaskPlatformSeedance, TaskPlatformSeedanceDiscount, TaskPlatformHappyWan:
 		return true
 	}
 
