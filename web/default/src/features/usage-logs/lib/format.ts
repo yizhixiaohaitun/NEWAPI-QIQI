@@ -379,6 +379,13 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   generic: '{{method}} {{route}}',
 }
 
+function quotaRecipient(params: Record<string, unknown>): string | null {
+  const name = typeof params.target_username === 'string' ? params.target_username.trim() : ''
+  const id = String(params.target_user_id ?? '')
+  if (/^[1-9]\d*$/.test(id)) return name ? `${name} (ID: ${id})` : `ID: ${id}`
+  return name || null
+}
+
 /**
  * Render the localized content of an audit/login log from its structured
  * `other.op` descriptor. Returns null when the log has no recognized action,
@@ -392,5 +399,9 @@ export function renderAuditContent(
   if (!op?.action) return null
   const template = AUDIT_TEMPLATES[op.action]
   if (!template) return null
-  return t(template, (op.params ?? {}) as Record<string, unknown>)
+  const params = op.params ?? {}
+  const text = t(template, params as Record<string, unknown>)
+  if (op.action !== 'user.quota_add' && op.action !== 'user.quota_subtract') return text
+  const recipient = quotaRecipient(params)
+  return recipient ? `${text} · ${t('Target User')}: ${recipient}` : text
 }

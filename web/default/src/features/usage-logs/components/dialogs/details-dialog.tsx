@@ -909,7 +909,8 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {isManage && props.isAdmin &&
-          (props.log.type === 8 || other?.op?.action === 'user.quota_add') && (
+          (props.log.type === 8 || (other?.op?.action === 'user.quota_add' ||
+            other?.op?.action === 'user.quota_subtract')) && (
             <DetailRow
               label={t('Target User')}
               value={quotaRecipient(other?.op?.params) ?? t('Unknown')}

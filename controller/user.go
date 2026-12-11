@@ -1163,6 +1163,8 @@ func ManageUser(c *gin.Context) {
 				return
 			}
 			recordManageAuditFor(c, user.Id, "user.quota_subtract", map[string]interface{}{
+				"target_user_id": user.Id,
+				"target_username": user.Username,
 				"quota": logger.LogQuota(req.Value),
 			})
 		case "override":
