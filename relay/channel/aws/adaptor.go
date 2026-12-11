@@ -136,6 +136,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if !ok {
 		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
 	}
+	// Bedrock Runtime supports explicit block breakpoints, not the Messages
+	// top-level automatic marker. This also covers the API-key transport.
+	claudeReq.CacheControl = nil
 	info.UpstreamModelName = claudeReq.Model
 	return claudeReq, err
 }
