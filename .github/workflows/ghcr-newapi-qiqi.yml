@@ -3,7 +3,7 @@ name: Build NEWAPI-QIQI image
 on:
   push:
     branches:
-      - release/89-happywan-20261209
+      - release/89-quota-recipient-20261211
   workflow_dispatch:
 
 permissions:
