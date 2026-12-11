@@ -24,6 +24,20 @@ type FormatJsonSchema struct {
 	Strict      json.RawMessage `json:"strict,omitempty"`
 }
 
+// A Claude extension accepted on Chat input, not a field on OpenAI output.
+// omitzero calls IsZero only when encoding; decoding and the relay's deep copy
+// retain the raw value without a second decode of the entire request.
+type inboundClaudeCacheControl struct{ json.RawMessage }
+
+func (inboundClaudeCacheControl) IsZero() bool { return true }
+
+func (v inboundClaudeCacheControl) ForClaude() json.RawMessage {
+	if common.GetJsonType(v.RawMessage) == "object" {
+		return v.RawMessage
+	}
+	return nil
+}
+
 // GeneralOpenAIRequest represents a general request structure for OpenAI-compatible APIs.
 // 参数增加规范：无引用的参数必须使用json.RawMessage类型，并添加omitempty标签
 type GeneralOpenAIRequest struct {
@@ -83,7 +97,8 @@ type GeneralOpenAIRequest struct {
 	//xai
 	SearchParameters json.RawMessage `json:"search_parameters,omitempty"`
 	// claude
-	WebSearchOptions *WebSearchOptions `json:"web_search_options,omitempty"`
+	ClaudeCacheControl inboundClaudeCacheControl `json:"cache_control,omitzero"`
+	WebSearchOptions   *WebSearchOptions         `json:"web_search_options,omitempty"`
 	// OpenRouter Params
 	Usage     json.RawMessage `json:"usage,omitempty"`
 	Reasoning json.RawMessage `json:"reasoning,omitempty"`
@@ -237,10 +252,11 @@ func (r *GeneralOpenAIRequest) GetSystemRoleName() string {
 const CustomType = "custom"
 
 type ToolCallRequest struct {
-	ID       string          `json:"id,omitempty"`
-	Type     string          `json:"type"`
-	Function FunctionRequest `json:"function,omitempty"`
-	Custom   json.RawMessage `json:"custom,omitempty"`
+	ClaudeCacheControl inboundClaudeCacheControl `json:"cache_control,omitzero"`
+	ID                 string                    `json:"id,omitempty"`
+	Type               string                    `json:"type"`
+	Function           FunctionRequest           `json:"function,omitempty"`
+	Custom             json.RawMessage           `json:"custom,omitempty"`
 }
 
 type FunctionRequest struct {
@@ -285,16 +301,17 @@ func (r *GeneralOpenAIRequest) ParseInput() []string {
 }
 
 type Message struct {
-	Role             string          `json:"role"`
-	Content          any             `json:"content"`
-	Refusal          *string         `json:"refusal,omitempty"`
-	Name             *string         `json:"name,omitempty"`
-	Prefix           *bool           `json:"prefix,omitempty"`
-	ReasoningContent *string         `json:"reasoning_content,omitempty"`
-	Reasoning        *string         `json:"reasoning,omitempty"`
-	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
-	ToolCallId       string          `json:"tool_call_id,omitempty"`
-	parsedContent    []MediaContent
+	ClaudeCacheControl inboundClaudeCacheControl `json:"cache_control,omitzero"` // a tool_result or an unambiguous single text block
+	Role               string                    `json:"role"`
+	Content            any                       `json:"content"`
+	Refusal            *string                   `json:"refusal,omitempty"`
+	Name               *string                   `json:"name,omitempty"`
+	Prefix             *bool                     `json:"prefix,omitempty"`
+	ReasoningContent   *string                   `json:"reasoning_content,omitempty"`
+	Reasoning          *string                   `json:"reasoning,omitempty"`
+	ToolCalls          json.RawMessage           `json:"tool_calls,omitempty"`
+	ToolCallId         string                    `json:"tool_call_id,omitempty"`
+	parsedContent      []MediaContent
 	//parsedStringContent *string
 }
 
@@ -553,6 +570,28 @@ func (m *Message) ParseContent() []MediaContent {
 		return contentList
 	}
 
+	contentList = parseChatMediaItems(arrayContent, false)
+	if len(contentList) > 0 {
+		m.parsedContent = contentList
+	}
+	return contentList
+}
+
+// ParseClaudeContent keeps cache breakpoints on exactly the blocks that survive
+// parsing. Do not cache these in parsedContent, which is shared by other routes.
+func (m *Message) ParseClaudeContent() []MediaContent {
+	switch items := m.Content.(type) {
+	case []MediaContent:
+		return items
+	case []any:
+		return parseChatMediaItems(items, true)
+	default:
+		return m.ParseContent()
+	}
+}
+
+func parseChatMediaItems(arrayContent []any, forClaude bool) []MediaContent {
+	var contentList []MediaContent
 	for _, contentItemAny := range arrayContent {
 		mediaItem, ok := contentItemAny.(MediaContent)
 		if ok {
@@ -569,6 +608,7 @@ func (m *Message) ParseContent() []MediaContent {
 			continue
 		}
 
+		before := len(contentList)
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
@@ -650,10 +690,12 @@ func (m *Message) ParseContent() []MediaContent {
 				})
 			}
 		}
-	}
-
-	if len(contentList) > 0 {
-		m.parsedContent = contentList
+		if forClaude && len(contentList) > before {
+			if marker, ok := contentItem["cache_control"].(map[string]any); ok && marker != nil {
+				// Values in a decoded JSON object are JSON-serializable.
+				contentList[before].CacheControl, _ = common.Marshal(marker)
+			}
+		}
 	}
 	return contentList
 }

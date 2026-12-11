@@ -31,10 +31,20 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 	claudeTools := make([]any, 0, len(textRequest.Tools))
 
 	for _, tool := range textRequest.Tools {
+		marker := tool.ClaudeCacheControl.ForClaude()
+		if marker != nil && tool.Type == "function" && tool.Function.Name != "" && tool.Function.Parameters == nil {
+			// A parameterless Chat function still has a real tool boundary.
+			claudeTools = append(claudeTools, &dto.Tool{
+				Name: tool.Function.Name, Description: tool.Function.Description,
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}, CacheControl: marker,
+			})
+			continue
+		}
 		if params, ok := tool.Function.Parameters.(map[string]any); ok {
 			claudeTool := dto.Tool{
-				Name:        tool.Function.Name,
-				Description: tool.Function.Description,
+				Name:         tool.Function.Name,
+				Description:  tool.Function.Description,
+				CacheControl: marker,
 			}
 			claudeTool.InputSchema = make(map[string]interface{})
 			if params["type"] != nil {
@@ -98,6 +108,7 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 
 	claudeRequest := dto.ClaudeRequest{
 		Model:         textRequest.Model,
+		CacheControl:  textRequest.ClaudeCacheControl.ForClaude(),
 		StopSequences: nil,
 		Temperature:   textRequest.Temperature,
 		Tools:         claudeTools,
@@ -280,12 +291,22 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 		}
 		if message.Role == "tool" {
 			fmtMessage.ToolCallId = message.ToolCallId
+			fmtMessage.ClaudeCacheControl = message.ClaudeCacheControl
 		}
 		if message.Role == "assistant" && message.ToolCalls != nil {
 			fmtMessage.ToolCalls = message.ToolCalls
 		}
+		// A message-level breakpoint on a single text string has exactly one
+		// possible target. Materialize that block before adjacent strings merge.
+		// Never guess a position in a multi-block message or mark a placeholder.
+		if text, ok := message.Content.(string); ok && text != "" && message.ToolCalls == nil &&
+			(message.Role == "system" || message.Role == "user" || message.Role == "assistant") {
+			if marker := message.ClaudeCacheControl.ForClaude(); marker != nil {
+				fmtMessage.SetMediaContent([]dto.MediaContent{{Type: dto.ContentTypeText, Text: text, CacheControl: marker}})
+			}
+		}
 		if lastMessage.Role == message.Role && lastMessage.Role != "tool" {
-			if lastMessage.IsStringContent() && message.IsStringContent() {
+			if lastMessage.IsStringContent() && fmtMessage.IsStringContent() && !hasMarkedToolCall(lastMessage) {
 				fmtMessage.SetStringContent(strings.Trim(fmt.Sprintf("%s %s", lastMessage.StringContent(), message.StringContent()), "\""))
 				formatMessages = formatMessages[:len(formatMessages)-1]
 			}
@@ -311,11 +332,12 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 					})
 				}
 			} else {
-				for _, ctx := range message.ParseContent() {
+				for _, ctx := range message.ParseClaudeContent() {
 					if ctx.Type == "text" && ctx.Text != "" {
 						systemMessages = append(systemMessages, dto.ClaudeMediaMessage{
-							Type: "text",
-							Text: common.GetPointer[string](ctx.Text),
+							Type:         "text",
+							Text:         common.GetPointer[string](ctx.Text),
+							CacheControl: ctx.CacheControl,
 						})
 					}
 				}
@@ -343,6 +365,10 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 			Role: message.Role,
 		}
 		if message.Role == "tool" {
+			result := dto.ClaudeMediaMessage{
+				Type: "tool_result", ToolUseId: message.ToolCallId,
+				Content: message.Content, CacheControl: message.ClaudeCacheControl.ForClaude(),
+			}
 			if len(claudeMessages) > 0 && claudeMessages[len(claudeMessages)-1].Role == "user" {
 				lastClaudeMessage := claudeMessages[len(claudeMessages)-1]
 				if content, ok := lastClaudeMessage.Content.(string); ok {
@@ -353,23 +379,13 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 						},
 					}
 				}
-				lastClaudeMessage.Content = append(lastClaudeMessage.Content.([]dto.ClaudeMediaMessage), dto.ClaudeMediaMessage{
-					Type:      "tool_result",
-					ToolUseId: message.ToolCallId,
-					Content:   message.Content,
-				})
+				lastClaudeMessage.Content = append(lastClaudeMessage.Content.([]dto.ClaudeMediaMessage), result)
 				claudeMessages[len(claudeMessages)-1] = lastClaudeMessage
 				continue
 			}
 
 			claudeMessage.Role = "user"
-			claudeMessage.Content = []dto.ClaudeMediaMessage{
-				{
-					Type:      "tool_result",
-					ToolUseId: message.ToolCallId,
-					Content:   message.Content,
-				},
-			}
+			claudeMessage.Content = []dto.ClaudeMediaMessage{result}
 		} else if message.IsStringContent() && message.ToolCalls == nil {
 			text := message.StringContent()
 			if text == "" {
@@ -378,13 +394,14 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 			claudeMessage.Content = text
 		} else {
 			claudeMediaMessages := make([]dto.ClaudeMediaMessage, 0)
-			for _, mediaMessage := range message.ParseContent() {
+			for _, mediaMessage := range message.ParseClaudeContent() {
 				switch mediaMessage.Type {
 				case "text":
 					if mediaMessage.Text != "" {
 						claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
-							Type: "text",
-							Text: common.GetPointer[string](mediaMessage.Text),
+							Type:         "text",
+							Text:         common.GetPointer[string](mediaMessage.Text),
+							CacheControl: mediaMessage.CacheControl,
 						})
 					}
 				default:
@@ -397,6 +414,7 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 						return nil, fmt.Errorf("get file data failed: %s", err.Error())
 					}
 					claudeMediaMessage := dto.ClaudeMediaMessage{
+						CacheControl: mediaMessage.CacheControl,
 						Source: &dto.ClaudeMessageSource{
 							Type: "base64",
 						},
@@ -423,10 +441,11 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 						}
 					}
 					claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
-						Type:  "tool_use",
-						Id:    toolCall.ID,
-						Name:  toolCall.Function.Name,
-						Input: inputObj,
+						Type:         "tool_use",
+						Id:           toolCall.ID,
+						Name:         toolCall.Function.Name,
+						CacheControl: toolCall.ClaudeCacheControl.ForClaude(),
+						Input:        inputObj,
 					})
 				}
 			}
@@ -447,4 +466,15 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 		}
 	}
 	return &claudeRequest, nil
+}
+
+// Merging adjacent strings discards the previous message. Keep its boundary if
+// it contains a tool_use that the caller explicitly marked.
+func hasMarkedToolCall(message dto.Message) bool {
+	for _, call := range message.ParseToolCalls() {
+		if call.ClaudeCacheControl.ForClaude() != nil {
+			return true
+		}
+	}
+	return false
 }
