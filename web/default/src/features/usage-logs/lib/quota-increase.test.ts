@@ -12,14 +12,14 @@ test('quota increase has its own display and filter without changing existing ty
   expect(LOG_TYPE_ENUM.QUOTA_INCREASE).toBe(8)
   expect(LOG_TYPE_ENUM.MANAGE).toBe(3)
   expect(LOG_TYPE_ENUM.TOPUP).toBe(1)
-  expect(getLogTypeConfig(8).label).toBe('Quota Increase')
+  expect(getLogTypeConfig(8).label).toBe('Quota Adjustments')
   expect(LOG_TYPE_FILTERS.filter((option) => option.value === '8')).toEqual([
-    { label: 'Quota Increase', value: '8' },
+    { label: 'Quota Adjustments', value: '8' },
   ])
   expect(LOG_TYPES.filter((option) => option.value === 8)).toHaveLength(1)
-  expect(en.translation['Quota Increase']).toBe('Quota Increase')
-  expect(zh.translation['Quota Increase']).toBe('额度增加')
-  expect(zhTW.translation['Quota Increase']).toBe('額度增加')
+  expect(en.translation['Quota Adjustments']).toBe('Quota Adjustments')
+  expect(zh.translation['Quota Adjustments']).toBe('额度增减')
+  expect(zhTW.translation['Quota Adjustments']).toBe('額度增減')
 })
 
 test('quota increase search and toolbar request the real type with pagination', () => {

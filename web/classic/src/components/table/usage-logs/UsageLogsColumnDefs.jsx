@@ -136,7 +136,7 @@ function renderType(type, t) {
     case 8:
       return (
         <Tag color='cyan' shape='circle'>
-          {t('额度增加')}
+          {t('额度增减')}
         </Tag>
       );
     default:

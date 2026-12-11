@@ -109,7 +109,7 @@ export const LOG_TYPES = [
   { value: 5, label: 'Error', color: 'red' },
   { value: 6, label: 'Refund', color: 'blue' },
   { value: 7, label: 'Login', color: 'teal' },
-  { value: 8, label: 'Quota Increase', color: 'cyan' },
+  { value: 8, label: 'Quota Adjustments', color: 'cyan' },
 ] as const
 
 /**

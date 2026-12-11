@@ -61,9 +61,10 @@ func TestQuotaIncreaseAuditTypeAndHistoricalFilters(t *testing.T) {
 	}})
 	require.NoError(t, LOG_DB.Create(&Log{UserId: 1, Username: "operator", Type: LogTypeManage, Content: "Increased user quota by 11", Other: legacyAction}).Error)
 	require.NoError(t, LOG_DB.Create(&Log{UserId: 1, Username: "operator", Type: LogTypeManage, Content: "Increased user quota by 12"}).Error)
+	require.NoError(t, LOG_DB.Create(&Log{UserId: 1, Type: LogTypeManage, Content: "Decreased user quota by 7"}).Error)
 	// A contradictory structured action must remain a management log even if
 	// its old fallback text resembles a quota increase.
-	contradictory := common.MapToJsonStr(map[string]interface{}{"op": map[string]interface{}{"action": "user.quota_subtract"}})
+	contradictory := common.MapToJsonStr(map[string]interface{}{"op": map[string]interface{}{"action": "user.quota_override"}})
 	require.NoError(t, LOG_DB.Create(&Log{UserId: 1, Username: "operator", Type: LogTypeManage, Content: "Increased user quota by 13", Other: contradictory}).Error)
 	ordinaryAction := common.MapToJsonStr(map[string]interface{}{"op": map[string]interface{}{"action": "user.manage"}})
 	require.NoError(t, LOG_DB.Create(&Log{UserId: 1, Username: "operator", Type: LogTypeManage, Content: "Performed disable on user target (ID: 2)", Other: ordinaryAction}).Error)
@@ -79,11 +80,11 @@ func TestQuotaIncreaseAuditTypeAndHistoricalFilters(t *testing.T) {
 
 	logs, total, err := GetAllLogs(LogTypeQuotaIncrease, 0, 0, "", "", "", 0, 2, 0, "", "", "", false)
 	require.NoError(t, err)
-	assert.Equal(t, int64(4), total)
+	assert.Equal(t, int64(6), total)
 	assert.Len(t, logs, 2)
 	logs, total, err = GetAllLogs(LogTypeQuotaIncrease, 0, 0, "", "", "", 2, 2, 0, "", "", "", false)
 	require.NoError(t, err)
-	assert.Equal(t, int64(4), total)
+	assert.Equal(t, int64(6), total)
 	assert.Len(t, logs, 2)
 	for _, log := range logs {
 		assert.Equal(t, LogTypeQuotaIncrease, log.Type, "historical rows must display the same type as the filter")
@@ -96,19 +97,19 @@ func TestQuotaIncreaseAuditTypeAndHistoricalFilters(t *testing.T) {
 			quotaRows++
 		}
 	}
-	assert.Equal(t, 4, quotaRows, "all-types view also normalizes legacy quota increase badges")
+	assert.Equal(t, 6, quotaRows, "all-types view also normalizes legacy quota increase badges")
 	var storedLegacy Log
 	require.NoError(t, LOG_DB.Where("content = ?", "Increased user quota by 12").First(&storedLegacy).Error)
 	assert.Equal(t, LogTypeManage, storedLegacy.Type, "normalization must not migrate the log database")
 
 	_, total, err = GetAllLogs(LogTypeManage, 0, 0, "", "", "", 0, 100, 0, "", "", "", false)
 	require.NoError(t, err)
-	assert.Equal(t, int64(7), total, "management filter excludes current and both legacy quota-add rows")
+	assert.Equal(t, int64(6), total, "management filter excludes current and both legacy quota-add rows")
 
 	userLogs, userTotal, err := GetUserLogs(1, LogTypeQuotaIncrease, 0, 0, "", "", 0, 100, "", "", "", false)
 	require.NoError(t, err)
-	assert.Equal(t, int64(3), userTotal, "self log query excludes another user's quota increase")
-	assert.Len(t, userLogs, 3)
+	assert.Equal(t, int64(5), userTotal, "self log query excludes another user's quota increase")
+	assert.Len(t, userLogs, 5)
 	for _, log := range userLogs {
 		assert.Equal(t, LogTypeQuotaIncrease, log.Type)
 		assert.NotContains(t, log.Other, "admin_info")

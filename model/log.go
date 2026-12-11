@@ -93,6 +93,7 @@ const (
 	LogTypeQuotaIncrease = 8
 )
 
+const legacyDecrease = "Decreased user quota by "
 const legacyQuotaIncreaseContentPrefix = "Increased user quota by "
 
 // logActionExpression extracts the structured audit action without relying on
@@ -122,7 +123,7 @@ func quotaIncreaseLogPredicate(tablePrefix string) (string, []interface{}) {
 	}
 	// The content fallback is only for old type=3 rows without structured op.
 	// A structured non-quota action always wins over the legacy text.
-	return "(" + action + " = ? OR (" + action + " = '' AND " + like + "))", []interface{}{"user.quota_add", legacyQuotaIncreaseContentPrefix + "%"}
+	return "(" + action + " IN (?, ?) OR (" + action + " = '' AND (" + like + " OR " + like + ")))", []interface{}{"user.quota_add", "user.quota_subtract", legacyQuotaIncreaseContentPrefix + "%", legacyDecrease + "%"}
 }
 
 func applyLogTypeFilter(tx *gorm.DB, logType int) *gorm.DB {
@@ -153,7 +154,7 @@ func normalizeQuotaIncreaseLogTypes(logs []*Log) {
 				action = fmt.Sprint(op["action"])
 			}
 		}
-		if action == "user.quota_add" || (action == "" && strings.HasPrefix(log.Content, legacyQuotaIncreaseContentPrefix)) {
+		if action == "user.quota_subtract" || action == "user.quota_add" || (action == "" && (strings.HasPrefix(log.Content, legacyQuotaIncreaseContentPrefix) || strings.HasPrefix(log.Content, legacyDecrease))) {
 			log.Type = LogTypeQuotaIncrease
 		}
 	}
@@ -305,7 +306,7 @@ func RecordOperationAuditLog(logUserId int, content string, ip string, action st
 		other["audit_info"] = auditInfo
 	}
 	logType := LogTypeManage
-	if action == "user.quota_add" {
+	if action == "user.quota_subtract" || action == "user.quota_add" {
 		logType = LogTypeQuotaIncrease
 	}
 	log := &Log{

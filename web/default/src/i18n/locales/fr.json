@@ -5280,6 +5280,7 @@
     "The logo image must be 256 KiB or smaller": "The logo image must be 256 KiB or smaller",
     "Choose a PNG, JPEG, WebP, or GIF image": "Choose a PNG, JPEG, WebP, or GIF image",
     "The logo dimensions must not exceed 4096 x 4096 pixels": "The logo dimensions must not exceed 4096 x 4096 pixels",
+    "Quota Adjustments": "Ajustements de quota",
     "Quota Increase": "Augmentation du quota"
   }
 }
