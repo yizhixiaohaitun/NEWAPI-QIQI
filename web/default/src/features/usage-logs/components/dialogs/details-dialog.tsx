@@ -41,6 +41,7 @@ import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Label } from '@/components/ui/label'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { quotaRecipient } from '../../lib/quota-recipient'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -906,6 +907,15 @@ export function DetailsDialog(props: DetailsDialogProps) {
             mono
           />
         )}
+
+        {isManage && props.isAdmin &&
+          (props.log.type === 8 || other?.op?.action === 'user.quota_add') && (
+            <DetailRow
+              label={t('Target User')}
+              value={quotaRecipient(other?.op?.params) ?? t('Unknown')}
+              mono
+            />
+          )}
 
         {/* Operation audit info (type=3/8, admin only) */}
         {showManageAuditSection && (
