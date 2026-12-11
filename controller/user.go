@@ -1149,7 +1149,9 @@ func ManageUser(c *gin.Context) {
 				return
 			}
 			recordManageAuditFor(c, user.Id, "user.quota_add", map[string]interface{}{
-				"quota": logger.LogQuota(req.Value),
+				"target_user_id":  user.Id,
+				"target_username": user.Username,
+				"quota":           logger.LogQuota(req.Value),
 			})
 		case "subtract":
 			if req.Value <= 0 {
