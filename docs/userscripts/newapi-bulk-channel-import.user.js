@@ -299,7 +299,6 @@
     exportRawKeys: false,
     dedupeKeys: true,
     continueOnError: false,
-    allowServiceTier: false,
     allowInferenceGeo: false,
     allowSpeed: false,
     claudeBetaQuery: false,
@@ -364,7 +363,6 @@
     'exportRawKeys',
     'dedupeKeys',
     'continueOnError',
-    'allowServiceTier',
     'allowInferenceGeo',
     'allowSpeed',
     'claudeBetaQuery',
@@ -2557,7 +2555,6 @@
                     ${checkboxHtml('autoBan', '自动禁用', config.autoBan)}
                     ${checkboxHtml('dedupeKeys', 'key 去重', config.dedupeKeys)}
                     ${checkboxHtml('continueOnError', '遇错继续', config.continueOnError)}
-                    ${checkboxHtml('allowServiceTier', '允许 service_tier', config.allowServiceTier)}
                     ${checkboxHtml('allowInferenceGeo', '允许 inference_geo', config.allowInferenceGeo)}
                     ${checkboxHtml('allowSpeed', '允许 speed', config.allowSpeed)}
                     ${checkboxHtml('claudeBetaQuery', 'Claude beta query', config.claudeBetaQuery)}
@@ -3448,11 +3445,8 @@
   function buildOtherSettingsJson(config, type) {
     const settings = parseOptionalJsonObject(config.settingsJson, 'settings JSON') || {};
 
-    if (type === 1 || type === 14) {
-      settings.allow_service_tier = config.allowServiceTier === true;
-    } else {
-      delete settings.allow_service_tier;
-    }
+    // 不再把旧样板或高级 JSON 中的失效开关发给后端。
+    delete settings.allow_service_tier;
 
     if (type === 14) {
       settings.allow_inference_geo = config.allowInferenceGeo === true;
@@ -4790,7 +4784,6 @@
 
     try {
       const settings = channel.settings ? JSON.parse(channel.settings) : {};
-      setCheck('allowServiceTier', settings.allow_service_tier === true);
       setCheck('allowInferenceGeo', settings.allow_inference_geo === true);
       setCheck('allowSpeed', settings.allow_speed === true);
       setCheck('claudeBetaQuery', settings.claude_beta_query === true);
