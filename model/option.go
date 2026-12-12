@@ -30,8 +30,8 @@ func ParseRetryTimes(value string) (int, error) {
 	return retryTimes, nil
 }
 
-// Keep policy writes and the periodic database snapshot ordered in this process.
-var channelRetryPolicyUpdateMu sync.Mutex
+// Keep validated relay option writes and the periodic snapshot ordered.
+var relayOptionsUpdateMu sync.Mutex
 
 func AllOption() ([]*Option, error) {
 	var options []*Option
@@ -202,23 +202,27 @@ func InitOptionMap() {
 }
 
 func loadOptionsFromDatabase() {
-	channelRetryPolicyUpdateMu.Lock()
+	relayOptionsUpdateMu.Lock()
 	options, err := AllOption()
+	relayOptions := map[string]string{
+		operation_setting.ChannelRetryPolicyOption:    operation_setting.DefaultChannelRetryPolicy,
+		operation_setting.LiveModelProbeSettingOption: "{}",
+	}
 	if err == nil {
-		policy := operation_setting.DefaultChannelRetryPolicy
 		for _, option := range options {
-			if option.Key == operation_setting.ChannelRetryPolicyOption {
-				policy = option.Value
-				break
+			if _, ok := relayOptions[option.Key]; ok {
+				relayOptions[option.Key] = option.Value
 			}
 		}
-		if err := updateOptionMap(operation_setting.ChannelRetryPolicyOption, policy); err != nil {
-			common.SysLog("failed to update option map: " + err.Error())
+		for key, value := range relayOptions {
+			if err := updateOptionMap(key, value); err != nil {
+				common.SysLog("failed to update option map: " + err.Error())
+			}
 		}
 	}
-	channelRetryPolicyUpdateMu.Unlock()
+	relayOptionsUpdateMu.Unlock()
 	for _, option := range options {
-		if option.Key == operation_setting.ChannelRetryPolicyOption {
+		if _, ok := relayOptions[option.Key]; ok {
 			continue
 		}
 		err := updateOptionMap(option.Key, option.Value)
@@ -236,13 +240,29 @@ func SyncOptions(frequency int) {
 	}
 }
 
+func validateLiveModelProbeOption(key, value string) error {
+	if key == operation_setting.LiveModelProbeSettingOption {
+		_, err := operation_setting.ParseLiveModelProbeSettings(value)
+		return err
+	}
+	if strings.HasPrefix(key, operation_setting.LiveModelProbeSettingOption+".") {
+		return fmt.Errorf("use a single JSON option named %s", operation_setting.LiveModelProbeSettingOption)
+	}
+	return nil
+}
+
 func UpdateOption(key string, value string) error {
+	if err := validateLiveModelProbeOption(key, value); err != nil {
+		return err
+	}
 	if key == operation_setting.ChannelRetryPolicyOption {
 		if err := operation_setting.ValidateChannelRetryPolicy(value); err != nil {
 			return err
 		}
-		channelRetryPolicyUpdateMu.Lock()
-		defer channelRetryPolicyUpdateMu.Unlock()
+	}
+	if key == operation_setting.ChannelRetryPolicyOption || key == operation_setting.LiveModelProbeSettingOption {
+		relayOptionsUpdateMu.Lock()
+		defer relayOptionsUpdateMu.Unlock()
 	}
 	if key == "RetryTimes" {
 		if _, err := ParseRetryTimes(value); err != nil {
@@ -274,12 +294,20 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if len(values) == 0 {
 		return nil
 	}
-	if value, ok := values[operation_setting.ChannelRetryPolicyOption]; ok {
-		if err := operation_setting.ValidateChannelRetryPolicy(value); err != nil {
+	policy, hasRetryPolicy := values[operation_setting.ChannelRetryPolicyOption]
+	if hasRetryPolicy {
+		if err := operation_setting.ValidateChannelRetryPolicy(policy); err != nil {
 			return err
 		}
-		channelRetryPolicyUpdateMu.Lock()
-		defer channelRetryPolicyUpdateMu.Unlock()
+	}
+	for key, value := range values {
+		if err := validateLiveModelProbeOption(key, value); err != nil {
+			return err
+		}
+	}
+	if _, hasLiveProbe := values[operation_setting.LiveModelProbeSettingOption]; hasRetryPolicy || hasLiveProbe {
+		relayOptionsUpdateMu.Lock()
+		defer relayOptionsUpdateMu.Unlock()
 	}
 	if value, ok := values["RetryTimes"]; ok {
 		if _, err := ParseRetryTimes(value); err != nil {
@@ -328,6 +356,16 @@ func updateOptionMap(key string, value string) (err error) {
 		}
 		common.OptionMap[key] = value
 		return nil
+	}
+	if key == operation_setting.LiveModelProbeSettingOption {
+		if err := operation_setting.SetLiveModelProbeSettings(value); err != nil {
+			return err
+		}
+		common.OptionMap[key] = value
+		return nil
+	}
+	if strings.HasPrefix(key, operation_setting.LiveModelProbeSettingOption+".") {
+		return validateLiveModelProbeOption(key, value)
 	}
 	common.OptionMap[key] = value
 

@@ -226,6 +226,10 @@ type RelayInfo struct {
 
 	Request dto.Request
 
+	LiveModelProbeEstimate *LiveModelProbeEstimate
+	LiveModelProbe         *LiveModelProbeAttempt
+	LiveProbeStreamEnd     LiveProbeStreamEnd
+
 	// RequestConversionChain records request format conversions in order, e.g.
 	// ["openai", "openai_responses"] or ["openai", "claude"].
 	RequestConversionChain []types.RelayFormat

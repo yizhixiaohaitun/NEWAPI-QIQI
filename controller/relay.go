@@ -58,13 +58,12 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
-		err = relay.GeminiEmbeddingHandler(c, info)
-	} else {
-		err = relay.GeminiHelper(c, info)
+	switch info.Request.(type) {
+	case *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest:
+		return relay.GeminiEmbeddingHandler(c, info)
+	default:
+		return relay.GeminiHelper(c, info)
 	}
-	return err
 }
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
@@ -206,6 +205,20 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	requestUpstreamCtx, cancelRequestUpstream := newRelayRequestUpstreamContext(c.Request.Context(), relayInfo, relayFormat)
 	defer cancelRequestUpstream()
 
+	requestedStream := relayInfo.IsStream
+	var fullProbeMeta *types.TokenCountMeta
+	if needSensitiveCheck || needCountToken {
+		fullProbeMeta = meta
+	}
+	var probeReports []*service.LiveModelProbeReport
+	var successfulChannel int
+	var probeRetryGranted bool
+	defer func() {
+		for _, report := range probeReports {
+			report.Submit(successfulChannel)
+		}
+	}()
+
 	for retryParam.GetRetry() <= retryLimit {
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			newAPIError = service.NewClientClosedRequestError(requestErr)
@@ -222,10 +235,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.AdaptiveTransportDispatched = false
 		c.Set("upstream_first_byte_timeout", false)
 		c.Set("upstream_stream_error_before_commit", false)
+		if retryParam.LiveProbeRetry {
+			// A provider may have changed IsStream based on its response, not the request.
+			relayInfo.IsStream = requestedStream
+		}
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
-			newAPIError = channelErr
+			if !isLiveTokenProbeMismatch(newAPIError) {
+				newAPIError = channelErr
+			}
 			break
 		}
 
@@ -241,6 +260,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
+		service.StartLiveModelProbeAttempt(c, relayInfo, channel.Id, channel.Name, fullProbeMeta)
 
 		// Each channel attempt gets its own cancel handle, while inheriting the
 		// single request-wide deadline above. Idle stream cutoffs can therefore
@@ -248,8 +268,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		var attempt *streamRaceAttempt
 		var racedBackups []*model.Channel
 		if retryParam.GetRetry() == 0 && retryLimit > 0 && hedgeDelayMS > 0 {
-			attempt, racedBackups = raceRelayStream(c, relayInfo, channel, requestUpstreamCtx, bodyStorage,
-				time.Duration(hedgeDelayMS)*time.Millisecond, hedgeSameChannelFirst, retryLimit)
+			var raceProbeReports []*service.LiveModelProbeReport
+			attempt, racedBackups, raceProbeReports = raceRelayStream(c, relayInfo, channel, requestUpstreamCtx, bodyStorage,
+				time.Duration(hedgeDelayMS)*time.Millisecond, hedgeSameChannelFirst, retryLimit, fullProbeMeta)
+			probeReports = append(probeReports, raceProbeReports...)
 			for range racedBackups {
 				// Each delayed attempt consumes a slot from the shared retry budget.
 				retryParam.IncreaseRetry()
@@ -278,6 +300,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			upstreamContextErr = upstreamCtx.Err()
 			firstByteTimedOut = relayInfo.FirstByteWatch != nil && relayInfo.FirstByteWatch.Finish()
 			cancelUpstream()
+			if report := service.CollectLiveModelProbeReport(relayInfo); report != nil {
+				probeReports = append(probeReports, report)
+			}
 		}
 		if newAPIError.IsDownstreamWriteError() {
 			// The failure is local even if canceling the upstream woke a timer.
@@ -287,7 +312,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		requestContextErr := c.Request.Context().Err()
-		if firstByteTimedOut && requestContextErr == nil && requestUpstreamCtx.Err() == nil {
+		if firstByteTimedOut && !isLiveTokenProbeMismatch(newAPIError) && requestContextErr == nil && requestUpstreamCtx.Err() == nil {
 			newAPIError = types.NewErrorWithStatusCode(errors.New("upstream timed out before the first response byte"), types.ErrorCodeFirstByteTimeout, http.StatusGatewayTimeout)
 			if !c.Writer.Written() {
 				c.Set("upstream_first_byte_timeout", true)
@@ -306,6 +331,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// A completed handler may finish billing after the client has read the
 		// response and closed its connection. Do not turn success into a 499.
 		if newAPIError == nil && !firstByteTimedOut {
+			if len(probeReports) != 0 && relayInfo.LiveProbeStreamEnd != relaycommon.LiveProbeStreamUnconfirmed {
+				stream := relayInfo.StreamStatus
+				// A partial stream can still be delivered and billed. Do not claim it
+				// was a successful replacement on the strength of HTTP 200 or EOF.
+				if stream == nil || (stream.IsNormalEnd() && stream.EndError == nil &&
+					!stream.HasErrors() && len(stream.UpstreamErrors()) == 0) {
+					successfulChannel = channel.Id
+				}
+			}
 			relayInfo.LastError = nil
 			return
 		}
@@ -325,6 +359,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if c.GetBool("upstream_first_byte_timeout") && retryLimit < 1 {
 			retryLimit = 1
 		}
+		probeMismatch := isLiveTokenProbeMismatch(newAPIError)
+		if probeMismatch {
+			// A usage discrepancy is channel-wide, not a bad key. Do not
+			// rotate its next key or select it through an overlapping group.
+			service.MarkChannelFailed(c, channel.Id)
+			if !probeRetryGranted && retryLimit <= retryParam.GetRetry() && canRetryLiveTokenProbe(c) && retryParam.GetRetry() < int(^uint(0)>>1) {
+				retryLimit = retryParam.GetRetry() + 1
+				probeRetryGranted = true
+			}
+		}
 
 		isMultiKey := channel.ChannelInfo.IsMultiKey
 		if attempt != nil {
@@ -335,7 +379,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if (attempt != nil && c.Writer.Written()) || !shouldRetry(c, newAPIError, retryLimit-retryParam.GetRetry()) {
 			break
 		}
-		if !isMultiKey {
+		if probeMismatch {
+			retryParam.LiveProbeRetry = true
+			relayInfo.ResetFirstResponseTime()
+			helper.ResetEventStreamHeaders(c)
+		} else if !isMultiKey {
 			service.MarkChannelFailed(c, channel.Id)
 		}
 		for _, backup := range racedBackups {
@@ -470,6 +518,23 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	return channel, nil
 }
 
+func isLiveTokenProbeMismatch(err *types.NewAPIError) bool {
+	return err != nil && err.GetErrorCode() == types.ErrorCodeChannelLiveTokenProbeMismatch
+}
+
+func canRetryLiveTokenProbe(c *gin.Context) bool {
+	if c == nil || c.Writer == nil || c.Writer.Written() || c.GetBool("upstream_moderation_committed") ||
+		c.Request == nil || c.Request.Context().Err() != nil || service.ShouldProtectResponsesStateAffinity(c) ||
+		service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
+		return false
+	}
+	if _, pinned := c.Get("specific_channel_id"); pinned {
+		return false
+	}
+	_, pinned := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
+	return !pinned
+}
+
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
 	if openaiErr == nil {
 		return false
@@ -479,6 +544,9 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	}
 	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 		return false
+	}
+	if isLiveTokenProbeMismatch(openaiErr) {
+		return retryTimes > 0 && canRetryLiveTokenProbe(c)
 	}
 	if service.IsResponsesStateResourceMismatchError(openaiErr) && service.ShouldProtectResponsesStateAffinity(c) {
 		return false

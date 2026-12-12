@@ -41,6 +41,9 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
+	if probeErr := checkLiveResponsesProbe(c, info, &responsesResp, nil); probeErr != nil {
+		return nil, probeErr
+	}
 	chatResult, err := relayconvert.ConvertResponse(c, info, types.RelayFormatOpenAI, &responsesResp)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
@@ -109,6 +112,9 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 			break
 		}
+		if info.LiveModelProbe != nil && streamResp.Item != nil && service.LiveModelProbeServerTool(streamResp.Item.Type) {
+			service.ProtectLiveModelProbeInput(info)
+		}
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
@@ -149,6 +155,9 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		}
 	}
 	accumulator.SupplementResponseOutput(finalResponse)
+	if probeErr := checkLiveResponsesProbe(c, info, finalResponse, nil); probeErr != nil {
+		return nil, probeErr
+	}
 
 	chatResult, err := relayconvert.ConvertResponse(c, info, types.RelayFormatOpenAI, finalResponse)
 	if err != nil {
@@ -228,6 +237,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if len(value.Choices) == 0 && value.Usage == nil {
 				return true
 			}
+			if service.LiveModelProbeRewritesInput(info) {
+				value.Usage = service.AdjustUsageForClient(info, value.Usage)
+			}
 			if err := helper.ObjectData(c, &value); err != nil {
 				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 				return false
@@ -236,6 +248,11 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		case *dto.ChatCompletionsStreamResponse:
 			if value == nil || (len(value.Choices) == 0 && value.Usage == nil) {
 				return true
+			}
+			if service.LiveModelProbeRewritesInput(info) && value.Usage != nil {
+				copy := *value
+				copy.Usage = service.AdjustUsageForClient(info, value.Usage)
+				value = &copy
 			}
 			if err := helper.ObjectData(c, value); err != nil {
 				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
@@ -293,6 +310,11 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		if probeErr := checkLiveResponsesProbe(c, info, streamResp.Response, streamResp.Item); probeErr != nil {
+			streamErr = probeErr
+			sr.Stop(streamErr)
+			return
+		}
 		results, err := relayconvert.ConvertStreamResponseChunk(c, info, state, &streamResp)
 		if err != nil {
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
@@ -321,8 +343,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		state.SetUsage(usage)
 	}
 
+	public := usage
+	if service.LiveModelProbeRewritesInput(info) {
+		public = service.AdjustUsageForClient(info, usage)
+		state.SetUsage(public)
+	}
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil {
-		info.ClaudeConvertInfo.Usage = usage
+		info.ClaudeConvertInfo.Usage = public
 	}
 	finalResults, err := relayconvert.FinalizeStreamResponse(c, info, state)
 	if err != nil {
@@ -334,13 +361,17 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	}
 	if info.RelayFormat == types.RelayFormatOpenAI && info.ShouldIncludeUsage && usage != nil {
-		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, info.UpstreamModelName, *usage)); err != nil {
+		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, info.UpstreamModelName, *public)); err != nil {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		helper.Done(c)
+	} else if info.RelayFormat == types.RelayFormatGemini && service.LiveModelProbeRewritesInput(info) {
+		if !sendGeminiResponse(geminiLiveProbeUsage(nil, public)) {
+			return nil, streamErr
+		}
 	}
 	return usage, nil
 }

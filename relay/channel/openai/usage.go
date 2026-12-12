@@ -1,12 +1,16 @@
 package openai
 
 import (
+	"cmp"
 	"encoding/json"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func patchOpenAIUsageMapForClient(raw map[string]json.RawMessage, adjusted *dto.Usage) {
@@ -24,6 +28,11 @@ func patchOpenAIUsageMapForClient(raw map[string]json.RawMessage, adjusted *dto.
 	}
 	if _, exists := raw["prompt_cache_hit_tokens"]; exists {
 		setPublicUsageValue(raw, "prompt_cache_hit_tokens", adjusted.PromptTokensDetails.CachedTokens)
+	}
+	if _, exists := raw["prompt_cache_miss_tokens"]; exists {
+		// DeepSeek's cache hit and miss partition its inclusive prompt total.
+		miss := max(0, max(0, adjusted.PromptTokens)-max(0, adjusted.PromptTokensDetails.CachedTokens))
+		setPublicUsageValue(raw, "prompt_cache_miss_tokens", miss)
 	}
 	if _, exists := raw["claude_cache_creation_5_m_tokens"]; exists {
 		setPublicUsageValue(raw, "claude_cache_creation_5_m_tokens", adjusted.ClaudeCacheCreation5mTokens)
@@ -125,23 +134,112 @@ func normalizedResponsesUsage(usage *dto.Usage) dto.Usage {
 }
 
 func normalizedClientUsage(usage *dto.Usage) *dto.Usage {
-	if usage == nil || usage.PromptTokens != 0 || usage.InputTokens == 0 {
+	if usage == nil {
+		return nil
+	}
+	useInputAlias := usage.PromptTokens == 0 && usage.InputTokens != 0
+	useOutputAlias := usage.CompletionTokens == 0 && usage.OutputTokens != 0
+	if !useInputAlias && !useOutputAlias {
 		return usage
 	}
 	clone := *usage
-	clone.PromptTokens = usage.InputTokens
-	clone.CompletionTokens = usage.OutputTokens
+	if useInputAlias {
+		clone.PromptTokens = usage.InputTokens
+		if usage.InputTokensDetails != nil {
+			clone.PromptTokensDetails = *usage.InputTokensDetails
+		}
+	}
+	if useOutputAlias {
+		clone.CompletionTokens = usage.OutputTokens
+	}
 	if clone.TotalTokens == 0 {
 		clone.TotalTokens = clone.PromptTokens + clone.CompletionTokens
-	}
-	if usage.InputTokensDetails != nil {
-		clone.PromptTokensDetails = *usage.InputTokensDetails
 	}
 	return &clone
 }
 
+// mergeLiveTextStreamUsage keeps the latest reported value of each cumulative
+// counter. Compatible upstreams can report input, output and caches on separate
+// frames, with zero placeholders for the counters they are not reporting yet.
+// Keep these snapshots upstream-original; client and billing each apply the cap.
+func mergeLiveTextStreamUsage(previous, current *dto.Usage) *dto.Usage {
+	snapshot := *current
+	if current.InputTokensDetails != nil {
+		snapshot.PromptTokensDetails = mergeStreamInputDetails(*current.InputTokensDetails, snapshot.PromptTokensDetails)
+	}
+	if previous != nil {
+		snapshot.PromptTokens = cmp.Or(current.PromptTokens, previous.PromptTokens)
+		snapshot.CompletionTokens = cmp.Or(current.CompletionTokens, previous.CompletionTokens)
+		snapshot.InputTokens = cmp.Or(current.InputTokens, previous.InputTokens)
+		snapshot.OutputTokens = cmp.Or(current.OutputTokens, previous.OutputTokens)
+		snapshot.PromptCacheHitTokens = cmp.Or(current.PromptCacheHitTokens, previous.PromptCacheHitTokens)
+		snapshot.ClaudeCacheCreation5mTokens = cmp.Or(current.ClaudeCacheCreation5mTokens, previous.ClaudeCacheCreation5mTokens)
+		snapshot.ClaudeCacheCreation1hTokens = cmp.Or(current.ClaudeCacheCreation1hTokens, previous.ClaudeCacheCreation1hTokens)
+		snapshot.PromptTokensDetails = mergeStreamInputDetails(previous.PromptTokensDetails, snapshot.PromptTokensDetails)
+		output, prior := current.CompletionTokenDetails, previous.CompletionTokenDetails
+		snapshot.CompletionTokenDetails = dto.OutputTokenDetails{
+			TextTokens:      cmp.Or(output.TextTokens, prior.TextTokens),
+			AudioTokens:     cmp.Or(output.AudioTokens, prior.AudioTokens),
+			ImageTokens:     cmp.Or(output.ImageTokens, prior.ImageTokens),
+			ReasoningTokens: cmp.Or(output.ReasoningTokens, prior.ReasoningTokens),
+		}
+		snapshot.UsageSemantic = cmp.Or(current.UsageSemantic, previous.UsageSemantic)
+		snapshot.UsageSource = cmp.Or(current.UsageSource, previous.UsageSource)
+		snapshot.Cost = cmp.Or(current.Cost, previous.Cost)
+	}
+	if current.InputTokensDetails != nil || previous != nil && previous.InputTokensDetails != nil {
+		details := snapshot.PromptTokensDetails
+		snapshot.InputTokensDetails = &details
+	}
+	if snapshot.TotalTokens == 0 || snapshot.PromptTokens != current.PromptTokens || snapshot.CompletionTokens != current.CompletionTokens {
+		snapshot.TotalTokens = common.QuotaFromFloat(float64(snapshot.PromptTokens) + float64(snapshot.CompletionTokens))
+	}
+	return &snapshot
+}
+
+func mergeStreamInputDetails(previous, current dto.InputTokenDetails) dto.InputTokenDetails {
+	return dto.InputTokenDetails{
+		CachedTokens:         cmp.Or(current.CachedTokens, previous.CachedTokens),
+		CachedCreationTokens: cmp.Or(current.CachedCreationTokens, previous.CachedCreationTokens),
+		CacheWriteTokens:     cmp.Or(current.CacheWriteTokens, previous.CacheWriteTokens),
+		TextTokens:           cmp.Or(current.TextTokens, previous.TextTokens),
+		AudioTokens:          cmp.Or(current.AudioTokens, previous.AudioTokens),
+		ImageTokens:          cmp.Or(current.ImageTokens, previous.ImageTokens),
+	}
+}
+
+// An audit frame must bypass reconstruction, including force_format and
+// provider-alias patches outside usage. Replace only the existing usage object.
+func patchChatAuditUsageForClient(data string, info *relaycommon.RelayInfo, usage *dto.Usage) string {
+	adjusted := service.AdjustUsageForClient(info, usage)
+	if adjusted == usage {
+		return data
+	}
+	rawUsage, ok := publicUsageObject(common.StringToByteSlice(gjson.Get(data, "usage").Raw))
+	if !ok {
+		return data
+	}
+	patchOpenAIUsageMapForClient(rawUsage, adjusted)
+	encoded, err := common.Marshal(rawUsage)
+	if err != nil {
+		return data
+	}
+	patched, err := sjson.SetRaw(data, "usage", string(encoded))
+	if err != nil {
+		return data
+	}
+	return patched
+}
+
 func patchOpenAIResponseUsageForClient(data string, info *relaycommon.RelayInfo, usage *dto.Usage) string {
 	normalized := normalizedClientUsage(usage)
+	if normalized != nil && service.LiveModelProbeRewritesInput(info) {
+		// The raw frame may use provider-specific cache aliases rather than
+		// prompt_tokens_details; use the same buckets as the billing snapshot.
+		cloned := *normalized
+		normalized = &cloned
+		applyUsagePostProcessing(info, normalized, common.StringToByteSlice(data))
+	}
 	adjusted := service.AdjustUsageForClient(info, normalized)
 	if adjusted == normalized {
 		return data

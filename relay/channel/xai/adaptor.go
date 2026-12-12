@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/QuantumNous/new-api/relay/constant"
@@ -65,6 +67,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, errors.New("request is nil")
 	}
 	if strings.HasSuffix(info.UpstreamModelName, "-search") {
+		service.ProtectLiveModelProbeInput(info)
 		info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-search")
 		request.Model = info.UpstreamModelName
 		toMap := request.ToMap()
@@ -72,6 +75,14 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			"mode": "on",
 		}
 		return toMap, nil
+	}
+	if p := info.LiveModelProbe; p != nil && !p.Uncertain && len(request.SearchParameters) != 0 && common.GetJsonType(request.SearchParameters) != "null" {
+		var options struct {
+			Mode string `json:"mode"`
+		}
+		if err := common.Unmarshal(request.SearchParameters, &options); err != nil || !strings.EqualFold(options.Mode, "off") {
+			service.ProtectLiveModelProbeInput(info)
+		}
 	}
 	if strings.HasPrefix(request.Model, "grok-3-mini") {
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {

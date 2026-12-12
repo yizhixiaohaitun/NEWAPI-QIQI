@@ -55,9 +55,19 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 		usage.CompletionTokens = imageCount * 1400
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-	// Overwrite the metadata-derived billing usage: effectiveBillingUsage prefers
-	// BillingUsage during settlement, so keeping the prompt-only metadata there
-	// would still bill zero completion tokens.
+	// effectiveBillingUsage prefers the billing snapshot. When the live cap
+	// relies on reported input, keep its original cache and modality buckets
+	// while filling only the missing output side for settlement.
+	if service.LiveModelProbeRewritesInput(info) && usage.BillingUsage != nil {
+		if native := usage.BillingUsage.GeminiUsageMetadata; native != nil && native.PromptTokenCount > 0 {
+			usage.BillingUsage = dto.CloneBillingUsage(usage.BillingUsage)
+			usage.BillingUsage.Estimated = true
+			native = usage.BillingUsage.GeminiUsageMetadata
+			native.CandidatesTokenCount = max(0, usage.CompletionTokens-native.ThoughtsTokenCount)
+			native.TotalTokenCount = usage.TotalTokens
+			return
+		}
+	}
 	usage.BillingUsage = dto.NewEstimatedGeminiChatBillingUsage(usage)
 }
 
@@ -76,16 +86,22 @@ func geminiResponseUsageText(response *dto.GeminiChatResponse) string {
 	return text.String()
 }
 
-func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) dto.Usage {
+func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse, data []byte) (*dto.Usage, *types.NewAPIError) {
 	metadata := response.GetUsageMetadata()
 	if dto.HasGeminiUsageMetadataTokens(metadata) {
 		usage := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
+		if info.LiveModelProbe != nil {
+			protectGeminiLiveProbeRequest(info)
+			if err := checkGeminiLiveProbe(c, info, response, string(data), &usage); err != nil {
+				return nil, err
+			}
+		}
 		patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), geminiResponseInlineImageCount(response))
-		return usage
+		return &usage, nil
 	}
 	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	attachEstimatedGeminiBillingUsage(usage)
-	return *usage
+	return usage, nil
 }
 
 func geminiResponseInlineImageCount(response *dto.GeminiChatResponse) int {
@@ -124,6 +140,9 @@ func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCom
 }
 
 func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
+	if info.RelayFormat == types.RelayFormatClaude && service.LiveModelProbeRewritesInput(info) {
+		return writeGeminiClaudeLiveFinalStream(c, info, resp)
+	}
 	streamData, err := common.Marshal(resp)
 	if err != nil {
 		return fmt.Errorf("failed to marshal stream response: %w", err)
@@ -133,10 +152,12 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 }
 
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
-	var usage = &dto.Usage{}
+	usage := &dto.Usage{}
 	var imageCount int
 	var hasBillableUsageMetadata bool
+	var streamProbeErr *types.NewAPIError
 	responseText := strings.Builder{}
+	protectGeminiLiveProbeRequest(info)
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
@@ -147,6 +168,43 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 		if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
+		}
+
+		// Observe the raw upstream snapshot before the callback can publish this
+		// frame, and before output fallback can mark its billing usage estimated.
+		metadata := geminiResponse.GetUsageMetadata()
+		var frameUsage *dto.Usage
+		if dto.HasGeminiUsageMetadataTokens(metadata) {
+			mapped := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
+			frameUsage = &mapped
+		}
+		if info.LiveModelProbe != nil {
+			if err := checkGeminiLiveProbe(c, info, &geminiResponse, data, frameUsage); err != nil {
+				streamProbeErr = err
+				sr.Stop(err)
+				return
+			}
+			if frameUsage != nil && service.LiveModelProbeRewritesInput(info) {
+				if reported := geminiUsageWithPreviousLivePrompt(metadata, usage.BillingUsage); reported != nil {
+					*frameUsage = buildUsageFromGeminiMetadata(reported, 0)
+				}
+				if info.RelayFormat == types.RelayFormatGemini {
+					public := service.AdjustUsageForClient(info, frameUsage)
+					if public != frameUsage {
+						var err error
+						data, err = rewriteGeminiStreamUsage(data, public)
+						if err != nil {
+							streamProbeErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+							sr.Stop(streamProbeErr)
+							return
+						}
+					}
+				}
+			}
+		}
+		if frameUsage != nil {
+			*usage = *frameUsage
+			hasBillableUsageMetadata = true
 		}
 
 		// 统计图片数量
@@ -161,17 +219,13 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 		}
 
-		// 更新使用量统计
-		if metadata := geminiResponse.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
-			mappedUsage := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
-			*usage = mappedUsage
-			hasBillableUsageMetadata = true
-		}
-
 		if !callback(data, &geminiResponse) {
 			sr.Stop(fmt.Errorf("gemini callback stopped"))
 		}
 	})
+	if streamProbeErr != nil {
+		return nil, streamProbeErr
+	}
 
 	// 流异常结束且 0 上游数据：按失败处理（原逻辑此时 usage 为空、扣费为 0，
 	// 但会按成功返回；改为返回错误让上层 shouldRetry/换渠道接管）
@@ -314,9 +368,11 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	usage, probeErr := buildUsageFromGeminiResponse(c, info, &geminiResponse, responseBody)
+	if probeErr != nil {
+		return nil, probeErr
+	}
 	if len(geminiResponse.Candidates) == 0 {
-		usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
-
 		var newAPIError *types.NewAPIError
 		if geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
@@ -347,13 +403,11 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 				"error": newAPIError.ToOpenAIError(),
 			})
 		}
-		return &usage, nil
+		return usage, nil
 	}
 	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
 	fullTextResponse.Model = info.UpstreamModelName
-	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
-
-	fullTextResponse.Usage = usage
+	fullTextResponse.Usage = *usage
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
@@ -377,7 +431,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	return &usage, nil
+	return usage, nil
 }
 
 func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {

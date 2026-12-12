@@ -21,11 +21,15 @@ import (
 
 // 辅助函数
 func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
+	return handleStreamFormat(c, info, data, forceFormat, thinkToContent, nil)
+}
+
+func handleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool, reportedUsage *dto.Usage) error {
 	info.SendResponseCount++
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
-		return sendStreamData(c, info, data, forceFormat, thinkToContent)
+		return sendStreamData(c, info, data, forceFormat, thinkToContent, reportedUsage)
 	case types.RelayFormatClaude:
 		return handleClaudeFormat(c, data, info)
 	case types.RelayFormatGemini:
@@ -52,10 +56,27 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 	if !ok {
 		return fmt.Errorf("expected Claude stream responses, got %T", result.Value)
 	}
-	for _, resp := range claudeResponses {
-		helper.ClaudeData(c, *resp)
-	}
+	sendClaudeStreamResponses(c, info, claudeResponses)
 	return nil
+}
+
+func sendClaudeStreamResponses(c *gin.Context, info *relaycommon.RelayInfo, responses []*dto.ClaudeResponse) {
+	probedChat := info.LiveModelProbe != nil && info.GetFinalRequestRelayFormat() == types.RelayFormatOpenAI
+	for _, response := range responses {
+		if usage := response.Usage; probedChat && usage != nil && usage.BillingUsage != nil {
+			if chat := usage.BillingUsage.OpenAIUsage; chat != nil && chat.UsageSemantic != dto.BillingUsageSemanticAnthropic {
+				legacySeparateCaches := chat.UsageSource == "" && chat.UsageSemantic == "" &&
+					(chat.ClaudeCacheCreation5mTokens > 0 || chat.ClaudeCacheCreation1hTokens > 0)
+				if !legacySeparateCaches {
+					// Chat's prompt total includes cached input. Claude clients
+					// add the two cache fields to input_tokens themselves.
+					withoutReads := max(0, max(0, chat.PromptTokens)-max(0, usage.CacheReadInputTokens))
+					usage.InputTokens = max(0, withoutReads-max(0, usage.CacheCreationInputTokens))
+				}
+			}
+		}
+		_ = helper.ClaudeData(c, *response)
+	}
 }
 
 func handleGeminiFormat(c *gin.Context, data string, info *relaycommon.RelayInfo) error {
@@ -65,6 +86,11 @@ func handleGeminiFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 		return err
 	}
 
+	var public *dto.Usage
+	if service.LiveModelProbeRewritesInput(info) && streamResponse.Usage != nil {
+		public = service.AdjustUsageForClient(info, streamResponse.Usage)
+		streamResponse.Usage = public
+	}
 	result, err := relayconvert.ConvertStreamResponse(c, info, types.RelayFormatGemini, &streamResponse)
 	if err != nil {
 		return err
@@ -74,6 +100,9 @@ func handleGeminiFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 		return fmt.Errorf("expected Gemini stream response, got %T", result.Value)
 	}
 
+	if public != nil {
+		geminiResponse = geminiLiveProbeUsage(geminiResponse, public)
+	}
 	// 如果返回 nil，表示没有实际内容，跳过发送
 	if geminiResponse == nil {
 		return nil
@@ -108,22 +137,39 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
-func processTokenData(relayMode int, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
-	switch relayMode {
-	case relayconstant.RelayModeChatCompletions:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			return err
+type chatStreamObservation struct {
+	usage      *dto.Usage
+	model      string
+	hasContent bool
+	usageOnly  bool
+}
+
+func processTokenData(info *relaycommon.RelayInfo, data string, responseTextBuilder *strings.Builder, toolCount *int) (chatStreamObservation, error) {
+	before := responseTextBuilder.Len()
+	if info.RelayMode == relayconstant.RelayModeCompletions {
+		var streamResponse struct {
+			dto.CompletionsStreamResponse
+			Usage *dto.Usage `json:"usage"`
+			Model string     `json:"model"`
 		}
-		return ProcessStreamResponse(streamResponse, responseTextBuilder, toolCount)
-	case relayconstant.RelayModeCompletions:
-		var streamResponse dto.CompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			return err
+			return chatStreamObservation{}, err
 		}
-		processCompletionsStreamResponse(streamResponse, responseTextBuilder)
+		processCompletionsStreamResponse(streamResponse.CompletionsStreamResponse, responseTextBuilder)
+		return chatStreamObservation{streamResponse.Usage, streamResponse.Model, responseTextBuilder.Len() > before, len(streamResponse.Choices) == 0}, nil
 	}
-	return nil
+
+	// A Claude or Gemini ingress retains its original mode, but this adaptor
+	// requested Chat Completions and must inspect the upstream Chat chunks.
+	if info.RelayMode != relayconstant.RelayModeChatCompletions && info.RelayFormat != types.RelayFormatClaude && info.RelayFormat != types.RelayFormatGemini {
+		return chatStreamObservation{}, nil
+	}
+	var streamResponse dto.ChatCompletionsStreamResponse
+	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+		return chatStreamObservation{}, err
+	}
+	err := ProcessStreamResponse(streamResponse, responseTextBuilder, toolCount)
+	return chatStreamObservation{streamResponse.Usage, streamResponse.Model, responseTextBuilder.Len() > before, len(streamResponse.Choices) == 0}, err
 }
 
 func processCompletionsStreamResponse(streamResponse dto.CompletionsStreamResponse, responseTextBuilder *strings.Builder) {
@@ -147,9 +193,9 @@ func handleLastResponse(lastStreamData string, responseId *string, createAt *int
 	*systemFingerprint = lastStreamResponse.GetSystemFingerprint()
 	*model = lastStreamResponse.Model
 
-	if service.ValidUsage(lastStreamResponse.Usage) {
+	if reported := normalizedClientUsage(lastStreamResponse.Usage); service.ValidUsage(reported) {
 		*containStreamUsage = true
-		*usage = lastStreamResponse.Usage
+		*usage = reported
 		if !info.ShouldIncludeUsage {
 			*shouldSendLastResp = lo.SomeBy(lastStreamResponse.Choices, func(choice dto.ChatCompletionsStreamResponseChoice) bool {
 				return choice.Delta.GetContentString() != "" || choice.Delta.GetReasoningContent() != ""
@@ -182,6 +228,10 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		}
 
 		info.ClaudeConvertInfo.Usage = service.AdjustUsageForClient(info, usage)
+		if service.LiveModelProbeRewritesInput(info) || (info.LiveModelProbe != nil && containStreamUsage) {
+			// Use the same normalized reported snapshot as settlement, including cache aliases.
+			streamResponse.Usage = info.ClaudeConvertInfo.Usage
+		}
 
 		result, err := relayconvert.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 		info.ClaudeConvertInfo.Usage = usage
@@ -194,9 +244,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			common.SysLog(fmt.Sprintf("expected Claude stream responses, got %T", result.Value))
 			return
 		}
-		for _, resp := range claudeResponses {
-			_ = helper.ClaudeData(c, *resp)
-		}
+		sendClaudeStreamResponses(c, info, claudeResponses)
 		info.ClaudeConvertInfo.Done = true
 
 	case types.RelayFormatGemini:
@@ -211,6 +259,14 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		// 而包含最后一段文本输出的响应（倒数第二个）的 finishReason 为 null
 		// 暂不知是否有程序会不兼容。
 
+		var public *dto.Usage
+		if service.LiveModelProbeRewritesInput(info) || (info.LiveModelProbe != nil && containStreamUsage) {
+			// Chat often ends with an independent usage frame. The Gemini
+			// converter skips empty choices; still publish real usage, even
+			// when the probe permits it unchanged.
+			public = service.AdjustUsageForClient(info, usage)
+			streamResponse.Usage = public
+		}
 		result, err := relayconvert.ConvertStreamResponse(c, info, types.RelayFormatGemini, &streamResponse)
 		if err != nil {
 			common.SysLog("error converting Gemini stream response: " + err.Error())
@@ -222,6 +278,9 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			return
 		}
 
+		if public != nil {
+			geminiResponse = geminiLiveProbeUsage(geminiResponse, public)
+		}
 		// openai 流响应开头的空数据
 		if geminiResponse == nil {
 			return

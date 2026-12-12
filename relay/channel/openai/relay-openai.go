@@ -21,16 +21,20 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
+func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool, reportedUsage *dto.Usage) error {
 	if data == "" {
 		return nil
 	}
 
-	var usageEnvelope struct {
-		Usage *dto.Usage `json:"usage"`
-	}
-	if common.UnmarshalJsonStr(data, &usageEnvelope) == nil && usageEnvelope.Usage != nil {
-		data = patchOpenAIResponseUsageForClient(data, info, usageEnvelope.Usage)
+	if reportedUsage != nil && service.LiveModelProbeRewritesInput(info) {
+		data = patchOpenAIResponseUsageForClient(data, info, reportedUsage)
+	} else {
+		var usageEnvelope struct {
+			Usage *dto.Usage `json:"usage"`
+		}
+		if common.UnmarshalJsonStr(data, &usageEnvelope) == nil && usageEnvelope.Usage != nil {
+			data = patchOpenAIResponseUsageForClient(data, info, usageEnvelope.Usage)
+		}
 	}
 
 	if !forceFormat && !thinkToContent {
@@ -117,10 +121,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	defer service.CloseResponseBodyGracefully(resp)
 
-	// Hold role/empty preamble frames until real output, so an HTTP-200 SSE
-	// error can return to channel retry without leaking a failed attempt.
+	// The live probe also needs to hold role/empty preambles until output.
+	// Sharing the buffer must not enable generic SSE error retry.
+	retryStreamErrors := operation_setting.IsResponsesStreamErrorRetryEnabled()
 	var retryWriter *upstreamStreamRetryWriter
-	if operation_setting.IsResponsesStreamErrorRetryEnabled() {
+	if retryStreamErrors || info.LiveModelProbe.CanEnforce() {
 		originalWriter := c.Writer
 		retryWriter = newUpstreamStreamRetryWriter(originalWriter)
 		c.Writer = retryWriter
@@ -136,21 +141,46 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var usage = &dto.Usage{}
+	var reportedUsage, pendingUsage *dto.Usage
 	var lastStreamData string
 	var secondLastStreamData string // 存储倒数第二个stream data，用于音频模型
 
 	// 检查是否为音频模型
 	isAudioModel := strings.Contains(strings.ToLower(model), "audio")
 
+	var pendingContent, sentContent bool
+	flushPending := func(sr *helper.StreamResult) {
+		if lastStreamData == "" {
+			return
+		}
+		size, errorCount := c.Writer.Size(), len(c.Errors)
+		if err := handleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent, pendingUsage); err != nil {
+			sr.Error(err)
+		} else if pendingContent && len(c.Errors) == errorCount && c.Writer.Written() && c.Writer.Size() > size {
+			sentContent = true
+		}
+		if isAudioModel {
+			secondLastStreamData = lastStreamData
+		}
+		lastStreamData = ""
+		pendingUsage = nil
+	}
+
+	observeUsage := func(data string, upstream *dto.Usage, model string, afterAuditContent bool) *types.NewAPIError {
+		reported := *normalizedClientUsage(upstream)
+		applyUsagePostProcessing(info, &reported, common.StringToByteSlice(data))
+		reportedUsage = mergeLiveTextStreamUsage(reportedUsage, &reported)
+		// Only the current upstream frame is new probe evidence. The cumulative
+		// snapshot is for settlement and usage presentation, not a new report.
+		if afterAuditContent {
+			return service.CheckLiveModelProbeStreamUsageAfterContent(c, info, &reported, model)
+		}
+		return service.CheckLiveModelProbe(c, info, &reported, model)
+	}
+
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		moderationFrame := streamDataContainsModerationMetadata(data)
-		if moderationFrame {
-			if lastStreamData != "" {
-				if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
-					sr.Error(err)
-				}
-				lastStreamData = ""
-			}
+		if streamDataContainsModerationMetadata(data) {
+			flushPending(sr)
 			c.Set("upstream_moderation_committed", true)
 			// Moderation metadata is meaningful upstream output even without
 			// visible choices. Commit buffered preamble first, then forward the
@@ -163,9 +193,29 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 					return
 				}
 			}
+			if info.LiveModelProbe != nil {
+				protectLiveChatToolUsage(info, data)
+				var auditFrame struct {
+					dto.GeneralErrorResponse
+					Usage *dto.Usage `json:"usage"`
+					Model string     `json:"model"`
+				}
+				if common.UnmarshalJsonStr(data, &auditFrame) == nil && auditFrame.Usage != nil {
+					// Judge only the isolated usage object. An audit frame or
+					// committed headers alone are not delivered ordinary content.
+					afterContent := sentContent && auditFrame.Error == nil
+					streamErr = observeUsage(data, auditFrame.Usage, auditFrame.Model, afterContent)
+					if streamErr != nil {
+						sr.Stop(streamErr)
+						return
+					}
+					if afterContent && service.LiveModelProbeRewritesInput(info) {
+						data = patchChatAuditUsageForClient(data, info, reportedUsage)
+					}
+				}
+			}
 			if err := helper.StringData(c, data); err != nil {
 				sr.Error(err)
-				return
 			}
 			return
 		}
@@ -173,18 +223,39 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if common.UnmarshalJsonStr(data, &envelope) == nil {
 			if upstreamError := envelope.TryToOpenAIError(); upstreamError != nil {
 				info.StreamStatus.RecordUpstreamError(types.WithOpenAIError(*upstreamError, responsesStreamErrorStatus(upstreamError)))
-				if retryWriter != nil && !retryWriter.committed {
+				if retryStreamErrors && !retryWriter.committed {
 					streamErr = types.WithOpenAIError(*upstreamError, responsesStreamErrorStatus(upstreamError))
 					markResponsesStreamErrorBeforeCommit(c, info)
 					sr.Stop(streamErr)
 					return
 				}
-				// Once output is visible, keep the original partial stream contract.
-				// It must never be replayed on another channel.
+				// Keep the original partial stream when generic retry is disabled
+				// or output has already been committed.
 				sr.Error(types.WithOpenAIError(*upstreamError, responsesStreamErrorStatus(upstreamError)))
 			}
 		}
-		if retryWriter != nil && !retryWriter.committed && chatStreamDataCommitsOutput(data) {
+		frame, parseErr := processTokenData(info, data, &responseTextBuilder, &toolCount)
+		if parseErr != nil {
+			logger.LogError(c, "error processing stream token data: "+parseErr.Error())
+			sr.Error(parseErr)
+		}
+		var frameUsage *dto.Usage
+		if info.LiveModelProbe != nil {
+			protectLiveChatToolUsage(info, data)
+			if frame.usage != nil {
+				// Flush the preceding frame before judging this usage. An empty
+				// role still stays buffered; ordinary content must not be replayed.
+				flushPending(sr)
+				afterAuditContent := sentContent && frame.usageOnly && envelope.Error == nil && c.GetBool("upstream_moderation_committed")
+				streamErr = observeUsage(data, frame.usage, frame.model, afterAuditContent)
+				if streamErr != nil {
+					sr.Stop(streamErr)
+					return
+				}
+				frameUsage = reportedUsage
+			}
+		}
+		if retryWriter != nil && !retryWriter.committed && (envelope.Error != nil || chatStreamDataCommitsOutput(data)) {
 			// Commit time is the real first byte; keep the scanner's received count.
 			received := info.ReceivedResponseCount
 			info.ResetFirstResponseTime()
@@ -196,24 +267,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				return
 			}
 		}
-		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
-				common.SysLog("error handling stream format: " + err.Error())
-				sr.Error(err)
-			}
-		}
-		if len(data) > 0 {
-			// 对音频模型，保存倒数第二个stream data
-			if isAudioModel && lastStreamData != "" {
-				secondLastStreamData = lastStreamData
-			}
-
-			lastStreamData = data
-			if err := processTokenData(info.RelayMode, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, "error processing stream token data: "+err.Error())
-				sr.Error(err)
-			}
-		}
+		flushPending(sr)
+		lastStreamData = data
+		pendingUsage = frameUsage
+		pendingContent = frame.hasContent && envelope.Error == nil
 	})
 
 	if streamErr != nil {
@@ -245,14 +302,21 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	// 处理最后的响应
 	shouldSendLastResp := true
-	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-		&containStreamUsage, info, &shouldSendLastResp); err != nil {
-		logger.LogError(c, fmt.Sprintf("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	if lastStreamData != "" {
+		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+			&containStreamUsage, info, &shouldSendLastResp); err != nil {
+			logger.LogError(c, fmt.Sprintf("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+		}
+	}
+
+	if service.ValidUsage(reportedUsage) {
+		usage = reportedUsage
+		containStreamUsage = true
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		if shouldSendLastResp {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent, pendingUsage)
 		}
 	}
 
@@ -319,6 +383,16 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		forceFormat = true
 	}
 
+	// Use one normalized reported snapshot for both the probe and settlement.
+	// Aliases are real usage, not a reason to replace the upstream counts.
+	simpleResponse.Usage = *normalizedClientUsage(&simpleResponse.Usage)
+	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
+	if info.LiveModelProbe != nil {
+		protectLiveChatToolUsage(info, string(responseBody))
+		if probeErr := service.CheckLiveModelProbe(c, info, &simpleResponse.Usage, simpleResponse.Model); probeErr != nil {
+			return nil, probeErr
+		}
+	}
 	usageModified := false
 	if simpleResponse.Usage.PromptTokens == 0 {
 		completionTokens := simpleResponse.Usage.CompletionTokens
@@ -333,10 +407,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			CompletionTokens: completionTokens,
 			TotalTokens:      info.GetEstimatePromptTokens() + completionTokens,
 		}
+		applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
 		usageModified = true
 	}
 
-	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
 	settlementUsage := simpleResponse.Usage
 	publicUsage := service.AdjustUsageForClient(info, &simpleResponse.Usage)
 	if publicUsage != &simpleResponse.Usage {

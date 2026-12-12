@@ -99,6 +99,8 @@ func (w *upstreamStreamRetryWriter) Size() int {
 	return w.buffer.Len()
 }
 
+func (w *upstreamStreamRetryWriter) Committed() bool { return w.committed }
+
 func (w *upstreamStreamRetryWriter) Commit() error {
 	if w.committed {
 		return nil

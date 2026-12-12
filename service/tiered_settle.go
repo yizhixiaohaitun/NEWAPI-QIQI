@@ -105,7 +105,16 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 		requestInput = *relayInfo.BillingRequestInput
 	}
 
-	tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
+	// Auto can settle in a different group than it reserved in. Use the
+	// selected attempt's effective ratio without changing the frozen estimate
+	// (including the fallback below) or expression inputs.
+	settlementSnap := snap
+	if group := relayInfo.UsingGroup; relayInfo.TokenGroup == "auto" && group != "" && group != "auto" {
+		attemptSnap := *snap
+		attemptSnap.GroupRatio = relayInfo.PriceData.GroupRatioInfo.GroupRatio
+		settlementSnap = &attemptSnap
+	}
+	tr, err := billingexpr.ComputeTieredQuotaWithRequest(settlementSnap, params, requestInput)
 	if err != nil {
 		quota = relayInfo.FinalPreConsumedQuota
 		if quota <= 0 {

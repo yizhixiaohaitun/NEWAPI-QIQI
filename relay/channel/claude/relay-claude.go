@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func stopReasonClaude2OpenAI(reason string) string {
@@ -212,6 +213,37 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 	return relayconvert.FormatClaudeResponseInfo(claudeResponse, oaiResponse, claudeInfo)
 }
 
+func protectClaudeLiveProbeTools(info *relaycommon.RelayInfo, response *dto.ClaudeResponse, data string) {
+	if info.LiveModelProbe == nil || info.LiveModelProbe.Uncertain {
+		return
+	}
+	isHostedTool := func(kind string) bool {
+		return kind == "server_tool_use" || service.LiveModelProbeServerTool(kind)
+	}
+	if response.ContentBlock != nil && isHostedTool(response.ContentBlock.Type) {
+		service.ProtectLiveModelProbeInput(info)
+		return
+	}
+	for _, part := range response.Content {
+		if isHostedTool(part.Type) {
+			service.ProtectLiveModelProbeInput(info)
+			return
+		}
+	}
+	// Compatible providers can add hosted-tool counters not in ClaudeUsage.
+	if strings.Contains(data, `"server_tool_use"`) {
+		for _, path := range []string{"usage.server_tool_use", "message.usage.server_tool_use"} {
+			gjson.Get(data, path).ForEach(func(_, value gjson.Result) bool {
+				if value.Int() <= 0 {
+					return true
+				}
+				service.ProtectLiveModelProbeInput(info)
+				return false
+			})
+		}
+	}
+}
+
 func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
@@ -235,6 +267,20 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if stopDetails != nil && strings.TrimSpace(stopDetails.Explanation) != "" {
 		claudeInfo.ResponseText.WriteString(stopDetails.Explanation)
 	}
+	if info.LiveModelProbe != nil {
+		protectClaudeLiveProbeTools(info, &claudeResponse, data)
+		actualModel, reported := claudeInfo.Model, claudeResponse.Usage
+		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
+			actualModel, reported = claudeResponse.Message.Model, claudeResponse.Message.Usage
+		} else if claudeResponse.Type == "message_delta" && reported != nil {
+			// A delta typically only reports output; carry over the provider's
+			// raw input/cache buckets, not the usage sent to the client.
+			reported = buildMessageDeltaPatchUsage(&claudeResponse, claudeInfo)
+		}
+		if probeErr := service.CheckLiveClaudeModelProbe(c, info, reported, actualModel); probeErr != nil {
+			return probeErr
+		}
+	}
 	if info.ClaimStreamOutput != nil && !c.Writer.Written() {
 		switch {
 		case claudeResponse.Type == "error":
@@ -246,6 +292,9 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		case claudeResponse.Type == "message_stop":
 			return types.NewErrorWithStatusCode(errors.New("upstream stream ended before effective output"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 		}
+	}
+	if claudeResponse.Type == "message_stop" {
+		info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamComplete
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
@@ -304,6 +353,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return nil
 		}
 
+		if service.LiveModelProbeRewritesInput(info) && response.Usage != nil {
+			public := service.AdjustUsageForClient(info, claudeInfo.Usage)
+			openAIUsage := buildOpenAIStyleUsageFromClaudeUsage(public)
+			response.Usage = &openAIUsage
+		}
 		err = helper.ObjectData(c, response)
 		if err != nil {
 			logger.LogError(c, "send_stream_response_failed: "+err.Error())
@@ -394,6 +448,7 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 }
 
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
+	info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamUnconfirmed
 	claudeInfo := &ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
 		Created:      common.GetTimestamp(),
@@ -434,6 +489,12 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			status = httpResp.StatusCode
 		}
 		return types.WithClaudeError(*claudeError, status)
+	}
+	if info.LiveModelProbe != nil {
+		protectClaudeLiveProbeTools(info, &claudeResponse, string(data))
+		if probeErr := service.CheckLiveClaudeModelProbe(c, info, claudeResponse.Usage, claudeResponse.Model); probeErr != nil {
+			return probeErr
+		}
 	}
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason)
 	if claudeInfo.Usage == nil {

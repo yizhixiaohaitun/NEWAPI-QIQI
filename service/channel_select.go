@@ -17,6 +17,9 @@ type RetryParam struct {
 	ModelName   string
 	RequestPath string
 	Retry       *int
+
+	// A live-probe rejection can revisit a group, but never a rejected channel.
+	LiveProbeRetry bool
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -133,6 +136,23 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
 		logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
 		return channel, autoGroup, nil
+	}
+
+	// Keep cross-group priority but consider healthy channels in visited groups
+	// before reporting that a probe has no replacement.
+	if param.LiveProbeRetry && crossGroupRetry {
+		for i, group := range autoGroups {
+			if !visitedGroups[group] {
+				continue
+			}
+			channel, _ := model.GetRandomSatisfiedChannelExcluding(group, param.ModelName, 0, param.RequestPath, failedChannels)
+			if channel != nil {
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupVisited, visitedGroups)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, group)
+				return channel, group, nil
+			}
+		}
 	}
 
 	// Preserve the exhausted position so another call cannot wrap around and

@@ -97,14 +97,17 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	if info.ChannelSetting.SystemPrompt != "" {
 		if request.SystemInstructions == nil {
+			service.AddLiveModelProbeSystemPrompt(info, true)
 			request.SystemInstructions = &dto.GeminiChatContent{
 				Parts: []dto.GeminiPart{
 					{Text: info.ChannelSetting.SystemPrompt},
 				},
 			}
 		} else if len(request.SystemInstructions.Parts) == 0 {
+			service.AddLiveModelProbeSystemPrompt(info, true)
 			request.SystemInstructions.Parts = []dto.GeminiPart{{Text: info.ChannelSetting.SystemPrompt}}
 		} else if info.ChannelSetting.SystemPromptOverride {
+			service.AddLiveModelProbeSystemPrompt(info, false)
 			common.SetContextKey(c, constant.ContextKeySystemPromptOverride, true)
 			merged := false
 			for i := range request.SystemInstructions.Parts {

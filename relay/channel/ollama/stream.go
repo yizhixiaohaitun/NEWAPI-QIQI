@@ -104,9 +104,18 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var responseId = common.GetUUID()
 	var created = time.Now().Unix()
 	var toolCallIndex int
-	start := helper.GenerateStartEmptyResponse(responseId, created, model, nil)
-	if data, err := common.Marshal(start); err == nil {
-		_ = helper.StringData(c, string(data))
+	writeStart := func() {
+		start := helper.GenerateStartEmptyResponse(responseId, created, model, nil)
+		if data, err := common.Marshal(start); err == nil {
+			_ = helper.StringData(c, string(data))
+		}
+	}
+	// Hold the synthetic role event until real output or terminal usage so an
+	// enforced attempt can still be rejected before publishing anything.
+	probe := info.LiveModelProbe
+	startSent := !probe.CanEnforce() || probe.Expected <= 0
+	if startSent {
+		writeStart()
 	}
 
 	for scanner.Scan() {
@@ -124,7 +133,6 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			model = chunk.Model
 		}
 		created = toUnix(chunk.CreatedAt)
-
 		if !chunk.Done {
 			// delta content
 			var content string
@@ -163,16 +171,30 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			if chunk.Message != nil && len(chunk.Message.ToolCalls) > 0 {
 				delta.Choices[0].Delta.ToolCalls, toolCallIndex = ollamaToolCallsToOpenAI(chunk.Message.ToolCalls, toolCallIndex, true)
 			}
+			if !startSent {
+				choice := delta.Choices[0].Delta
+				if content == "" && choice.GetReasoningContent() == "" && len(choice.ToolCalls) == 0 {
+					continue // A role-only prelude is not actual output.
+				}
+				writeStart()
+				startSent = true
+			}
 			if data, err := common.Marshal(delta); err == nil {
 				_ = helper.StringData(c, string(data))
 			}
 			continue
 		}
 		// done frame
-		// finalize once and break loop
 		usage.PromptTokens = chunk.PromptEvalCount
 		usage.CompletionTokens = chunk.EvalCount
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		if probeErr := service.CheckLiveModelProbe(c, info, usage, model); probeErr != nil {
+			return nil, probeErr
+		}
+		if !startSent {
+			writeStart()
+			startSent = true
+		}
 		finishReason := chunk.DoneReason
 		if finishReason == "" {
 			finishReason = "stop"
@@ -187,7 +209,8 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 		}
 		// emit usage frame
-		if final := helper.GenerateFinalUsageResponse(responseId, created, model, *usage); final != nil {
+		publicUsage := service.AdjustUsageForClient(info, usage)
+		if final := helper.GenerateFinalUsageResponse(responseId, created, model, *publicUsage); final != nil {
 			if data, err := common.Marshal(final); err == nil {
 				_ = helper.StringData(c, string(data))
 			}
@@ -299,6 +322,9 @@ func ollamaChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	}
 	created := toUnix(lastChunk.CreatedAt)
 	usage := &dto.Usage{PromptTokens: lastChunk.PromptEvalCount, CompletionTokens: lastChunk.EvalCount, TotalTokens: lastChunk.PromptEvalCount + lastChunk.EvalCount}
+	if probeErr := service.CheckLiveModelProbe(c, info, usage, model); probeErr != nil {
+		return nil, probeErr
+	}
 	content := aggContent.String()
 	finishReason := lastChunk.DoneReason
 	if finishReason == "" {
@@ -327,7 +353,7 @@ func ollamaChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			Message:      msg,
 			FinishReason: finishReason,
 		}},
-		Usage: *usage,
+		Usage: *service.AdjustUsageForClient(info, usage),
 	}
 	out, _ := common.Marshal(full)
 	service.IOCopyBytesGracefully(c, resp, out)

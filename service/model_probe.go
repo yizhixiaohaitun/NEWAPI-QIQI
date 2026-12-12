@@ -87,6 +87,9 @@ func EvaluateActiveModelProbe(result *model.ModelProbeResult) {
 }
 
 func StoreAndNotifyModelProbe(result *model.ModelProbeResult) error {
+	if result != nil {
+		result.Source = "active"
+	}
 	EvaluateActiveModelProbe(result)
 	if err := model.CreateModelProbeResult(result); err != nil {
 		return err

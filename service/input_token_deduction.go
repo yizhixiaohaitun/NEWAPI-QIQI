@@ -1,6 +1,8 @@
 package service
 
 import (
+	"math"
+
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -22,42 +24,79 @@ func resolveInputTokenDeduction(relayInfo *relaycommon.RelayInfo) int {
 	return setting.InputTokenDeduction
 }
 
+type inputTokenBuckets struct {
+	total, ordinary, cacheRead, cacheWrite int
+	separateCaches                        bool
+}
+
+// textInputBuckets is the shared definition of upstream text input. Anthropic
+// reports cache reads/writes separately. In OpenAI usage (including OpenRouter
+// Claude), they are already in the prompt total. Audio and image tokens are
+// never eligible to be deducted as text.
+func textInputBuckets(info *relaycommon.RelayInfo, usage *dto.Usage, honorTextDetail bool) inputTokenBuckets {
+	details := usage.PromptTokensDetails
+	isAnthropic := usageSemanticFromUsage(info, usage) == dto.BillingUsageSemanticAnthropic
+	isOpenRouter := info != nil && info.ChannelMeta != nil && info.ChannelType == constant.ChannelTypeOpenRouter
+	separate := (isAnthropic && !isOpenRouter) || isLegacyClaudeDerivedOpenAIUsage(info, usage)
+	prompt := usage.PromptTokens
+	if !honorTextDetail && !separate && prompt <= 0 {
+		prompt = usage.InputTokens
+	}
+	text := nonNegative(nonNegative(nonNegative(prompt) - nonNegative(details.AudioTokens)) - nonNegative(details.ImageTokens))
+	read := nonNegative(details.CachedTokens)
+	write := details.CacheCreationTokensTotal()
+	if !honorTextDetail {
+		write = max(write, sumInputTokens(usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens))
+	}
+	if separate {
+		return inputTokenBuckets{total: sumInputTokens(text, read, write), ordinary: text, cacheRead: read, cacheWrite: write, separateCaches: true}
+	}
+	if honorTextDetail && details.TextTokens > 0 {
+		// Keep the legacy fixed deduction's explicit text-bucket limit. Live
+		// monitoring compares inclusive text input, even if TextTokens means
+		// only the uncached text in a provider-specific extension.
+		text = min(text, details.TextTokens)
+	}
+	return inputTokenBuckets{total: text, ordinary: nonNegative(nonNegative(text - read) - write), cacheRead: read, cacheWrite: write}
+}
+
+func sumInputTokens(tokens ...int) int {
+	total := 0
+	for _, n := range tokens {
+		if n > math.MaxInt-total {
+			return math.MaxInt
+		}
+		total += nonNegative(n)
+	}
+	return total
+}
+
 func applyInputTokenDeduction(relayInfo *relaycommon.RelayInfo, usage *dto.Usage, requested int) (*dto.Usage, inputTokenDeductionAudit) {
+	return deductTextInput(relayInfo, usage, requested, false)
+}
+
+func deductTextInput(relayInfo *relaycommon.RelayInfo, usage *dto.Usage, requested int, live bool) (*dto.Usage, inputTokenDeductionAudit) {
 	if usage == nil || requested <= 0 {
 		return usage, inputTokenDeductionAudit{}
 	}
 	adjusted := cloneUsageForBilling(usage)
-
-	audioTokens := nonNegative(adjusted.PromptTokensDetails.AudioTokens)
-	imageTokens := nonNegative(adjusted.PromptTokensDetails.ImageTokens)
-	cacheReadTokens := nonNegative(adjusted.PromptTokensDetails.CachedTokens)
-	cacheWriteTokens := adjusted.PromptTokensDetails.CacheCreationTokensTotal()
-	usageSemantic := usageSemanticFromUsage(relayInfo, adjusted)
-	isAnthropic := usageSemantic == dto.BillingUsageSemanticAnthropic
-	isOpenRouterClaudeInclusive := isAnthropic && relayInfo != nil && relayInfo.ChannelMeta != nil &&
-		relayInfo.ChannelType == constant.ChannelTypeOpenRouter
-	cachesOutsidePrompt := (isAnthropic && !isOpenRouterClaudeInclusive) || isLegacyClaudeDerivedOpenAIUsage(relayInfo, adjusted)
-
-	promptTextTokens := nonNegative(adjusted.PromptTokens - audioTokens - imageTokens)
-	ordinaryTokens := promptTextTokens
-	originalTextInputTokens := promptTextTokens
-	if cachesOutsidePrompt {
-		originalTextInputTokens += cacheReadTokens + cacheWriteTokens
-	} else {
-		ordinaryTokens = nonNegative(promptTextTokens - cacheReadTokens - cacheWriteTokens)
+	b := textInputBuckets(relayInfo, adjusted, !live)
+	cacheReadTokens, cacheWriteTokens, cachesOutsidePrompt := b.cacheRead, b.cacheWrite, b.separateCaches
+	if live {
+		if !cachesOutsidePrompt && adjusted.PromptTokens <= 0 {
+			adjusted.PromptTokens = adjusted.InputTokens
+		}
+		if cacheWriteTokens > adjusted.PromptTokensDetails.CacheCreationTokensTotal() {
+			adjusted.PromptTokensDetails.CachedCreationTokens = cacheWriteTokens
+		}
 	}
-	if adjusted.PromptTokensDetails.TextTokens > 0 && !cachesOutsidePrompt {
-		originalTextInputTokens = deductionMinInt(originalTextInputTokens, adjusted.PromptTokensDetails.TextTokens)
-		ordinaryTokens = nonNegative(originalTextInputTokens - cacheReadTokens - cacheWriteTokens)
-	}
-
-	audit := inputTokenDeductionAudit{OriginalTextInputTokens: originalTextInputTokens}
-	remaining := deductionMinInt(nonNegative(requested), originalTextInputTokens)
+	audit := inputTokenDeductionAudit{OriginalTextInputTokens: b.total}
+	remaining := deductionMinInt(requested, b.total)
 	if remaining == 0 {
 		return adjusted, audit
 	}
 
-	ordinaryDeduction := deductionMinInt(remaining, ordinaryTokens)
+	ordinaryDeduction := deductionMinInt(remaining, b.ordinary)
 	remaining -= ordinaryDeduction
 	adjusted.PromptTokens = nonNegative(adjusted.PromptTokens - ordinaryDeduction)
 
@@ -72,7 +111,6 @@ func applyInputTokenDeduction(relayInfo *relaycommon.RelayInfo, usage *dto.Usage
 	}
 
 	cacheWriteDeduction := deductionMinInt(remaining, cacheWriteTokens)
-	remaining -= cacheWriteDeduction
 	applyCacheWriteDeduction(adjusted, cacheWriteTokens, cacheWriteDeduction)
 	if !cachesOutsidePrompt {
 		adjusted.PromptTokens = nonNegative(adjusted.PromptTokens - cacheWriteDeduction)
@@ -82,7 +120,17 @@ func applyInputTokenDeduction(relayInfo *relaycommon.RelayInfo, usage *dto.Usage
 	if adjusted.InputTokens > 0 {
 		adjusted.InputTokens = nonNegative(adjusted.InputTokens - audit.AppliedTokens)
 	}
-	if adjusted.PromptTokensDetails.TextTokens > 0 {
+	text := nonNegative(b.total - audit.AppliedTokens)
+	if live && !cachesOutsidePrompt {
+		// Some providers report overlapping read/write prefix counts. Keep the
+		// adjusted buckets within the new inclusive prompt total as well.
+		adjusted.PromptTokensDetails.CachedTokens = min(adjusted.PromptTokensDetails.CachedTokens, text)
+		write := adjusted.PromptTokensDetails.CacheCreationTokensTotal()
+		applyCacheWriteDeduction(adjusted, write, max(0, write-(text-adjusted.PromptTokensDetails.CachedTokens)))
+	}
+	if live {
+		adjusted.PromptTokensDetails.TextTokens = text
+	} else if adjusted.PromptTokensDetails.TextTokens > 0 {
 		adjusted.PromptTokensDetails.TextTokens = nonNegative(adjusted.PromptTokensDetails.TextTokens - audit.AppliedTokens)
 	}
 	if adjusted.InputTokensDetails != nil {
@@ -90,11 +138,36 @@ func applyInputTokenDeduction(relayInfo *relaycommon.RelayInfo, usage *dto.Usage
 		adjusted.InputTokensDetails.CachedCreationTokens = adjusted.PromptTokensDetails.CachedCreationTokens
 		adjusted.InputTokensDetails.CacheWriteTokens = adjusted.PromptTokensDetails.CacheWriteTokens
 		if adjusted.InputTokensDetails.TextTokens > 0 {
-			adjusted.InputTokensDetails.TextTokens = nonNegative(adjusted.InputTokensDetails.TextTokens - audit.AppliedTokens)
+			if live {
+				adjusted.InputTokensDetails.TextTokens = adjusted.PromptTokensDetails.TextTokens
+			} else {
+				adjusted.InputTokensDetails.TextTokens = nonNegative(adjusted.InputTokensDetails.TextTokens - audit.AppliedTokens)
+			}
 		}
 	}
-	adjusted.TotalTokens = adjusted.PromptTokens + adjusted.CompletionTokens
+	if live {
+		adjusted.InputTokens = sumInputTokens(text, adjusted.PromptTokensDetails.AudioTokens, adjusted.PromptTokensDetails.ImageTokens)
+		adjusted.TotalTokens = sumInputTokens(adjusted.InputTokens, adjusted.CompletionTokens)
+		// Provider-side cost is based on the unadjusted usage. Do not use it
+		// to infer additional cache writes after the rewrite or expose it as
+		// the cost of the new public usage.
+		adjusted.Cost = nil
+	} else {
+		adjusted.TotalTokens = adjusted.PromptTokens + adjusted.CompletionTokens
+	}
 	return adjusted, audit
+}
+
+// Both presentation and settlement consume the original upstream usage and
+// reduce it to an absolute ceiling, so passing an already adjusted snapshot
+// cannot deduct the same excess a second time. A live ceiling supersedes the
+// channel's fixed deduction for this anomaly; ordinary traffic is unchanged.
+func applyLiveModelProbeRewrite(info *relaycommon.RelayInfo, usage *dto.Usage) (*dto.Usage, inputTokenDeductionAudit) {
+	if usage == nil || !LiveModelProbeRewritesInput(info) {
+		return usage, inputTokenDeductionAudit{}
+	}
+	excess := textInputBuckets(info, usage, false).total - info.LiveModelProbe.Expected
+	return deductTextInput(info, usage, excess, true)
 }
 
 func applyCacheWriteDeduction(usage *dto.Usage, originalTotal, deduction int) {
@@ -137,16 +210,24 @@ func applyCacheWriteDeduction(usage *dto.Usage, originalTotal, deduction int) {
 // the deduction exactly once.
 func AdjustUsageForClient(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) *dto.Usage {
 	requested := resolveInputTokenDeduction(relayInfo)
-	if usage == nil || requested <= 0 {
+	live := LiveModelProbeRewritesInput(relayInfo)
+	if usage == nil || requested <= 0 && !live {
 		return usage
 	}
-	adjusted, _ := applyInputTokenDeduction(relayInfo, effectiveBillingUsage(usage), requested)
-	if adjusted != nil {
-		if usage.PromptCacheHitTokens != 0 {
-			adjusted.PromptCacheHitTokens = adjusted.PromptTokensDetails.CachedTokens
+	normalized := effectiveBillingUsage(usage)
+	var adjusted *dto.Usage
+	if live {
+		adjusted, _ = applyLiveModelProbeRewrite(relayInfo, normalized)
+		if adjusted == normalized {
+			return usage
 		}
-		adjusted.BillingUsage = nil
+	} else {
+		adjusted, _ = applyInputTokenDeduction(relayInfo, normalized, requested)
 	}
+	if usage.PromptCacheHitTokens != 0 {
+		adjusted.PromptCacheHitTokens = adjusted.PromptTokensDetails.CachedTokens
+	}
+	adjusted.BillingUsage = nil
 	return adjusted
 }
 
@@ -154,12 +235,16 @@ func AdjustUsageForClient(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) *d
 // applying the shared ordinary -> cache-read -> cache-write deduction order.
 // Internal billing_usage is deliberately omitted from the public result.
 func AdjustClaudeUsageForClient(relayInfo *relaycommon.RelayInfo, usage *dto.ClaudeUsage) *dto.ClaudeUsage {
-	if usage == nil || resolveInputTokenDeduction(relayInfo) <= 0 {
+	if usage == nil || resolveInputTokenDeduction(relayInfo) <= 0 && !LiveModelProbeRewritesInput(relayInfo) {
 		return usage
 	}
 	billing := dto.NewClaudeMessagesBillingUsage(usage)
-	adjusted := AdjustUsageForClient(relayInfo, &dto.Usage{BillingUsage: billing})
-	if adjusted == nil {
+	if billing == nil {
+		return usage
+	}
+	wrapped := &dto.Usage{BillingUsage: billing}
+	adjusted := AdjustUsageForClient(relayInfo, wrapped)
+	if adjusted == wrapped {
 		return usage
 	}
 

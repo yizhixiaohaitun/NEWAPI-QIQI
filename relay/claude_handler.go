@@ -123,7 +123,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	if info.ChannelSetting.SystemPrompt != "" {
 		if request.System == nil {
 			request.SetStringSystem(info.ChannelSetting.SystemPrompt)
+			service.AddLiveModelProbeSystemPrompt(info, true)
 		} else if info.ChannelSetting.SystemPromptOverride {
+			service.AddLiveModelProbeSystemPrompt(info, false)
 			common.SetContextKey(c, constant.ContextKeySystemPromptOverride, true)
 			if request.IsStringSystem() {
 				existing := strings.TrimSpace(request.GetStringSystem())

@@ -290,6 +290,10 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 }
 
 func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent string) {
+	var liveProbeAudit inputTokenDeductionAudit
+	if LiveModelProbeRewritesInput(relayInfo) {
+		usage, liveProbeAudit = applyLiveModelProbeRewrite(relayInfo, effectiveBillingUsage(usage))
+	}
 
 	var tieredUsedVars map[string]bool
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
@@ -376,9 +380,13 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
+	loggedPromptTokens := usage.PromptTokens
+	if liveProbeAudit.AppliedTokens > 0 {
+		loggedPromptTokens = attachLiveModelProbeAudit(other, relayInfo, liveProbeAudit)
+	}
 	consumeLogParams := model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
-		PromptTokens:     usage.PromptTokens,
+		PromptTokens:     loggedPromptTokens,
 		CompletionTokens: usage.CompletionTokens,
 		ModelName:        logModel,
 		TokenName:        tokenName,

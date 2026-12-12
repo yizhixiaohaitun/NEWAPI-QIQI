@@ -46,8 +46,8 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if !common.AutomaticDisableChannelEnabled {
 		return false
 	}
-	if err == nil {
-		return false
+	if err == nil || err.GetErrorCode() == types.ErrorCodeChannelLiveTokenProbeMismatch {
+		return false // a probe excludes this attempt, not the whole channel globally
 	}
 	if types.IsChannelError(err) {
 		return true

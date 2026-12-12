@@ -65,6 +65,10 @@ func RerankHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		if err != nil {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 		}
+		// Keep explicit upstream input separate from the legacy billing total.
+		if probeErr := service.CheckLiveModelProbeVectorUsage(c, info, &jinaResp.Usage, ""); probeErr != nil {
+			return nil, probeErr
+		}
 		jinaResp.Usage.PromptTokens = jinaResp.Usage.TotalTokens
 	}
 

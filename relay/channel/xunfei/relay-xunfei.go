@@ -5,9 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
 
@@ -58,7 +57,7 @@ func requestOpenAI2Xunfei(request dto.GeneralOpenAIRequest, xunfeiAppId string, 
 	return &xunfeiRequest
 }
 
-func responseXunfei2OpenAI(response *XunfeiChatResponse) *dto.OpenAITextResponse {
+func responseXunfei2OpenAI(response *XunfeiChatResponse, usage dto.Usage) *dto.OpenAITextResponse {
 	if len(response.Payload.Choices.Text) == 0 {
 		response.Payload.Choices.Text = []XunfeiChatResponseTextItem{
 			{
@@ -78,7 +77,7 @@ func responseXunfei2OpenAI(response *XunfeiChatResponse) *dto.OpenAITextResponse
 		Object:  "chat.completion",
 		Created: common.GetTimestamp(),
 		Choices: []dto.OpenAITextResponseChoice{choice},
-		Usage:   response.Payload.Usage.Text,
+		Usage:   usage,
 	}
 	return &fullTextResponse
 }
@@ -131,90 +130,113 @@ func buildXunfeiAuthUrl(hostUrl string, apiKey, apiSecret string) string {
 	return callUrl
 }
 
-func xunfeiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*dto.Usage, *types.NewAPIError) {
-	domain, authUrl := getXunfeiAuthUrl(c, apiKey, apiSecret, textRequest.Model)
+func xunfeiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, domain, authUrl, appId string) (*dto.Usage, *types.NewAPIError) {
 	requestContext := c.Request.Context()
 	if info.UpstreamContext != nil {
 		requestContext = info.UpstreamContext
 	}
+	// On a pre-write rejection the socket reader must not keep waiting for a consumer.
+	requestContext, cancel := context.WithCancel(requestContext)
+	defer cancel()
 	dataChan, stopChan, err := xunfeiMakeRequest(requestContext, textRequest, domain, authUrl, appId)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed)
 	}
-	helper.SetEventStreamHeaders(c)
-	var usage dto.Usage
-	c.Stream(func(w io.Writer) bool {
+	usage := &dto.Usage{}
+	probe := info.LiveModelProbe
+	streamStarted := false
+	// Unlike c.Stream, this loop never flushes a rejected or skipped frame.
+	for {
 		select {
 		case xunfeiResponse := <-dataChan:
-			usage.PromptTokens += xunfeiResponse.Payload.Usage.Text.PromptTokens
-			usage.CompletionTokens += xunfeiResponse.Payload.Usage.Text.CompletionTokens
-			usage.TotalTokens += xunfeiResponse.Payload.Usage.Text.TotalTokens
+			if reported := xunfeiResponse.Payload.Usage.Text; reported != nil {
+				// Spark reports a request-wide snapshot, not per-frame increments.
+				usage = reported
+				if probeErr := service.CheckLiveModelProbe(c, info, usage, info.UpstreamModelName); probeErr != nil {
+					return nil, probeErr
+				}
+			}
+			choices := xunfeiResponse.Payload.Choices
+			if probe.CanEnforce() && probe.Expected > 0 && !c.Writer.Written() && choices.Status != 2 && (len(choices.Text) == 0 || choices.Text[0].Content == "") {
+				continue // an empty opening frame is not visible output
+			}
 			response := streamResponseXunfei2OpenAI(&xunfeiResponse)
-			jsonResponse, err := json.Marshal(response)
+			jsonResponse, err := common.Marshal(response)
 			if err != nil {
 				common.SysLog("error marshalling stream response: " + err.Error())
-				return true
+				continue
+			}
+			if !streamStarted {
+				streamStarted = true
+				helper.SetEventStreamHeaders(c)
 			}
 			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
-			return true
+			c.Writer.Flush()
+			if choices.Status == 2 && service.LiveModelProbeRewritesInput(info) {
+				publicUsage := service.AdjustUsageForClient(info, usage)
+				if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(response.Id, response.Created, response.Model, *publicUsage)); err != nil {
+					common.SysLog("error writing stream usage: " + err.Error())
+				}
+			}
 		case <-stopChan:
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
-			return false
+			if !streamStarted && c.Request.Context().Err() == nil {
+				helper.SetEventStreamHeaders(c)
+			}
+			helper.Done(c)
+			return usage, nil
 		case <-requestContext.Done():
-			// The stream is already committed; terminate it without appending a
-			// second protocol-level error or a misleading successful [DONE].
-			return false
+			// Do not append a misleading successful [DONE] on cancellation.
+			return usage, nil
 		}
-	})
-	return &usage, nil
+	}
 }
 
-func xunfeiHandler(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*dto.Usage, *types.NewAPIError) {
-	domain, authUrl := getXunfeiAuthUrl(c, apiKey, apiSecret, textRequest.Model)
+func xunfeiHandler(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, domain, authUrl, appId string) (*dto.Usage, *types.NewAPIError) {
 	requestContext := c.Request.Context()
 	if info.UpstreamContext != nil {
 		requestContext = info.UpstreamContext
 	}
+	requestContext, cancel := context.WithCancel(requestContext)
+	defer cancel()
 	dataChan, stopChan, err := xunfeiMakeRequest(requestContext, textRequest, domain, authUrl, appId)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed)
 	}
-	var usage dto.Usage
-	var content string
+	usage := &dto.Usage{}
+	var content strings.Builder
 	var xunfeiResponse XunfeiChatResponse
 	stop := false
 	for !stop {
 		select {
 		case xunfeiResponse = <-dataChan:
-			if len(xunfeiResponse.Payload.Choices.Text) == 0 {
-				continue
+			// The final frame may carry usage without any text choices.
+			if reported := xunfeiResponse.Payload.Usage.Text; reported != nil {
+				usage = reported
 			}
-			content += xunfeiResponse.Payload.Choices.Text[0].Content
-			usage.PromptTokens += xunfeiResponse.Payload.Usage.Text.PromptTokens
-			usage.CompletionTokens += xunfeiResponse.Payload.Usage.Text.CompletionTokens
-			usage.TotalTokens += xunfeiResponse.Payload.Usage.Text.TotalTokens
+			if len(xunfeiResponse.Payload.Choices.Text) > 0 {
+				content.WriteString(xunfeiResponse.Payload.Choices.Text[0].Content)
+			}
 		case stop = <-stopChan:
 		case <-requestContext.Done():
 			return nil, types.NewError(requestContext.Err(), types.ErrorCodeDoRequestFailed)
 		}
 	}
-	if len(xunfeiResponse.Payload.Choices.Text) == 0 {
-		xunfeiResponse.Payload.Choices.Text = []XunfeiChatResponseTextItem{
-			{
-				Content: "",
-			},
-		}
+	if probeErr := service.CheckLiveModelProbe(c, info, usage, info.UpstreamModelName); probeErr != nil {
+		return nil, probeErr
 	}
-	xunfeiResponse.Payload.Choices.Text[0].Content = content
+	if len(xunfeiResponse.Payload.Choices.Text) == 0 {
+		xunfeiResponse.Payload.Choices.Text = []XunfeiChatResponseTextItem{{}}
+	}
+	xunfeiResponse.Payload.Choices.Text[0].Content = content.String()
 
-	response := responseXunfei2OpenAI(&xunfeiResponse)
-	jsonResponse, err := json.Marshal(response)
+	response := responseXunfei2OpenAI(&xunfeiResponse, *usage)
+	jsonResponse, err := common.Marshal(response)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	c.Writer.Header().Set("Content-Type", "application/json")
 	_, _ = c.Writer.Write(jsonResponse)
-	return &usage, nil
+	return usage, nil
 }
 
 func xunfeiMakeRequest(ctx context.Context, textRequest dto.GeneralOpenAIRequest, domain, authUrl, appId string) (chan XunfeiChatResponse, chan bool, error) {
@@ -257,7 +279,7 @@ func xunfeiMakeRequest(ctx context.Context, textRequest dto.GeneralOpenAIRequest
 				break
 			}
 			var response XunfeiChatResponse
-			err = json.Unmarshal(msg, &response)
+			err = common.Unmarshal(msg, &response)
 			if err != nil {
 				common.SysLog("error unmarshalling stream response: " + err.Error())
 				break

@@ -28,20 +28,12 @@ func OaiResponsesCompactionHandler(c *gin.Context, info *relaycommon.RelayInfo, 
 	if oaiError := compactResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
-	recordResponsesStateChannelAffinity(c, info, service.CollectResponsesCompactionAffinityAliases(&compactResp))
-
-	service.IOCopyBytesGracefully(c, resp, responseBody)
-
-	usage := dto.Usage{}
-	if compactResp.Usage != nil {
-		usage.PromptTokens = compactResp.Usage.InputTokens
-		usage.CompletionTokens = compactResp.Usage.OutputTokens
-		usage.TotalTokens = compactResp.Usage.TotalTokens
-		if compactResp.Usage.InputTokensDetails != nil {
-			usage.PromptTokensDetails.CachedTokens = compactResp.Usage.InputTokensDetails.CachedTokens
-			usage.PromptTokensDetails.CacheWriteTokens = compactResp.Usage.InputTokensDetails.CacheWriteTokens
-		}
+	usage := normalizedResponsesUsage(compactResp.Usage)
+	if probeErr := service.CheckLiveModelProbe(c, info, &usage, ""); probeErr != nil {
+		return nil, probeErr
 	}
+	recordResponsesStateChannelAffinity(c, info, service.CollectResponsesCompactionAffinityAliases(&compactResp))
+	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &usage, nil
 }

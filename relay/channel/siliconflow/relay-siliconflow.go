@@ -29,6 +29,9 @@ func siliconflowRerankHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 		CompletionTokens: siliconflowResp.Meta.Tokens.OutputTokens,
 		TotalTokens:      siliconflowResp.Meta.Tokens.InputTokens + siliconflowResp.Meta.Tokens.OutputTokens,
 	}
+	if probeErr := service.CheckLiveModelProbeVectorUsage(c, info, usage, ""); probeErr != nil {
+		return nil, probeErr
+	}
 	rerankResp := &dto.RerankResponse{
 		Results: siliconflowResp.Results,
 		Usage:   *usage,

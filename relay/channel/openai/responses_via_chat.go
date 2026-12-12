@@ -35,6 +35,13 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
+	if info.LiveModelProbe != nil {
+		protectLiveChatToolUsage(info, string(body))
+		applyUsagePostProcessing(info, &chatResp.Usage, body)
+		if probeErr := service.CheckLiveModelProbe(c, info, normalizedClientUsage(&chatResp.Usage), chatResp.Model); probeErr != nil {
+			return nil, probeErr
+		}
+	}
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
 	}
@@ -78,6 +85,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
+	info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamUnconfirmed
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		data, err := common.Marshal(event.Payload)
@@ -115,6 +123,19 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		if info.LiveModelProbe != nil {
+			protectLiveChatToolUsage(info, data)
+			chunk.Usage = normalizedClientUsage(chunk.Usage)
+			applyUsagePostProcessing(info, chunk.Usage, common.StringToByteSlice(data))
+			if probeErr := service.CheckLiveModelProbe(c, info, chunk.Usage, chunk.Model); probeErr != nil {
+				streamErr = probeErr
+				sr.Stop(streamErr)
+				return
+			}
+		}
+		if chunk.IsFinished() {
+			info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamComplete
+		}
 		results, err := relayconvert.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
@@ -143,6 +164,11 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, emptyErr
 	}
 
+	// FinalizeStreamResponse synthesizes response.completed even on EOF;
+	// use the Chat upstream's finish reason or [DONE] to judge replacement.
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone {
+		info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamComplete
+	}
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())

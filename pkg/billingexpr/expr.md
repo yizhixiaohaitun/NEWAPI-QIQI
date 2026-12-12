@@ -173,7 +173,7 @@ After the upstream response returns with actual token usage:
    - For Claude-format APIs (input_tokens is text-only): no adjustment needed
 
 2. `TryTieredSettle(relayInfo, params)`:
-   - Uses the frozen `BillingSnapshot` from pre-consume
+   - Uses the frozen `BillingSnapshot` from pre-consume; for `auto`, actual usage is multiplied by the selected group's effective ratio, while the original reservation and expression-error fallback stay unchanged
    - Re-runs the expression with actual token counts
    - Converts via `quotaConversion()` (version-dispatched)
    - Returns actual quota
@@ -243,6 +243,7 @@ This enables future evolution without breaking existing expressions.
 | Storage | `setting/billing_setting/tiered_billing.go` |
 | Pre-consume | `relay/helper/price.go`, `relay/helper/billing_expr_request.go` |
 | Settlement | `service/tiered_settle.go`, `service/quota.go` |
+| Auto group settlement regression | `controller/relay_auto_tiered_http_test.go` |
 | Log injection | `service/log_info_generate.go` |
 | Frontend editor | `web/src/pages/Setting/Ratio/components/TieredPricingEditor.jsx` |
 | Frontend display | `web/src/helpers/render.jsx`, `web/src/helpers/utils.jsx` |

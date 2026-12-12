@@ -54,6 +54,9 @@ func RerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayI
 		}, resp.StatusCode), nil
 	}
 
+	if probeErr := service.CheckLiveModelProbeVectorUsage(c, info, &dto.Usage{InputTokens: aliResponse.Usage.InputTokens}, ""); probeErr != nil {
+		return probeErr, nil
+	}
 	usage := dto.Usage{
 		PromptTokens:     aliResponse.Usage.TotalTokens,
 		CompletionTokens: 0,

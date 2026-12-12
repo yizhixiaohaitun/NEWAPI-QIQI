@@ -253,20 +253,20 @@ func (a *streamRaceAttempt) run(r *streamRace, lane int, ctx context.Context) {
 
 // A nil attempt means the ordinary relay path should run. The returned
 // backups are actual attempts, each counted against the shared retry budget.
-func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model.Channel, budget context.Context, storage common.BodyStorage, wait time.Duration, sameChannelFirst bool, retries int) (*streamRaceAttempt, []*model.Channel) {
+func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model.Channel, budget context.Context, storage common.BodyStorage, wait time.Duration, sameChannelFirst bool, retries int, fullProbeMeta *types.TokenCountMeta) (*streamRaceAttempt, []*model.Channel, []*service.LiveModelProbeReport) {
 	if !canRaceStream(c, info, primary) || storage.IsDisk() || storage.Size() > 1<<20 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	body, err := storage.Bytes()
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	group := info.UsingGroup
 	if autoGroup := common.GetContextKeyString(c, constant.ContextKeyAutoGroup); autoGroup != "" {
 		group = autoGroup
 	}
 	if group == "" || group == "auto" {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	count := 2
@@ -347,6 +347,7 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 				continue
 			}
 			candidate.channel = channel
+			service.StartLiveModelProbeAttempt(candidate.c, &candidate.info, channel.Id, channel.Name, fullProbeMeta)
 			candidate.info.RetryIndex += i
 			service.MarkChannelAffinityUsed(candidate.c, group, channel.Id)
 			logger.LogInfo(candidate.c, "stream backup started")
@@ -366,6 +367,13 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 	result := attempts[0]
 	if r.winner != 0 {
 		result = attempts[r.winner-1]
+	} else if !isLiveTokenProbeMismatch(result.err) {
+		for _, a := range attempts[1:r.started] {
+			if isLiveTokenProbeMismatch(a.err) {
+				result = a
+				break
+			}
+		}
 	}
 	if r.winner == 0 && result.err == nil {
 		result.err = types.NewErrorWithStatusCode(errors.New("upstream stream ended before effective output"), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
@@ -373,6 +381,15 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 	for k, v := range result.c.Keys {
 		if k != common.KeyBodyStorage && k != common.KeyRequestBody && k != "event_stream_headers_set" {
 			c.Set(k, v)
+		}
+	}
+	var probeReports []*service.LiveModelProbeReport
+	for _, a := range attempts[:r.started] {
+		if report := service.CollectLiveModelProbeReport(&a.info); report != nil {
+			probeReports = append(probeReports, report)
+			if report.NeedsReplacement() {
+				service.MarkChannelFailed(c, a.channel.Id)
+			}
 		}
 	}
 	var backups []*model.Channel
@@ -396,5 +413,5 @@ func raceRelayStream(c *gin.Context, info *relaycommon.RelayInfo, primary *model
 	if r.winner != 0 && result.err == nil && result.settle != nil {
 		result.settle(info)
 	}
-	return result, backups
+	return result, backups, probeReports
 }

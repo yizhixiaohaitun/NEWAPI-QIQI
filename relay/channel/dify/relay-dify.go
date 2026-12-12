@@ -231,16 +231,23 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	var responseText string
 	usage := &dto.Usage{}
 	var nodeToken int
+	var probeErr *types.NewAPIError
+	// The remote app owns its prompt and can add retrieval or workflow inputs.
+	service.ProtectLiveModelProbeInput(info)
 	helper.SetEventStreamHeaders(c)
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var difyResponse DifyChunkChatCompletionResponse
-		if err := json.Unmarshal([]byte(data), &difyResponse); err != nil {
+		if err := common.UnmarshalJsonStr(data, &difyResponse); err != nil {
 			common.SysLog("error unmarshalling stream response: " + err.Error())
 			sr.Error(err)
 			return
 		}
 		if difyResponse.Event == "message_end" {
 			usage = &difyResponse.MetaData.Usage
+			if probeErr = service.CheckLiveModelProbe(c, info, usage, info.UpstreamModelName); probeErr != nil {
+				sr.Stop(probeErr)
+				return
+			}
 			sr.Done()
 			return
 		} else if difyResponse.Event == "error" {
@@ -259,6 +266,9 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			sr.Error(err)
 		}
 	})
+	if probeErr != nil {
+		return nil, probeErr
+	}
 	// 流异常结束且 0 上游数据：按失败处理，不走本地估算计费兜底
 	if emptyErr := helper.StreamAbnormalEmptyError(c, info); emptyErr != nil {
 		return nil, emptyErr
@@ -279,9 +289,13 @@ func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &difyResponse)
+	err = common.Unmarshal(responseBody, &difyResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
+	}
+	service.ProtectLiveModelProbeInput(info) // the remote app owns its prompt and workflow inputs
+	if probeErr := service.CheckLiveModelProbe(c, info, &difyResponse.MetaData.Usage, info.UpstreamModelName); probeErr != nil {
+		return nil, probeErr
 	}
 	fullTextResponse := dto.OpenAITextResponse{
 		Id:      difyResponse.ConversationId,
@@ -298,7 +312,7 @@ func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 		FinishReason: "stop",
 	}
 	fullTextResponse.Choices = append(fullTextResponse.Choices, choice)
-	jsonResponse, err := json.Marshal(fullTextResponse)
+	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

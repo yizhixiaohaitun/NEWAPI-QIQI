@@ -88,10 +88,11 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	if a.request == nil {
 		return nil, types.NewError(errors.New("request is nil"), types.ErrorCodeInvalidRequest)
 	}
+	domain, authURL := getXunfeiAuthUrl(c, splits[2], splits[1], a.request.Model)
 	if info.IsStream {
-		usage, err = xunfeiStreamHandler(c, info, *a.request, splits[0], splits[1], splits[2])
+		usage, err = xunfeiStreamHandler(c, info, *a.request, domain, authURL, splits[0])
 	} else {
-		usage, err = xunfeiHandler(c, info, *a.request, splits[0], splits[1], splits[2])
+		usage, err = xunfeiHandler(c, info, *a.request, domain, authURL, splits[0])
 	}
 	return
 }

@@ -392,10 +392,18 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	requestedInputTokenDeduction := resolveInputTokenDeduction(relayInfo)
-	billingUsage, inputTokenDeductionAudit := applyInputTokenDeduction(relayInfo, normalizedUsage, requestedInputTokenDeduction)
+	var billingUsage *dto.Usage
+	var deductionAudit, liveProbeAudit inputTokenDeductionAudit
+	if LiveModelProbeRewritesInput(relayInfo) {
+		// The live ceiling is absolute, not a second fixed deduction below it.
+		requestedInputTokenDeduction = 0
+		billingUsage, liveProbeAudit = applyLiveModelProbeRewrite(relayInfo, normalizedUsage)
+	} else {
+		billingUsage, deductionAudit = applyInputTokenDeduction(relayInfo, normalizedUsage, requestedInputTokenDeduction)
+	}
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
-	preserveFixedPriceAfterInputTokenDeduction(ctx, relayInfo, normalizedUsage, inputTokenDeductionAudit, &summary)
+	preserveFixedPriceAfterInputTokenDeduction(ctx, relayInfo, normalizedUsage, deductionAudit, &summary)
 
 	var tieredResult *billingexpr.TieredResult
 	tieredBillingApplied := false
@@ -428,7 +436,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Image Generation Call 花费 %s", decimal.NewFromFloat(summary.ImageGenerationCallPrice).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).String()))
 	}
 
-	if !hasBillableTextUsage(summary) && (inputTokenDeductionAudit.AppliedTokens <= 0 || originUsage == nil || !hasReportedBillableUsage(normalizedUsage)) {
+	if !hasBillableTextUsage(summary) && (deductionAudit.AppliedTokens <= 0 || originUsage == nil || !hasReportedBillableUsage(normalizedUsage)) {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
@@ -471,8 +479,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			adminInfo = make(map[string]interface{})
 			other["admin_info"] = adminInfo
 		}
-		adminInfo["input_token_deduction_original_input_tokens"] = inputTokenDeductionAudit.OriginalTextInputTokens
-		adminInfo["input_token_deduction_applied"] = inputTokenDeductionAudit.AppliedTokens
+		adminInfo["input_token_deduction_original_input_tokens"] = deductionAudit.OriginalTextInputTokens
+		adminInfo["input_token_deduction_applied"] = deductionAudit.AppliedTokens
 	}
 	if adminRejectReason != "" {
 		other["reject_reason"] = adminRejectReason
@@ -536,9 +544,13 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
+	loggedPromptTokens := summary.PromptTokens
+	if liveProbeAudit.AppliedTokens > 0 {
+		loggedPromptTokens = attachLiveModelProbeAudit(other, relayInfo, liveProbeAudit)
+	}
 	consumeLogParams := model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
-		PromptTokens:     summary.PromptTokens,
+		PromptTokens:     loggedPromptTokens,
 		CompletionTokens: summary.CompletionTokens,
 		ModelName:        logModel,
 		TokenName:        summary.TokenName,

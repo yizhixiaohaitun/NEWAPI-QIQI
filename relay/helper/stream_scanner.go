@@ -194,6 +194,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					func() {
 						writeMutex.Lock()
 						defer writeMutex.Unlock()
+						if info.LiveModelProbe.CanEnforce() && !c.Writer.Written() {
+							return // do not publish a pending attempt just to send a keepalive
+						}
 						ExtendWriteDeadline(c)
 						err = PingData(c)
 					}()

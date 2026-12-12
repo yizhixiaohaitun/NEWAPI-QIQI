@@ -56,7 +56,7 @@ func cozeChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	var response dto.TextResponse
 	var cozeResponse CozeChatDetailResponse
 	response.Model = info.UpstreamModelName
-	err = json.Unmarshal(responseBody, &cozeResponse)
+	err = common.Unmarshal(responseBody, &cozeResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -68,6 +68,11 @@ func cozeChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	usage.PromptTokens = c.GetInt("coze_input_count")
 	usage.CompletionTokens = c.GetInt("coze_output_count")
 	usage.TotalTokens = c.GetInt("coze_token_count")
+	// The hosted bot's instructions, knowledge, and conversation context are not in the client request.
+	service.ProtectLiveModelProbeInput(info)
+	if probeErr := service.CheckLiveModelProbe(c, info, &usage, info.UpstreamModelName); probeErr != nil {
+		return nil, probeErr
+	}
 	response.Usage = usage
 	response.Id = helper.GetResponseID(c)
 
@@ -86,7 +91,7 @@ func cozeChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 			FinishReason: "stop",
 		},
 	}
-	jsonResponse, err := json.Marshal(response)
+	jsonResponse, err := common.Marshal(response)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -98,6 +103,8 @@ func cozeChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 }
 
 func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
+	service.ProtectLiveModelProbeInput(info) // the hosted bot can add its own context
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 	helper.SetEventStreamHeaders(c)
@@ -114,7 +121,9 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		if line == "" {
 			if currentEvent != "" && currentData != "" {
 				// handle last event
-				handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info)
+				if probeErr := handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info); probeErr != nil {
+					return nil, probeErr
+				}
 				currentEvent = ""
 				currentData = ""
 			}
@@ -134,7 +143,9 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 
 	// Last event
 	if currentEvent != "" && currentData != "" {
-		handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info)
+		if probeErr := handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info); probeErr != nil {
+			return nil, probeErr
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -149,20 +160,22 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 	return usage, nil
 }
 
-func handleCozeEvent(c *gin.Context, event string, data string, responseText *string, usage *dto.Usage, id string, info *relaycommon.RelayInfo) {
+func handleCozeEvent(c *gin.Context, event string, data string, responseText *string, usage *dto.Usage, id string, info *relaycommon.RelayInfo) *types.NewAPIError {
 	switch event {
 	case "conversation.chat.completed":
 		// 将 data 解析为 CozeChatResponseData
 		var chatData CozeChatResponseData
-		err := json.Unmarshal([]byte(data), &chatData)
-		if err != nil {
+		if err := common.UnmarshalJsonStr(data, &chatData); err != nil {
 			common.SysLog("error_unmarshalling_stream_response: " + err.Error())
-			return
+			return nil
 		}
 
 		usage.PromptTokens = chatData.Usage.InputCount
 		usage.CompletionTokens = chatData.Usage.OutputCount
 		usage.TotalTokens = chatData.Usage.TokenCount
+		if probeErr := service.CheckLiveModelProbe(c, info, usage, info.UpstreamModelName); probeErr != nil {
+			return probeErr
+		}
 
 		finishReason := "stop"
 		stopResponse := helper.GenerateStopResponse(id, common.GetTimestamp(), info.UpstreamModelName, finishReason)
@@ -171,17 +184,15 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 	case "conversation.message.delta":
 		// 将 data 解析为 CozeChatV3MessageDetail
 		var messageData CozeChatV3MessageDetail
-		err := json.Unmarshal([]byte(data), &messageData)
-		if err != nil {
+		if err := common.UnmarshalJsonStr(data, &messageData); err != nil {
 			common.SysLog("error_unmarshalling_stream_response: " + err.Error())
-			return
+			return nil
 		}
 
 		var content string
-		err = json.Unmarshal(messageData.Content, &content)
-		if err != nil {
+		if err := common.Unmarshal(messageData.Content, &content); err != nil {
 			common.SysLog("error_unmarshalling_stream_response: " + err.Error())
-			return
+			return nil
 		}
 
 		*responseText += content
@@ -203,14 +214,14 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 
 	case "error":
 		var errorData CozeError
-		err := json.Unmarshal([]byte(data), &errorData)
-		if err != nil {
+		if err := common.UnmarshalJsonStr(data, &errorData); err != nil {
 			common.SysLog("error_unmarshalling_stream_response: " + err.Error())
-			return
+			return nil
 		}
 
 		common.SysLog(fmt.Sprintf("stream event error: %v %v", errorData.Code, errorData.Message))
 	}
+	return nil
 }
 
 func checkIfChatComplete(a *Adaptor, c *gin.Context, info *relaycommon.RelayInfo) (error, bool) {

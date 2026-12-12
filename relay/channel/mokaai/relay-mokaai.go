@@ -72,6 +72,9 @@ func mokaEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 	// 		StatusCode: resp.StatusCode,
 	// 	}, nil
 	// }
+	if probeErr := service.CheckLiveModelProbeVectorUsage(c, info, &baiduResponse.Usage, baiduResponse.Model); probeErr != nil {
+		return nil, probeErr
+	}
 	fullTextResponse := embeddingResponseMoka2OpenAI(&baiduResponse)
 	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {

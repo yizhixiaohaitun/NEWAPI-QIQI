@@ -135,7 +135,7 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 }
 
 func ResetStatusCode(newApiErr *types.NewAPIError, statusCodeMappingStr string) {
-	if newApiErr == nil {
+	if newApiErr == nil || newApiErr.GetErrorCode() == types.ErrorCodeChannelLiveTokenProbeMismatch {
 		return
 	}
 	if statusCodeMappingStr == "" || statusCodeMappingStr == "{}" {

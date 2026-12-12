@@ -15,8 +15,17 @@ import { useAuthStore } from '@/stores/auth-store'
 export const Route = createFileRoute('/model-probe-dashboard')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
-    if (!auth.user) throw redirect({ to: '/sign-in', search: { redirect: '/model-probe-dashboard' } })
+    if (!auth.user) {
+      throw redirect({
+        to: '/sign-in',
+        search: { redirect: '/model-probe-dashboard' },
+      })
+    }
     if (auth.user.role < ROLE.ADMIN) throw redirect({ to: '/403' })
   },
-  component: ModelProbeDashboard,
+  component: () => (
+    <main className='bg-background min-h-dvh'>
+      <ModelProbeDashboard />
+    </main>
+  ),
 })

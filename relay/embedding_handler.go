@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func EmbeddingHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
@@ -51,9 +53,29 @@ func EmbeddingHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	}
 
 	if len(info.ParamOverride) > 0 {
+		before := jsonData
 		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
 		if err != nil {
 			return newAPIErrorFromParamOverride(err)
+		}
+		// Provider-specific options can change how the embedding input is
+		// prepared, even if a body override doesn't touch the input field.
+		if info.LiveModelProbe.CanEnforce() && !bytes.Equal(before, jsonData) {
+			service.ProtectLiveModelProbeInput(info)
+		}
+	}
+	if info.LiveModelProbe.CanEnforce() && info.LiveModelProbe.Expected > 0 {
+		// Verify the adapter actually sends the same single text. Some
+		// adapters wrap the string in an array or convert it to native input.
+		texts := embeddingReq.ParseInput()
+		wireInput := gjson.GetBytes(jsonData, "input")
+		if wireInput.IsArray() {
+			if items := wireInput.Array(); len(items) == 1 {
+				wireInput = items[0]
+			}
+		}
+		if len(texts) != 1 || wireInput.Type != gjson.String || wireInput.Str != texts[0] {
+			service.ProtectLiveModelProbeInput(info)
 		}
 	}
 

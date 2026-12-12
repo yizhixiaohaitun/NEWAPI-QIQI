@@ -38,6 +38,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
+	if probeErr := checkLiveResponsesProbe(c, info, &responsesResponse, nil); probeErr != nil {
+		return nil, probeErr
+	}
 	if responsesResponse.HasImageGenerationCall() {
 		c.Set("image_generation_call", true)
 		c.Set("image_generation_call_quality", responsesResponse.GetQuality())
@@ -73,7 +76,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	defer service.CloseResponseBodyGracefully(resp)
 
+	info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamUnconfirmed
 	var usage = &dto.Usage{}
+	var reportedUsage *dto.Usage
 	var responseTextBuilder strings.Builder
 	var streamErr *types.NewAPIError
 	retryEnabled := operation_setting.IsResponsesStreamErrorRetryEnabled()
@@ -134,6 +139,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 		}
 
+		if upstreamStreamErr == nil {
+			if probeErr := checkLiveResponsesProbe(c, info, streamResponse.Response, streamResponse.Item); probeErr != nil {
+				streamErr = probeErr
+				sr.Stop(streamErr)
+				return
+			}
+			if info.LiveModelProbe != nil && streamResponse.Response != nil && streamResponse.Response.Usage != nil {
+				reported := normalizedResponsesUsage(streamResponse.Response.Usage)
+				reportedUsage = mergeLiveTextStreamUsage(reportedUsage, &reported)
+			}
+		}
+
 		if retryWriter != nil && !retryWriter.committed && (moderationFrame || responsesStreamDataCommitsOutput(&streamResponse, data)) {
 			if !moderationFrame {
 				// Commit time is the real first byte; keep the scanner's received count.
@@ -149,7 +166,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 
 		if !moderationFrame && streamResponse.Response != nil && streamResponse.Response.Usage != nil {
-			data = patchResponsesUsageForClient(data, info, streamResponse.Response.Usage, true)
+			source := streamResponse.Response.Usage
+			if upstreamStreamErr == nil && reportedUsage != nil && service.LiveModelProbeRewritesInput(info) {
+				source = reportedUsage
+			}
+			data = patchResponsesUsageForClient(data, info, source, true)
 		}
 		err := helper.NativeResponsesChunkData(c, streamResponse.Type, inferredEvent, data)
 		if delivery.err != nil {
@@ -179,8 +200,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			addAffinityAliases(streamResponse.ItemID)
 		}
 		switch streamResponse.Type {
-		case "response.completed", "response.incomplete":
+		case "response.completed", "response.incomplete", "response.done":
+			info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamUnconfirmed
 			if streamResponse.Response != nil {
+				// A bare [DONE], an incomplete response, or a failed status is
+				// not a completed native Responses result. Legacy response.done
+				// may omit status, but still needs a response payload.
+				status := string(streamResponse.Response.Status)
+				if err == nil && streamResponse.Type != "response.incomplete" && (status == "" || status == `"completed"`) {
+					info.LiveProbeStreamEnd = relaycommon.LiveProbeStreamComplete
+				}
 				if streamResponse.Response.Usage != nil {
 					normalized := normalizedResponsesUsage(streamResponse.Response.Usage)
 					*usage = normalized
@@ -221,6 +250,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 	recordResponsesStateChannelAffinity(c, info, affinityAliases)
 
+	if service.ValidUsage(reportedUsage) {
+		usage = reportedUsage
+	}
 	if usage.CompletionTokens == 0 {
 		// 计算输出文本的 token 数量
 		tempStr := responseTextBuilder.String()

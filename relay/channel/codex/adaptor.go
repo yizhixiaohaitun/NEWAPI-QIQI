@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -57,8 +58,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 
 	if info != nil && info.ChannelSetting.SystemPrompt != "" {
 		systemPrompt := info.ChannelSetting.SystemPrompt
+		newInstruction := len(request.Instructions) == 0
 
-		if len(request.Instructions) == 0 {
+		if newInstruction {
 			if b, err := common.Marshal(systemPrompt); err == nil {
 				request.Instructions = b
 			} else {
@@ -88,6 +90,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 					return nil, err
 				}
 			}
+		}
+		if newInstruction || info.ChannelSetting.SystemPromptOverride {
+			service.AddLiveModelProbeSystemPrompt(info, newInstruction)
 		}
 	}
 	// Codex backend requires the `instructions` field to be present.

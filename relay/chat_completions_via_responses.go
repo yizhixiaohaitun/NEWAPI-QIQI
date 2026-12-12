@@ -42,6 +42,7 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 			Content: info.ChannelSetting.SystemPrompt,
 		}
 		request.Messages = append([]dto.Message{systemMessage}, request.Messages...)
+		service.AddLiveModelProbeSystemPrompt(info, true)
 		return
 	}
 
@@ -54,6 +55,7 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 		if message.Role != systemRole {
 			continue
 		}
+		service.AddLiveModelProbeSystemPrompt(info, false)
 		if message.IsStringContent() {
 			request.Messages[i].SetStringContent(info.ChannelSetting.SystemPrompt + "\n" + message.StringContent())
 			return

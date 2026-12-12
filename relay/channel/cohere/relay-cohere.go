@@ -1,7 +1,6 @@
 package cohere
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -81,95 +80,88 @@ func stopReasonCohere2OpenAI(reason string) string {
 }
 
 func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	responseId := helper.GetResponseID(c)
 	createdTime := common.GetTimestamp()
 	usage := &dto.Usage{}
-	responseText := ""
+	var responseText strings.Builder
 	scanner := helper.NewStreamScanner(resp.Body)
-	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
-		if atEOF && len(data) == 0 {
-			return 0, nil, nil
-		}
-		if i := strings.Index(string(data), "\n"); i >= 0 {
-			return i + 1, data[0:i], nil
-		}
-		if atEOF {
-			return len(data), data, nil
-		}
-		return 0, nil, nil
-	})
-	dataChan := make(chan string)
-	stopChan := make(chan bool)
-	go func() {
-		for scanner.Scan() {
-			data := scanner.Text()
-			dataChan <- data
-		}
-		if err := scanner.Err(); err != nil {
-			common.SysLog("error reading stream: " + err.Error())
-		}
-		stopChan <- true
-	}()
-	helper.SetEventStreamHeaders(c)
+	probe := info.LiveModelProbe
 	isFirst := true
-	c.Stream(func(w io.Writer) bool {
-		select {
-		case data := <-dataChan:
-			if isFirst {
-				isFirst = false
-				info.FirstResponseTime = time.Now()
-			}
-			data = strings.TrimSuffix(data, "\r")
-			var cohereResp CohereResponse
-			err := json.Unmarshal([]byte(data), &cohereResp)
-			if err != nil {
-				common.SysLog("error unmarshalling stream response: " + err.Error())
-				return true
-			}
-			var openaiResp dto.ChatCompletionsStreamResponse
-			openaiResp.Id = responseId
-			openaiResp.Created = createdTime
-			openaiResp.Object = "chat.completion.chunk"
-			openaiResp.Model = info.UpstreamModelName
-			if cohereResp.IsFinished {
-				finishReason := stopReasonCohere2OpenAI(cohereResp.FinishReason)
-				openaiResp.Choices = []dto.ChatCompletionsStreamResponseChoice{
-					{
-						Delta:        dto.ChatCompletionsStreamResponseChoiceDelta{},
-						Index:        0,
-						FinishReason: &finishReason,
-					},
-				}
-				if cohereResp.Response != nil {
-					usage.PromptTokens = cohereResp.Response.Meta.BilledUnits.InputTokens
-					usage.CompletionTokens = cohereResp.Response.Meta.BilledUnits.OutputTokens
-				}
-			} else {
-				openaiResp.Choices = []dto.ChatCompletionsStreamResponseChoice{
-					{
-						Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
-							Role:    "assistant",
-							Content: &cohereResp.Text,
-						},
-						Index: 0,
-					},
-				}
-				responseText += cohereResp.Text
-			}
-			jsonStr, err := json.Marshal(openaiResp)
-			if err != nil {
-				common.SysLog("error marshalling stream response: " + err.Error())
-				return true
-			}
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
-			return true
-		case <-stopChan:
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
-			return false
+	// Gin's c.Stream flushes even when the callback rejects a frame. Flush
+	// only after rendering a real chunk so a rejected stream can still retry.
+	for scanner.Scan() {
+		if c.Request.Context().Err() != nil {
+			break
 		}
-	})
+		var cohereResp CohereResponse
+		if err := common.Unmarshal(scanner.Bytes(), &cohereResp); err != nil {
+			common.SysLog("error unmarshalling stream response: " + err.Error())
+			continue
+		}
+		var openaiResp dto.ChatCompletionsStreamResponse
+		if cohereResp.IsFinished {
+			if cohereResp.Response != nil {
+				billed := cohereResp.Response.Meta.BilledUnits
+				usage.PromptTokens = billed.InputTokens
+				usage.CompletionTokens = billed.OutputTokens
+				usage.TotalTokens = billed.InputTokens + billed.OutputTokens
+				if probeErr := service.CheckLiveModelProbe(c, info, usage, info.UpstreamModelName); probeErr != nil {
+					return nil, probeErr
+				}
+			}
+			openaiResp = *helper.GenerateStopResponse(responseId, createdTime, info.UpstreamModelName, stopReasonCohere2OpenAI(cohereResp.FinishReason))
+		} else {
+			if cohereResp.Text == "" && probe.CanEnforce() && probe.Expected > 0 && !c.Writer.Written() {
+				continue // stream-start carries no visible text
+			}
+			openaiResp = dto.ChatCompletionsStreamResponse{
+				Id:      responseId,
+				Created: createdTime,
+				Object:  "chat.completion.chunk",
+				Model:   info.UpstreamModelName,
+				Choices: []dto.ChatCompletionsStreamResponseChoice{{
+					Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+						Role:    "assistant",
+						Content: &cohereResp.Text,
+					},
+				}},
+			}
+			responseText.WriteString(cohereResp.Text)
+		}
+		jsonStr, err := common.Marshal(openaiResp)
+		if err != nil {
+			common.SysLog("error marshalling stream response: " + err.Error())
+			continue
+		}
+		if isFirst {
+			isFirst = false
+			info.FirstResponseTime = time.Now()
+			helper.SetEventStreamHeaders(c)
+		}
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
+		c.Writer.Flush()
+		if cohereResp.IsFinished {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		common.SysLog("error reading stream: " + err.Error())
+	}
+	// This legacy stream ordinarily has no public usage frame. Only add one
+	// for an enforced rewrite; settlement still receives the reported units.
+	if service.LiveModelProbeRewritesInput(info) {
+		publicUsage := service.AdjustUsageForClient(info, usage)
+		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createdTime, info.UpstreamModelName, *publicUsage)); err != nil {
+			common.SysLog("error writing stream usage: " + err.Error())
+		}
+	}
+	if isFirst && c.Request.Context().Err() == nil {
+		helper.SetEventStreamHeaders(c)
+	}
+	helper.Done(c)
 	if usage.PromptTokens == 0 {
-		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage = service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
 	return usage, nil
 }
@@ -182,7 +174,7 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 	service.CloseResponseBodyGracefully(resp)
 	var cohereResp CohereResponseResult
-	err = json.Unmarshal(responseBody, &cohereResp)
+	err = common.Unmarshal(responseBody, &cohereResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -190,6 +182,9 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	usage.PromptTokens = cohereResp.Meta.BilledUnits.InputTokens
 	usage.CompletionTokens = cohereResp.Meta.BilledUnits.OutputTokens
 	usage.TotalTokens = cohereResp.Meta.BilledUnits.InputTokens + cohereResp.Meta.BilledUnits.OutputTokens
+	if probeErr := service.CheckLiveModelProbe(c, info, &usage, info.UpstreamModelName); probeErr != nil {
+		return nil, probeErr
+	}
 
 	var openaiResp dto.TextResponse
 	openaiResp.Id = cohereResp.ResponseId
@@ -206,7 +201,7 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		},
 	}
 
-	jsonResponse, err := json.Marshal(openaiResp)
+	jsonResponse, err := common.Marshal(openaiResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -223,7 +218,7 @@ func cohereRerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	}
 	service.CloseResponseBodyGracefully(resp)
 	var cohereResp CohereRerankResponseResult
-	err = json.Unmarshal(responseBody, &cohereResp)
+	err = common.Unmarshal(responseBody, &cohereResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -236,13 +231,16 @@ func cohereRerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		usage.PromptTokens = cohereResp.Meta.BilledUnits.InputTokens
 		usage.CompletionTokens = cohereResp.Meta.BilledUnits.OutputTokens
 		usage.TotalTokens = cohereResp.Meta.BilledUnits.InputTokens + cohereResp.Meta.BilledUnits.OutputTokens
+		if probeErr := service.CheckLiveModelProbeVectorUsage(c, info, &usage, ""); probeErr != nil {
+			return nil, probeErr
+		}
 	}
 
 	var rerankResp dto.RerankResponse
 	rerankResp.Results = cohereResp.Results
 	rerankResp.Usage = usage
 
-	jsonResponse, err := json.Marshal(rerankResp)
+	jsonResponse, err := common.Marshal(rerankResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

@@ -61,6 +61,9 @@ func SanitizeFinalRelayError(err *types.NewAPIError) *types.NewAPIError {
 	if err == nil {
 		return err
 	}
+	if err.GetErrorCode() == types.ErrorCodeChannelLiveTokenProbeMismatch {
+		return types.NewOpenAIError(errors.New("上游响应异常，请稍后重试"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
 	// These errors originate from this instance's own billing path, not from a
 	// provider. Keep their existing client contract unchanged.
 	if err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota ||

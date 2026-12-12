@@ -193,6 +193,11 @@ func ApplyParamOverrideWithRelayInfo(jsonData []byte, info *RelayInfo) ([]byte, 
 	}
 	syncRuntimeHeaderOverrideFromContext(info, overrideCtx)
 	if info != nil {
+		// An inactive probe never inspects the body. Only this attempt can lose enforcement.
+		if probe := info.LiveModelProbe; probe != nil && !probe.Uncertain &&
+			liveModelProbeOverrideChangesInput(jsonData, result, info.ChannelType) {
+			probe.Uncertain = true
+		}
 		if recorder != nil {
 			info.ParamOverrideAudit = recorder.lines
 		} else {

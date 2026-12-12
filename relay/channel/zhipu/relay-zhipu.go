@@ -156,70 +156,81 @@ func streamMetaResponseZhipu2OpenAI(zhipuResponse *ZhipuStreamMetaResponse) (*dt
 }
 
 func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
-	var usage *dto.Usage
+	defer service.CloseResponseBodyGracefully(resp)
+	usage := &dto.Usage{}
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
-	dataChan := make(chan string)
-	metaChan := make(chan string)
-	stopChan := make(chan bool)
+	lines := make(chan string)
+	requestContext := c.Request.Context()
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
+		defer close(lines)
 		for scanner.Scan() {
-			data := scanner.Text()
-			lines := strings.Split(data, "\n")
-			for i, line := range lines {
-				if len(line) < 5 {
-					continue
-				}
-				if line[:5] == "data:" {
-					dataChan <- line[5:]
-					if i != len(lines)-1 {
-						dataChan <- "\n"
-					}
-				} else if line[:5] == "meta:" {
-					metaChan <- line[5:]
-				}
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data:") && !strings.HasPrefix(line, "meta:") {
+				continue
+			}
+			select {
+			case lines <- line:
+			case <-stop:
+				return
 			}
 		}
-		if err := scanner.Err(); err != nil {
+		if err := scanner.Err(); err != nil && requestContext.Err() == nil {
 			common.SysLog("error reading stream: " + err.Error())
 		}
-		stopChan <- true
 	}()
 	helper.SetEventStreamHeaders(c)
-	c.Stream(func(w io.Writer) bool {
+	// gin.Context.Stream flushes even when its callback returns false. Stop
+	// directly on a probe rejection so a first meta frame cannot commit SSE.
+	for {
 		select {
-		case data := <-dataChan:
-			response := streamResponseZhipu2OpenAI(data)
-			jsonResponse, err := json.Marshal(response)
+		case <-requestContext.Done():
+			return usage, nil
+		case line, ok := <-lines:
+			if !ok {
+				c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
+				c.Writer.Flush()
+				return usage, nil
+			}
+			var response *dto.ChatCompletionsStreamResponse
+			if line[:5] == "data:" {
+				response = streamResponseZhipu2OpenAI(line[5:])
+			} else {
+				var meta ZhipuStreamMetaResponse
+				if err := json.Unmarshal([]byte(line[5:]), &meta); err != nil {
+					common.SysLog("error unmarshalling stream response: " + err.Error())
+					continue
+				}
+				response, usage = streamMetaResponseZhipu2OpenAI(&meta)
+				if info.LiveModelProbe != nil {
+					// PAAS v3 meta does not report the actual model ID.
+					if probeErr := service.CheckLiveModelProbe(c, info, usage, ""); probeErr != nil {
+						return nil, probeErr
+					}
+					if usage.PromptTokens > 0 && (usage.BillingUsage == nil || !usage.BillingUsage.Estimated) {
+						rewrite := service.LiveModelProbeRewritesInput(info)
+						if info.ShouldIncludeUsage || rewrite {
+							public := *usage
+							if rewrite {
+								public = *service.AdjustUsageForClient(info, usage)
+							}
+							public.BillingUsage = nil
+							response.Usage = &public
+						}
+					}
+				}
+			}
+			data, err := json.Marshal(response)
 			if err != nil {
 				common.SysLog("error marshalling stream response: " + err.Error())
-				return true
+				continue
 			}
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
-			return true
-		case data := <-metaChan:
-			var zhipuResponse ZhipuStreamMetaResponse
-			err := json.Unmarshal([]byte(data), &zhipuResponse)
-			if err != nil {
-				common.SysLog("error unmarshalling stream response: " + err.Error())
-				return true
-			}
-			response, zhipuUsage := streamMetaResponseZhipu2OpenAI(&zhipuResponse)
-			jsonResponse, err := json.Marshal(response)
-			if err != nil {
-				common.SysLog("error marshalling stream response: " + err.Error())
-				return true
-			}
-			usage = zhipuUsage
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
-			return true
-		case <-stopChan:
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
-			return false
+			c.Render(-1, common.CustomEvent{Data: "data: " + string(data)})
+			c.Writer.Flush()
 		}
-	})
-	service.CloseResponseBodyGracefully(resp)
-	return usage, nil
+	}
 }
 
 func zhipuHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -238,6 +249,11 @@ func zhipuHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respon
 			Message: zhipuResponse.Msg,
 			Code:    zhipuResponse.Code,
 		}, resp.StatusCode)
+	}
+	if info.LiveModelProbe != nil {
+		if probeErr := service.CheckLiveModelProbe(c, info, &zhipuResponse.Data.Usage, ""); probeErr != nil {
+			return nil, probeErr
+		}
 	}
 	fullTextResponse := responseZhipu2OpenAI(&zhipuResponse)
 	jsonResponse, err := json.Marshal(fullTextResponse)

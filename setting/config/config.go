@@ -16,6 +16,13 @@ type ConfigManager struct {
 	mutex   sync.RWMutex
 }
 
+// JSONOption opts a registered module into storing a single JSON document
+// under its module name instead of reflecting it into individual options.
+type JSONOption interface {
+	LoadJSONOption(value string) error
+	ExportJSONOption() (string, error)
+}
+
 var GlobalConfig = NewConfigManager()
 
 func NewConfigManager() *ConfigManager {
@@ -59,6 +66,14 @@ func (cm *ConfigManager) LoadFromDB(options map[string]string) error {
 	defer cm.mutex.Unlock()
 
 	for name, config := range cm.configs {
+		if option, ok := config.(JSONOption); ok {
+			if value, exists := options[name]; exists {
+				if err := option.LoadJSONOption(value); err != nil {
+					common.SysError("failed to update config " + name + ": " + err.Error())
+				}
+			}
+			continue
+		}
 		prefix := name + "."
 		configMap := make(map[string]string)
 
@@ -84,23 +99,15 @@ func (cm *ConfigManager) LoadFromDB(options map[string]string) error {
 
 // SaveToDB 将配置保存到数据库
 func (cm *ConfigManager) SaveToDB(updateFunc func(key, value string) error) error {
-	cm.mutex.RLock()
-	defer cm.mutex.RUnlock()
-
-	for name, config := range cm.configs {
-		configMap, err := configToMap(config)
-		if err != nil {
+	options, err := cm.exportAllConfigs(true)
+	if err != nil {
+		return err
+	}
+	for key, value := range options {
+		if err := updateFunc(key, value); err != nil {
 			return err
 		}
-
-		for key, value := range configMap {
-			dbKey := name + "." + key
-			if err := updateFunc(dbKey, value); err != nil {
-				return err
-			}
-		}
 	}
-
 	return nil
 }
 
@@ -299,22 +306,35 @@ func UpdateConfigFromMap(config interface{}, configMap map[string]string) error 
 
 // ExportAllConfigs 导出所有已注册的配置为扁平结构
 func (cm *ConfigManager) ExportAllConfigs() map[string]string {
+	options, _ := cm.exportAllConfigs(false)
+	return options
+}
+
+func (cm *ConfigManager) exportAllConfigs(strict bool) (map[string]string, error) {
 	cm.mutex.RLock()
 	defer cm.mutex.RUnlock()
 
 	result := make(map[string]string)
-
 	for name, cfg := range cm.configs {
-		configMap, err := ConfigToMap(cfg)
-		if err != nil {
+		if option, ok := cfg.(JSONOption); ok {
+			value, err := option.ExportJSONOption()
+			if err == nil {
+				result[name] = value
+			} else if strict {
+				return nil, err
+			}
 			continue
 		}
-
-		// 使用 "模块名.配置项" 的格式添加到结果中
+		configMap, err := ConfigToMap(cfg)
+		if err != nil {
+			if strict {
+				return nil, err
+			}
+			continue
+		}
 		for key, value := range configMap {
 			result[name+"."+key] = value
 		}
 	}
-
-	return result
+	return result, nil
 }

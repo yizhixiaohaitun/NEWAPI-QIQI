@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/tidwall/gjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -53,11 +54,7 @@ func responseTencent2OpenAI(response *TencentChatResponse) *dto.OpenAITextRespon
 		Id:      response.Id,
 		Object:  "chat.completion",
 		Created: common.GetTimestamp(),
-		Usage: dto.Usage{
-			PromptTokens:     response.Usage.PromptTokens,
-			CompletionTokens: response.Usage.CompletionTokens,
-			TotalTokens:      response.Usage.TotalTokens,
-		},
+		Usage:   tencentUsageToOpenAI(response.Usage),
 	}
 	if len(response.Choices) > 0 {
 		choice := dto.OpenAITextResponseChoice{
@@ -90,8 +87,36 @@ func streamResponseTencent2OpenAI(TencentResponse *TencentChatResponse) *dto.Cha
 	return &response
 }
 
+func tencentUsageToOpenAI(raw TencentUsage) dto.Usage {
+	return dto.Usage{
+		PromptTokens:     raw.PromptTokens,
+		CompletionTokens: raw.CompletionTokens,
+		TotalTokens:      raw.TotalTokens,
+	}
+}
+
+// The native API can send search state before Usage, and its CachedTokens
+// detail is documented as a quoted number. Read these only for monitored calls.
+func addTencentProbeDetails(info *relaycommon.RelayInfo, data gjson.Result, usage *dto.Usage) {
+	if !info.LiveModelProbe.Uncertain && (data.Get("SearchInfo.SearchResults.#").Int() > 0 ||
+		data.Get("SearchInfo.SupportDeepSearch").Bool() || data.Get("Processes.State").Str != "") {
+		service.ProtectLiveModelProbeInput(info)
+	}
+	details := data.Get("Usage.PromptTokensDetails")
+	usage.PromptTokensDetails.CachedTokens = int(details.Get("CachedTokens").Int())
+	usage.PromptTokensDetails.AudioTokens = int(details.Get("AudioTokens").Int())
+	usage.PromptTokensDetails.ImageTokens = int(details.Get("ImageTokens").Int())
+	if usage.PromptTokensDetails.AudioTokens > 0 || usage.PromptTokensDetails.ImageTokens > 0 {
+		info.LiveModelProbe.HasMedia = true
+	}
+}
+
 func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var responseText string
+	var reported *dto.Usage
+	var id string
+	var created int64
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 
@@ -112,6 +137,17 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		}
 
 		response := streamResponseTencent2OpenAI(&tencentResponse)
+		if info.LiveModelProbe != nil && tencentResponse.Error.Code == 0 {
+			raw := tencentUsageToOpenAI(tencentResponse.Usage)
+			addTencentProbeDetails(info, gjson.Parse(data), &raw)
+			if raw.PromptTokens > 0 {
+				// ChatCompletions does not echo the actual model ID.
+				if probeErr := service.CheckLiveModelProbe(c, info, &raw, ""); probeErr != nil {
+					return nil, probeErr
+				}
+				reported, id, created = &raw, tencentResponse.Id, response.Created
+			}
+		}
 		if len(response.Choices) != 0 {
 			responseText += response.Choices[0].Delta.GetContentString()
 		}
@@ -126,10 +162,22 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		common.SysLog("error reading stream: " + err.Error())
 	}
 
+	rewrite := reported != nil && service.LiveModelProbeRewritesInput(info)
+	if reported != nil && (info.ShouldIncludeUsage || rewrite) {
+		public := reported
+		if rewrite {
+			public = service.AdjustUsageForClient(info, reported)
+		}
+		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(id, created, "tencent-hunyuan", *public)); err != nil {
+			common.SysLog("error sending stream usage: " + err.Error())
+		}
+	}
 	helper.Done(c)
-
-	service.CloseResponseBodyGracefully(resp)
-
+	if rewrite {
+		return reported, nil // Settlement applies the same ceiling to raw usage.
+	}
+	// Outside an enforced correction, leave the legacy billing fallback alone.
+	// Its local estimate is never passed to the probe.
 	return service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 }
 
@@ -151,6 +199,14 @@ func tencentHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Resp
 		}, resp.StatusCode)
 	}
 	fullTextResponse := responseTencent2OpenAI(&tencentSb.Response)
+	if info.LiveModelProbe != nil {
+		raw := fullTextResponse.Usage
+		addTencentProbeDetails(info, gjson.GetBytes(responseBody, "Response"), &raw)
+		// The native response has no model ID; the configured one is not evidence.
+		if probeErr := service.CheckLiveModelProbe(c, info, &raw, ""); probeErr != nil {
+			return nil, probeErr
+		}
+	}
 	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
