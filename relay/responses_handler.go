@@ -157,6 +157,11 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			// Preserve encrypted history on persistent turns. Do not repair and replay expired requests.
+			if request.Reasoning.IsPersistent() || newAPIError.GetErrorCode() == types.ErrorCodeReasoningDeadlineExceeded {
+				service.ResetStatusCode(newAPIError, statusCodeMappingStr)
+				return newAPIError
+			}
 			retryResp, retryError, retried := retryMissingResponsesReasoningItem(
 				c,
 				info,
@@ -175,7 +180,7 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 					newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 				}
 			}
-			if newAPIError != nil {
+			if newAPIError != nil && newAPIError.GetErrorCode() != types.ErrorCodeReasoningDeadlineExceeded {
 				retryResp, retryError, retried = retryUndecryptableResponsesReasoningContent(
 					c,
 					info,

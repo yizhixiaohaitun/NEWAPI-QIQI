@@ -150,7 +150,7 @@ func LiveModelProbeRewritesInput(info *relaycommon.RelayInfo) bool {
 func LiveModelProbeServerTool(kind string) bool {
 	return strings.HasPrefix(kind, "web_search") || strings.HasPrefix(kind, "file_search") ||
 		strings.HasPrefix(kind, "web_fetch") || kind == "mcp" || strings.HasPrefix(kind, "mcp_") ||
-		strings.HasPrefix(kind, "code_interpreter")
+		strings.HasPrefix(kind, "code_interpreter") || kind == "clock" || kind == "clock_call" || kind == "clock_call_output"
 }
 
 // attachLiveModelProbeAudit leaves the original count visible only to admins.

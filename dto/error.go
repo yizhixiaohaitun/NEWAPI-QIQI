@@ -42,6 +42,9 @@ func (e GeneralErrorResponse) TryToOpenAIError() *types.OpenAIError {
 	var openAIError types.OpenAIError
 	if len(e.Error) > 0 {
 		err := common.Unmarshal(e.Error, &openAIError)
+		if err == nil && openAIError.Message == "" && openAIError.Code == string(types.ErrorCodeReasoningDeadlineExceeded) {
+			openAIError.Message = "reasoning deadline exceeded"
+		}
 		if err == nil && openAIError.Message != "" {
 			return &openAIError
 		}

@@ -198,3 +198,12 @@ func TestRelayHTTPResponsesPersistentClock(t *testing.T) {
 		assert.JSONEq(t, turn.input, string(got["input"]), "%s: preserve ordered input without adding configuration_update", turn.name)
 	}
 }
+
+func TestResponsesPersistentCodeOnlyExpiry(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	err := service.RelayErrorHandler(t.Context(), &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"reasoning_deadline_exceeded"}}`))}, false)
+	require.NotNil(t, err)
+	assert.Equal(t, "reasoning_deadline_exceeded", err.ToOpenAIError().Code)
+	assert.False(t, shouldRetry(c, err, 1))
+}

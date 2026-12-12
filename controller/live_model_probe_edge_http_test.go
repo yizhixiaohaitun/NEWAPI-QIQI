@@ -274,3 +274,32 @@ func (f *liveProbeHTTPFixture) assertEdgeSettlement(charged, requests int, wantM
 	assert.EqualValues(t, requests, consumeRows)
 	t.Logf("consume rows=%d wallet balance/used/requests=%d/%d/%d token remaining/used=%d/%d", consumeRows, user.Quota, user.UsedQuota, user.RequestCount, token.RemainQuota, token.UsedQuota)
 }
+
+func TestRelayLiveProbePersistentTerminal(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			f := newLiveProbeHTTPFixture(t, true)
+			const path = "/v1/responses"
+			const requestID = "persistent-deadline"
+			const answer = `{"id":"resp_deadline","object":"response","status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"},"output":[],"usage":{"input_tokens":2000,"output_tokens":0,"total_tokens":2000}}`
+			primary := f.addUpstream(101, constant.ChannelTypeOpenAI, func(w http.ResponseWriter, r *http.Request) {
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: "+`{"type":"response.incomplete","response":%s}`+"\n\n", answer)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, answer)
+			})
+			spare := f.addUpstream(102, constant.ChannelTypeOpenAI, func(w http.ResponseWriter, r *http.Request) { http.Error(w, "unexpected replay", 400) })
+			body := fmt.Sprintf(`{"model":%q,"input":"plan","tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"stream":%t}`, liveHTTPModel, stream)
+			status, out := f.request(path, body, requestID, types.RelayFormatOpenAIResponses)
+			assert.EqualValues(t, 1, primary.Load())
+			assert.Zero(t, spare.Load())
+			require.Equal(t, 200, status, out)
+			assert.Contains(t, out, "reasoning_deadline_exceeded")
+			report := f.report(requestID, "media_alert_only", 2000)
+			assert.Nil(t, report.RewrittenTokens)
+		})
+	}
+}
