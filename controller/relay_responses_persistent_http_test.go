@@ -154,7 +154,7 @@ func TestRelayHTTPResponsesPersistentClock(t *testing.T) {
 	}, middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAIResponses) })
 
 	post := func(input string) json.RawMessage {
-		body := `{"model":"` + clientModel + `","store":false,"include":` + include + `,"reasoning":` + reasoning + `,"tools":` + tools + `,"input":` + input + `}`
+		body := `{"model":"` + clientModel + `","service_tier":"fast","store":false,"include":` + include + `,"reasoning":` + reasoning + `,"tools":` + tools + `,"input":` + input + `}`
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		request := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
@@ -190,6 +190,7 @@ func TestRelayHTTPResponsesPersistentClock(t *testing.T) {
 		var got map[string]json.RawMessage
 		require.NoError(t, common.UnmarshalJsonStr(bodies[i], &got))
 		assert.JSONEq(t, `"`+upstreamModel+`"`, string(got["model"]), "%s: model mapping proves this is not raw passthrough", turn.name)
+		assert.JSONEq(t, `"fast"`, string(got["service_tier"]), turn.name)
 		assert.JSONEq(t, `false`, string(got["store"]), turn.name)
 		assert.JSONEq(t, include, string(got["include"]), turn.name)
 		assert.JSONEq(t, tools, string(got["tools"]), turn.name)
