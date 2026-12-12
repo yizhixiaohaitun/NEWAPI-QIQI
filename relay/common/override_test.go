@@ -2051,7 +2051,26 @@ func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
-	assertJSONEqual(t, `{"cache_control":{"type":"ephemeral"},"store":true}`, string(out))
+	assertJSONEqual(t, `{"service_tier":"flex","cache_control":{"type":"ephemeral"},"store":true}`, string(out))
+}
+
+func TestRemoveDisabledFieldsPreservesServiceTier(t *testing.T) {
+	global := model_setting.GetGlobalSettings()
+	original := global.PassThroughRequestEnabled
+	global.PassThroughRequestEnabled = false
+	t.Cleanup(func() { global.PassThroughRequestEnabled = original })
+
+	var settings dto.ChannelOtherSettings
+	require.NoError(t, common2.UnmarshalJsonStr(`{"allow_service_tier":false,"disable_store":true}`, &settings))
+	for _, tier := range []string{"fast", "priority"} {
+		input := `{"model":"gpt-6.3-astra", "service_tier":"` + tier + `"}`
+		out, err := RemoveDisabledFields([]byte(input), settings, false)
+		require.NoError(t, err)
+		require.Equal(t, input, string(out))
+	}
+	out, err := RemoveDisabledFields([]byte(`{"store":true,"service_tier":"fast","speed":"fast"}`), settings, false)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"service_tier":"fast"}`, string(out))
 }
 
 func TestRemoveDisabledFieldsNoControlledFieldsKeepsBody(t *testing.T) {
