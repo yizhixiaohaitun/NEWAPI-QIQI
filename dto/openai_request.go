@@ -1006,10 +1006,23 @@ func (r *OpenAIResponsesRequest) GetToolsMap() []map[string]any {
 }
 
 type Reasoning struct {
-	Effort  string          `json:"effort,omitempty"`
-	Summary string          `json:"summary,omitempty"`
-	Mode    json.RawMessage `json:"mode,omitempty"`
-	Context json.RawMessage `json:"context,omitempty"`
+	Effort       string                 `json:"effort,omitempty"`
+	Summary      string                 `json:"summary,omitempty"`
+	Mode         json.RawMessage        `json:"mode,omitempty"`
+	Context      json.RawMessage        `json:"context,omitempty"`
+	Experimental *ReasoningExperimental `json:"experimental,omitempty"`
+}
+
+type ReasoningExperimental struct {
+	Persistent *PersistentReasoning `json:"persistent,omitempty"`
+}
+
+type PersistentReasoning struct {
+	Deadline *string `json:"deadline,omitempty"`
+}
+
+func (r *Reasoning) IsPersistent() bool {
+	return r != nil && r.Experimental != nil && r.Experimental.Persistent != nil
 }
 
 type Input struct {

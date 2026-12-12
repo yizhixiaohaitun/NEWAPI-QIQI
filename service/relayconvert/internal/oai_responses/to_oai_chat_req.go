@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/types"
 )
 
 const (
@@ -98,6 +100,11 @@ func ResponsesRequestToChatCompletionsRequest(req *dto.OpenAIResponsesRequest) (
 }
 
 func validateResponsesRequestChatUnsupportedFields(req *dto.OpenAIResponsesRequest) error {
+	if req.Reasoning.IsPersistent() {
+		// Chat, Gemini and Messages cannot represent a hosted clock or a turn deadline.
+		return types.NewErrorWithStatusCode(errors.New("persistent reasoning requires a native Responses upstream"),
+			types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
 	unsupported := make([]string, 0, 3)
 	if rawJSONPresent(req.Conversation) {
 		unsupported = append(unsupported, "conversation")

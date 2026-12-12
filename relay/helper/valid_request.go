@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -143,7 +144,41 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if exceedsMaxTokensLimit(request.MaxOutputTokens) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
+	if err := validatePersistentReasoning(request); err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
 	return request, nil
+}
+
+func validatePersistentReasoning(request *dto.OpenAIResponsesRequest) error {
+	if !request.Reasoning.IsPersistent() {
+		return nil
+	}
+	if lo.FromPtr(request.Reasoning.Experimental.Persistent.Deadline) != "24h" {
+		return errors.New(`reasoning.experimental.persistent.deadline must be "24h"`)
+	}
+	if request.Reasoning.Effort != "" {
+		return errors.New("persistent reasoning cannot be combined with reasoning.effort")
+	}
+	if len(request.Conversation) > 0 && common.GetJsonType(request.Conversation) != "null" {
+		return errors.New("persistent reasoning cannot be combined with conversation")
+	}
+	if len(request.Truncation) > 0 && common.GetJsonType(request.Truncation) != "null" {
+		return errors.New("persistent reasoning cannot be combined with truncation")
+	}
+	hasClock := false
+	for _, tool := range request.GetToolsMap() {
+		switch tool["type"] {
+		case "clock":
+			hasClock = true
+		case "multi_agent", "multi_agents":
+			return errors.New("persistent reasoning cannot be combined with multi-agent tools")
+		}
+	}
+	if !hasClock {
+		return errors.New("persistent reasoning requires the hosted clock tool")
+	}
+	return nil
 }
 
 func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIResponsesCompactionRequest, error) {

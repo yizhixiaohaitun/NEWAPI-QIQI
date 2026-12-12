@@ -655,7 +655,8 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			request.Reasoning = &dto.Reasoning{
 				Effort: effort,
 			}
-		} else {
+		} else if !request.Reasoning.IsPersistent() {
+			// Persistent reasoning and a fixed effort are mutually exclusive.
 			request.Reasoning.Effort = effort
 		}
 		request.Model = originModel

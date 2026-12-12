@@ -197,6 +197,16 @@ func TestConvertRequestViaExecutesExplicitPath(t *testing.T) {
 	assert.Equal(t, []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses}, info.RequestConversionChain)
 }
 
+func TestConvertRequestPersistentReasoningRequiresNativeResponses(t *testing.T) {
+	const body = `{"model":"gpt-6.3-astra","input":"plan","tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`
+	for _, target := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatGemini, types.RelayFormatClaude} {
+		var req dto.OpenAIResponsesRequest
+		require.NoError(t, common.UnmarshalJsonStr(body, &req))
+		_, err := ConvertRequest(nil, &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses}, target, &req)
+		require.ErrorContains(t, err, "native Responses", target)
+	}
+}
+
 func TestConvertRequestResponsesToGeminiAppliesResponsesPreprocess(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		RelayFormat:            types.RelayFormatOpenAIResponses,

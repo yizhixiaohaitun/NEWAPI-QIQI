@@ -3,7 +3,7 @@ name: Build NEWAPI-QIQI image
 on:
   push:
     branches:
-      - release/xingai45-model-probe-20261212
+      - release/xingai45-astra-20261212
   workflow_dispatch:
 
 permissions:

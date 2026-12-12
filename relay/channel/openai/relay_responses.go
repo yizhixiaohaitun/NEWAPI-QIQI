@@ -214,6 +214,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 					normalized := normalizedResponsesUsage(streamResponse.Response.Usage)
 					*usage = normalized
 				}
+				if responsesReasoningDeadlineExceeded(&streamResponse) {
+					sr.Done()
+				}
 				if streamResponse.Response.HasImageGenerationCall() {
 					c.Set("image_generation_call", true)
 					c.Set("image_generation_call_quality", streamResponse.Response.GetQuality())
@@ -354,13 +357,19 @@ func responsesStreamErrorStatus(openAIError *types.OpenAIError) int {
 
 		return http.StatusTooManyRequests
 	case errorType == "invalid_request", errorType == "invalid_request_error",
-		errorCode == "context_length_exceeded", errorCode == "context_window_exceeded":
+		errorCode == "context_length_exceeded", errorCode == "context_window_exceeded",
+		errorCode == string(types.ErrorCodeReasoningDeadlineExceeded):
 		return http.StatusBadRequest
 	case errorType == "server_error", errorType == "model_error", errorCode == "server_error":
 		return http.StatusInternalServerError
 	default:
 		return http.StatusBadGateway
 	}
+}
+
+func responsesReasoningDeadlineExceeded(event *dto.ResponsesStreamResponse) bool {
+	return event.Type == "response.incomplete" && event.Response != nil && event.Response.IncompleteDetails != nil &&
+		event.Response.IncompleteDetails.Reason == string(types.ErrorCodeReasoningDeadlineExceeded)
 }
 
 // Classify the original event JSON, not just the DTO: refusal, reasoning
@@ -392,6 +401,10 @@ func responsesStreamDataCommitsOutput(event *dto.ResponsesStreamResponse, data s
 	case "response.custom_tool_call_input.done":
 		return true
 	case "response.completed", "response.incomplete":
+		// The provider's deadline is final even if the turn produced no text.
+		if responsesReasoningDeadlineExceeded(event) {
+			return true
+		}
 		var response struct {
 			Output []json.RawMessage `json:"output"`
 		}

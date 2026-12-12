@@ -85,6 +85,9 @@ const (
 	ErrorCodeModelNotFound          ErrorCode = "model_not_found"
 	ErrorCodePromptBlocked          ErrorCode = "prompt_blocked"
 
+	// Responses persistent reasoning
+	ErrorCodeReasoningDeadlineExceeded ErrorCode = "reasoning_deadline_exceeded"
+
 	// sql error
 	ErrorCodeQueryDataError  ErrorCode = "query_data_error"
 	ErrorCodeUpdateDataError ErrorCode = "update_data_error"
@@ -353,6 +356,8 @@ func WithOpenAIError(openAIError OpenAIError, statusCode int, ops ...NewAPIError
 		StatusCode: statusCode,
 		Err:        errors.New(openAIError.Message),
 		errorCode:  ErrorCode(code),
+		// Retrying an expired turn on another channel cannot extend its deadline.
+		skipRetry: ErrorCode(code) == ErrorCodeReasoningDeadlineExceeded,
 	}
 	// OpenRouter
 	if len(openAIError.Metadata) > 0 {
