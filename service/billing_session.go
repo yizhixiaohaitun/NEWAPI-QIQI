@@ -112,8 +112,11 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
+	// The relay may return before this wallet refund completes.
+	releaseReview := model.HoldRegistrationReview(s.relayInfo.UserId)
 
 	gopool.Go(func() {
+		defer releaseReview()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog("error refunding billing source: " + err.Error())
@@ -360,7 +363,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 		}
 		if userQuota <= 0 {
-			if c != nil && userQuota == 0 && model.SpendReviewEnabled() {
+			if c != nil && userQuota == 0 && model.RegistrationReviewEnabled() {
 				c.Set("guard_empty_wallet", true)
 			}
 			return nil, newLocalQuotaExhaustedError(

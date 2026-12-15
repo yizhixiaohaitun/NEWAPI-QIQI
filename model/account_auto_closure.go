@@ -18,7 +18,7 @@ func (user *User) enrollAccountReview(tx *gorm.DB) {
 	if user.CreatedAt == 0 {
 		user.CreatedAt = tx.NowFunc().Unix()
 	}
-	if SpendReviewEnabled() {
+	if RegistrationReviewEnabled() {
 		user.AccountReviewTracked = !user.CreatedByAdmin && (user.Role == common.RoleCommonUser || user.Role == 0)
 		if user.AccountReviewTracked {
 			user.AccountQualifiedAt = reviewPending
@@ -115,7 +115,7 @@ func PreviewAccountClosures(ctx context.Context, now time.Time) (int64, error) {
 }
 
 func CloseExpiredAccounts(ctx context.Context, now time.Time, limit int) ([]int, error) {
-	if SpendReviewEnabled() || limit <= 0 {
+	if RegistrationReviewEnabled() || limit <= 0 {
 		return nil, nil
 	}
 	var ids, closed []int

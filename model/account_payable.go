@@ -12,7 +12,7 @@ func lockPayableUser(tx *gorm.DB, id int) error {
 	if err := lockForUpdate(tx).Select("id", "status", "account_qualified_at").Take(&user, id).Error; err != nil {
 		return err
 	}
-	if SpendReviewEnabled() && user.Status == common.UserStatusDisabled && user.AccountQualifiedAt == reviewSuspended {
+	if RegistrationReviewEnabled() && user.Status == common.UserStatusDisabled && user.AccountQualifiedAt == reviewSuspended {
 		return errors.New("account requires reactivation before payment")
 	}
 	return nil

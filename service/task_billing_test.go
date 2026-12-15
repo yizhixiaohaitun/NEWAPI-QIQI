@@ -1061,3 +1061,50 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeRefund, log.Type)
 }
+
+func TestTotalReviewDuringVideoTerminalCallback(t *testing.T) {
+	truncate(t)
+	old, unit := model.RegistrationPolicy, common.QuotaPerUnit
+	model.RegistrationPolicy, common.QuotaPerUnit = "total72", 100
+	t.Cleanup(func() { model.RegistrationPolicy, common.QuotaPerUnit = old, unit })
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionOrder{}, &model.Midjourney{}))
+	ctx := context.Background()
+	now := time.Unix(1800000000, 0)
+	const id = 151
+	seedUser(t, id, 85)
+	seedToken(t, id, id, "fixture-refund", 100)
+	seedChannel(t, id)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id=?", id).Updates(map[string]any{
+		"used_quota": 10, "created_at": now.Add(-72 * time.Hour).Unix(), "account_qualified_at": -1, "account_review_tracked": true,
+	}).Error)
+	task := makeTask(id, id, 10, id, BillingSourceWallet, 0)
+	task.Platform, task.Progress = constant.TaskPlatformSeedance, "80%"
+	require.NoError(t, model.DB.Create(task).Error)
+	// Run the real review at exactly the gap between the terminal CAS and the wallet credit.
+	var during model.RegistrationBatch
+	var reviewErr error
+	called := false
+	const hook = "test:review_after_task_commit"
+	updates := model.DB.Callback().Update()
+	require.NoError(t, updates.After("gorm:commit_or_rollback_transaction").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tasks" && !called {
+			called = true
+			during, reviewErr = model.ReviewRegistrations(ctx, now, 0, 100, false)
+		}
+	}))
+	t.Cleanup(func() { assert.NoError(t, updates.Remove(hook)) })
+	adaptor := &videoPollingAdaptor{
+		body:   `{"success":true,"data":{"task_id":"fixture-task","status":"FAILURE","progress":"100%","fail_reason":"failed"}}`,
+		result: &relaycommon.TaskInfo{TaskID: "fixture-task", Status: model.TaskStatusFailure, Progress: "100%", Reason: "failed"},
+	}
+	require.NoError(t, updateVideoSingleTask(ctx, adaptor, &model.Channel{Id: id, Key: "fixture"}, task.TaskID, map[string]*model.Task{task.TaskID: task}))
+	require.True(t, called)
+	require.NoError(t, reviewErr)
+	require.Equal(t, 1, during.Deferred)
+	require.Empty(t, during.Suspensions)
+	require.Equal(t, 95, getUserQuota(t, id))
+	after, err := model.ReviewRegistrations(ctx, now, 0, 100, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, after.Retained)
+	assert.Empty(t, after.Suspensions)
+}

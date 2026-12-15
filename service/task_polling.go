@@ -69,12 +69,16 @@ func sweepTimedOutTasks(ctx context.Context) {
 			task.FailReason = reason
 		}
 
+		// Hold across the terminal write, not only the later wallet refund.
+		releaseReview := model.HoldRegistrationReview(task.UserId)
 		won, err := task.UpdateWithStatus(oldStatus)
 		if err != nil {
+			releaseReview()
 			logger.LogError(ctx, fmt.Sprintf("sweepTimedOutTasks CAS update error for task %s: %v", task.TaskID, err))
 			continue
 		}
 		if !won {
+			releaseReview()
 			logger.LogInfo(ctx, fmt.Sprintf("sweepTimedOutTasks: task %s already transitioned, skip", task.TaskID))
 			continue
 		}
@@ -82,6 +86,7 @@ func sweepTimedOutTasks(ctx context.Context) {
 		if !isLegacy && task.Quota != 0 {
 			RefundTaskQuota(ctx, task, reason, TaskFailureUnconfirmed)
 		}
+		releaseReview()
 	}
 
 	if timedOutCount > 0 {
@@ -582,6 +587,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 
 	isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
 	if isDone && snap.Status != task.Status {
+		defer model.HoldRegistrationReview(task.UserId)()
 		won, err := task.UpdateWithStatus(snap.Status)
 		if err != nil {
 			logger.LogError(ctx, fmt.Sprintf("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))

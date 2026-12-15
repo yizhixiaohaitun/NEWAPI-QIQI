@@ -697,7 +697,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	update := tx.Model(&current).Omit("quota", "used_quota", "request_count", "created_at", "account_review_tracked", "account_qualified_at", "created_by_admin")
 	// Only an administrator working from the already-suspended record may
 	// restore it. A profile saved from a stale snapshot is not a restoration.
-	if SpendReviewEnabled() && newUser.Status == common.UserStatusEnabled && newUser.AccountQualifiedAt != reviewSuspended {
+	if RegistrationReviewEnabled() && newUser.Status == common.UserStatusEnabled && newUser.AccountQualifiedAt != reviewSuspended {
 		update = update.Where("account_qualified_at <> ? OR status <> ?", reviewSuspended, common.UserStatusDisabled)
 	}
 	if err = update.Updates(newUser).Error; err != nil {
@@ -1161,7 +1161,9 @@ func UpdateUserLastLoginAt(id int) {
 }
 
 func UpdateUserUsedQuotaAndRequestCount(id int, quota int) {
-	if common.BatchUpdateEnabled {
+	// Match immediate wallet writes for tracked users: the review must not
+	// see a debit while its used quota is still queued for a later batch.
+	if common.BatchUpdateEnabled && !(RegistrationReviewEnabled() && isAccountReviewTracked(id)) {
 		addNewRecord(BatchUpdateTypeUsedQuota, id, quota)
 		addNewRecord(BatchUpdateTypeRequestCount, id, 1)
 		return

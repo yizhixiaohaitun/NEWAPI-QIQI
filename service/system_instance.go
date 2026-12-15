@@ -121,7 +121,7 @@ func ReportCurrentSystemInstance() error {
 			},
 		},
 	}
-	if model.SpendReviewEnabled() {
+	if model.RegistrationReviewEnabled() {
 		info.RelayTraffic = relayTraffic.snapshot(common.GetTimestamp())
 	}
 	return model.UpsertSystemInstance(identity.Name, info, common.StartTime, common.GetTimestamp())

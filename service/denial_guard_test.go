@@ -19,7 +19,7 @@ func setupGuard(t *testing.T) *denialGuard {
 	t.Helper()
 	old, g := model.RegistrationPolicy, denials
 	t.Cleanup(func() { model.RegistrationPolicy, denials = old, g })
-	model.RegistrationPolicy = "spend72"
+	model.RegistrationPolicy = "total72"
 	denials = newDenialGuard()
 	denials.ingress.local = []netip.Addr{netip.MustParseAddr("8.8.4.4")}
 	return denials

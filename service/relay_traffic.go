@@ -62,7 +62,7 @@ func (w *relayWindow) snapshot(now int64) *RelayTraffic {
 // No IDs, headers, request text or IPs enter the system instance report.
 func MeasureRelayTraffic(c *gin.Context) {
 	path := c.Request.URL.Path
-	if !model.SpendReviewEnabled() || !(strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/")) {
+	if !model.RegistrationReviewEnabled() || !(strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/")) {
 		c.Next()
 		return
 	}

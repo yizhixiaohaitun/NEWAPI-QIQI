@@ -209,6 +209,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 					shouldReturnQuota = true
 				}
 			}
+			releaseReview := model.HoldRegistrationReview(task.UserId)
 			won, err := task.UpdateWithStatus(preStatus)
 			if err != nil {
 				logger.LogError(ctx, "UpdateMidjourneyTask task error: "+err.Error())
@@ -230,6 +231,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 					},
 				})
 			}
+			releaseReview()
 		}
 	}
 	if report != nil && (ctx == nil || ctx.Err() == nil) {

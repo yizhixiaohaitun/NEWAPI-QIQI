@@ -27,7 +27,7 @@ type guardIngress struct {
 // traffic other than the reverse proxy: its gateway is not a trust anchor.
 // Forwarding headers never participate in enforcement.
 func InitGuardIngress() {
-	if !model.SpendReviewEnabled() {
+	if !model.RegistrationReviewEnabled() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -122,7 +122,7 @@ func (g *denialGuard) expire(now int64) {
 	}
 }
 func ObserveRegistration(c *gin.Context, u *model.User) {
-	if !model.SpendReviewEnabled() || u.CreatedByAdmin || u.Role != common.RoleCommonUser || u.Id <= 0 {
+	if !model.RegistrationReviewEnabled() || u.CreatedByAdmin || u.Role != common.RoleCommonUser || u.Id <= 0 {
 		return
 	}
 	g := denials
@@ -135,7 +135,7 @@ func ObserveRegistration(c *gin.Context, u *model.User) {
 	}
 }
 func ObserveLogin(c *gin.Context, id int) {
-	if !model.SpendReviewEnabled() {
+	if !model.RegistrationReviewEnabled() {
 		return
 	}
 	g := denials
@@ -151,7 +151,7 @@ func ObserveLogin(c *gin.Context, id int) {
 	}
 }
 func ObserveManualKey(c *gin.Context, token *model.Token) {
-	if !model.SpendReviewEnabled() {
+	if !model.RegistrationReviewEnabled() {
 		return
 	}
 	g := denials
@@ -246,7 +246,7 @@ func FastDenial(c *gin.Context) bool { return c.GetBool(fastDenialKey) }
 type walletAtPricing struct{ user, balance int }
 
 func walletQuotaForBilling(c *gin.Context, user int) (int, error) {
-	if c != nil && model.SpendReviewEnabled() {
+	if c != nil && model.RegistrationReviewEnabled() {
 		if v, ok := c.Get("guard_wallet"); ok {
 			if w, ok := v.(walletAtPricing); ok && w.user == user {
 				return w.balance, nil
@@ -259,7 +259,7 @@ func walletQuotaForBilling(c *gin.Context, user int) (int, error) {
 // This hook only runs on the non-free branch. Read fresh eligibility AFTER
 // authentication, parsing and pricing and never cache a denial decision.
 func PreConsumePricedRelay(c *gin.Context, quota int, info *relaycommon.RelayInfo) *types.NewAPIError {
-	if !model.SpendReviewEnabled() || info == nil || c == nil || c.Request == nil || info.QuotaClamp != nil || quota < 0 || info.PriceData.FreeModel || common.NormalizeBillingPreference(info.UserSetting.BillingPreference) == "subscription_only" {
+	if !model.RegistrationReviewEnabled() || info == nil || c == nil || c.Request == nil || info.QuotaClamp != nil || quota < 0 || info.PriceData.FreeModel || common.NormalizeBillingPreference(info.UserSetting.BillingPreference) == "subscription_only" {
 		return PreConsumeBilling(c, quota, info)
 	}
 	k := denialKey{info.UserId, c.GetInt("token_id")}

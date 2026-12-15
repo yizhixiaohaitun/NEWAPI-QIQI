@@ -159,6 +159,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
 
+	defer model.HoldRegistrationReview(relayInfo.UserId)()
 	if priceData.FreeModel {
 		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
 	} else {
@@ -709,6 +710,7 @@ func RelayMidjourney(c *gin.Context) {
 		return
 	}
 
+	defer model.HoldRegistrationReview(relayInfo.UserId)()
 	upstreamCtx, cancelUpstream := service.NewUpstreamRequestContext(c.Request.Context(), relayInfo.UpstreamTimeout)
 	defer cancelUpstream()
 	c.Request = c.Request.WithContext(upstreamCtx)
@@ -817,6 +819,7 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
+	defer model.HoldRegistrationReview(relayInfo.UserId)()
 	var result *relay.TaskSubmitResult
 	var taskErr *dto.TaskError
 	defer func() {

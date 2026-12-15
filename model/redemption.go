@@ -177,7 +177,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		}
 		// Protect a committed redemption even if the later audit insert is delayed
 		// or lost. Whichever side locks the user first determines the outcome.
-		if SpendReviewEnabled() {
+		if RegistrationReviewEnabled() {
 			if err := lockPayableUser(tx, userId); err != nil {
 				return err
 			}
