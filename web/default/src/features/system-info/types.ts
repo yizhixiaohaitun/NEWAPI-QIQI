@@ -19,6 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 export type SystemInstanceStatus = 'online' | 'stale'
 
 export type SystemInstanceInfo = {
+  relay_traffic_60s?: {
+    arrivals: number
+    http_429: number
+    fast_429: number
+  }
   schema_version?: number
   node?: {
     name?: string

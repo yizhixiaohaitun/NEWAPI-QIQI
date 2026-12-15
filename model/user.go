@@ -694,7 +694,13 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	if err = tx.First(&current, user.Id).Error; err != nil {
 		return err
 	}
-	if err = tx.Model(&current).Omit("quota", "used_quota", "request_count", "created_at", "account_review_tracked", "account_qualified_at", "created_by_admin").Updates(newUser).Error; err != nil {
+	update := tx.Model(&current).Omit("quota", "used_quota", "request_count", "created_at", "account_review_tracked", "account_qualified_at", "created_by_admin")
+	// Only an administrator working from the already-suspended record may
+	// restore it. A profile saved from a stale snapshot is not a restoration.
+	if SpendReviewEnabled() && newUser.Status == common.UserStatusEnabled && newUser.AccountQualifiedAt != reviewSuspended {
+		update = update.Where("account_qualified_at <> ? OR status <> ?", reviewSuspended, common.UserStatusDisabled)
+	}
+	if err = update.Updates(newUser).Error; err != nil {
 		return err
 	}
 	return tx.First(user, user.Id).Error

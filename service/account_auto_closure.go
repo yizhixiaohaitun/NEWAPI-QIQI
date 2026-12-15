@@ -26,6 +26,10 @@ func StartAccountClosureTask() {
 		return
 	}
 	go func() {
+		after := 0
+		if model.SpendReviewEnabled() {
+			common.SysLog("registration review: spend72, verified payments protected, mode=" + mode)
+		}
 		interval := time.Minute
 		if mode == "preview" {
 			interval = time.Hour
@@ -35,7 +39,21 @@ func StartAccountClosureTask() {
 		for {
 			now := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			if mode == "preview" {
+			if model.SpendReviewEnabled() {
+				batch, err := model.ReviewRegistrations(ctx, now, after, 200, mode == "preview")
+				after = batch.NextID
+				if mode == "enforce" {
+					for _, id := range batch.Suspensions {
+						common.SysLog(fmt.Sprintf("registration review: disabled account %d after 72 hours; unpaid, net consumption <= 1 USD", id))
+					}
+				}
+				if len(batch.Suspensions)+batch.Retained+batch.Deferred > 0 {
+					common.SysLog(fmt.Sprintf("registration review %s: suspend=%d retain=%d defer=%d", mode, len(batch.Suspensions), batch.Retained, batch.Deferred))
+				}
+				if err != nil {
+					common.SysError("registration review held: " + err.Error())
+				}
+			} else if mode == "preview" {
 				count, err := model.PreviewAccountClosures(ctx, now)
 				if err != nil {
 					common.SysError("automatic account closure preview: " + err.Error())

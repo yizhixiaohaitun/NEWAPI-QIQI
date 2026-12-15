@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Last 60s: {{inbound}} in · {{rejected}} HTTP 429 · {{fast}} fast": "Last 60s: {{inbound}} in · {{rejected}} HTTP 429 · {{fast}} fast",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

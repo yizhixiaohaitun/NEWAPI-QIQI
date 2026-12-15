@@ -3,7 +3,7 @@ name: Build NEWAPI-QIQI image
 on:
   push:
     branches:
-      - release/xingai45-astra-20261212
+      - release/xingai-guard-20261215
   workflow_dispatch:
 
 permissions:
@@ -70,6 +70,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: REGISTRATION_POLICY=spend72
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

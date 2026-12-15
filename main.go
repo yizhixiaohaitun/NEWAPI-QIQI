@@ -161,6 +161,7 @@ func main() {
 		model.InitBatchUpdater()
 	}
 
+	service.InitGuardIngress()
 	service.StartAccountClosureTask()
 
 	if os.Getenv("ENABLE_PPROF") == "true" {
@@ -189,6 +190,7 @@ func main() {
 	}))
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
+	server.Use(service.MeasureRelayTraffic)
 	server.Use(middleware.RequestId())
 	server.Use(middleware.Version())
 	server.Use(middleware.I18n())

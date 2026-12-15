@@ -87,24 +87,32 @@ func (contextRequestLogCleanupHandler) Run(ctx context.Context, task *model.Syst
 			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 			return
 		}
-		count, err := model.CountContextRequestLogsBefore(ctx, payload.Cutoff)
-		if err != nil {
-			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
-			return
-		}
-		if count == 0 {
-			break
-		}
 		rows, err := model.DeleteContextRequestLogsBeforeBatch(ctx, payload.Cutoff, payload.BatchSize)
 		if err != nil {
 			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 			return
 		}
 		if rows == 0 {
-			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, fmt.Errorf("context log cleanup made no progress with %d rows remaining", count))
-			return
+			// A short batch can still leave expired rows. Only count on zero
+			// deletions to distinguish completion from a stalled batch.
+			remaining, err := model.CountContextRequestLogsBefore(ctx, payload.Cutoff)
+			if err != nil {
+				finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+				return
+			}
+			if remaining > 0 {
+				finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, fmt.Errorf("context log cleanup made no progress with %d rows remaining", remaining))
+				return
+			}
+			break
 		}
 		deleted += rows
+
+		// Give other DB work time between batches without delaying cancellation.
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, contextRequestLogCleanupResult{DeletedCount: deleted, RetentionDays: payload.RetentionDays, Cutoff: payload.Cutoff}, nil)
 }

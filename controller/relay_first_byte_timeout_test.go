@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -25,6 +26,14 @@ import (
 )
 
 func TestRelayFirstByteTimeoutHTTP(t *testing.T) {
+	// The upstream emits Chat chunks for Chat cases. Converting these to
+	// Responses would exercise a mismatched mock rather than timeout behavior.
+	global := model_setting.GetGlobalSettings()
+	oldAuto, oldPolicy := global.AutoChatToResponsesEnabled, global.ChatCompletionsToResponsesPolicy.Enabled
+	global.AutoChatToResponsesEnabled, global.ChatCompletionsToResponsesPolicy.Enabled = false, false
+	t.Cleanup(func() {
+		global.AutoChatToResponsesEnabled, global.ChatCompletionsToResponsesPolicy.Enabled = oldAuto, oldPolicy
+	})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	oldCache, oldRedis, oldBatch := common.MemoryCacheEnabled, common.RedisEnabled, common.BatchUpdateEnabled

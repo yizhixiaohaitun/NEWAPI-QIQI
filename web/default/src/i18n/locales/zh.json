@@ -2,6 +2,7 @@
   "Automatically convert compatible chat requests": "自动转换兼容的聊天请求",
   "Automatically convert compatible text-only requests for OpenAI channels. Existing custom conversion rules remain independent.": "仅自动转换 OpenAI 渠道中兼容的纯文本请求，不影响已有的自定义转换规则。",
   "translation": {
+    "Last 60s: {{inbound}} in · {{rejected}} HTTP 429 · {{fast}} fast": "近 60 秒：入站 {{inbound}} · 429 拒绝 {{rejected}} · 其中快拦 {{fast}}",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

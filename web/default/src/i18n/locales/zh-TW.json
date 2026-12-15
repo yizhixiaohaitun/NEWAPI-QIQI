@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Last 60s: {{inbound}} in · {{rejected}} HTTP 429 · {{fast}} fast": "近 60 秒：入站 {{inbound}} · 429 拒絕 {{rejected}} · 其中快速攔截 {{fast}}",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

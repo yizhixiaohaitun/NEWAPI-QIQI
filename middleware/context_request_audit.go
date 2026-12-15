@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -220,6 +221,17 @@ func auditOriginalModel(c *gin.Context) string {
 }
 
 func recordContextRequestAudit(c *gin.Context, start time.Time, writer *contextRequestAuditResponseWriter, modelName string, decision model.ContextLogDecision) {
+	// Preserve per-request evidence, not a second copy of an abusive payload.
+	if writer.Status() == http.StatusTooManyRequests && service.FastDenial(c) {
+		contextAuditStore.enqueue(&model.ContextRequestLog{
+			UserId: c.GetInt("id"), TokenId: c.GetInt("token_id"), CreatedAt: start.Unix(), RequestId: auditRequestId(c),
+			Method: c.Request.Method, Path: c.Request.URL.Path, ModelName: modelName, Username: c.GetString("username"),
+			Group: common.GetContextKeyString(c, constant.ContextKeyUsingGroup), StatusCode: writer.Status(), LatencyMs: time.Since(start).Milliseconds(),
+			RequestBodyTruncated: true, ResponseBodyTruncated: true, Error: "local_empty_wallet_guard", NodeName: common.NodeName,
+			RequestHeaders: "{}", ResponseHeaders: "{}", RuleId: decision.RuleId, RuleName: decision.RuleName, DecisionSource: decision.Source,
+		})
+		return
+	}
 	requestBody, requestSize, requestTruncated, requestBodyErr := readAuditRequestBody(c)
 	requestBody = redactAuditJSON(requestBody, c.Request.Header.Get("Content-Type"), requestTruncated)
 	requestBodyText, requestBodyEncoding := encodeAuditBody(requestBody, c.Request.Header.Get("Content-Type"))

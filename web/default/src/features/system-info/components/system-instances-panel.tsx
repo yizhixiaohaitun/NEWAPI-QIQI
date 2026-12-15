@@ -277,6 +277,7 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
               instance.info?.node?.should_configure_manually === true
             const resources = instance.info?.resources
             const storage = resources?.storage
+            const traffic = instance.info?.relay_traffic_60s
             const isDeletingThisInstance =
               props.isDeletingInstance &&
               props.deletingNodeName === instance.node_name
@@ -345,6 +346,18 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                       <div className='text-muted-foreground truncate font-mono text-[11px]'>
                         {instance.info?.host?.hostname || '-'}
                       </div>
+                      {traffic && (
+                        <div className='text-muted-foreground mt-1 text-xs whitespace-normal tabular-nums'>
+                          {t(
+                            'Last 60s: {{inbound}} in · {{rejected}} HTTP 429 · {{fast}} fast',
+                            {
+                              inbound: traffic.arrivals,
+                              rejected: traffic.http_429,
+                              fast: traffic.fast_429,
+                            }
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </TableCell>

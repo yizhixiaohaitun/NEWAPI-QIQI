@@ -21,6 +21,7 @@ const systemInstanceReportInterval = 30 * time.Second
 var systemInstanceReporterOnce sync.Once
 
 type SystemInstanceInfo struct {
+	RelayTraffic  *RelayTraffic             `json:"relay_traffic_60s,omitempty"`
 	SchemaVersion int                       `json:"schema_version"`
 	Node          common.NodeIdentity       `json:"node"`
 	Role          SystemInstanceRoleInfo    `json:"role"`
@@ -119,6 +120,9 @@ func ReportCurrentSystemInstance() error {
 				UsedPercent: diskInfo.UsedPercent,
 			},
 		},
+	}
+	if model.SpendReviewEnabled() {
+		info.RelayTraffic = relayTraffic.snapshot(common.GetTimestamp())
 	}
 	return model.UpsertSystemInstance(identity.Name, info, common.StartTime, common.GetTimestamp())
 }

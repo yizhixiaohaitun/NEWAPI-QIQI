@@ -175,6 +175,16 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if result.RowsAffected == 0 {
 			return errors.New("该兑换码已被使用")
 		}
+		// Protect a committed redemption even if the later audit insert is delayed
+		// or lost. Whichever side locks the user first determines the outcome.
+		if SpendReviewEnabled() {
+			if err := lockPayableUser(tx, userId); err != nil {
+				return err
+			}
+			if err := tx.Model(&User{}).Where("id = ? AND account_qualified_at = ?", userId, reviewPending).Update("account_qualified_at", tx.NowFunc().Unix()).Error; err != nil {
+				return err
+			}
+		}
 		return creditUserBalance(tx, userId, gorm.Expr("quota + ?", redemption.Quota), nil)
 	})
 	if err != nil {
