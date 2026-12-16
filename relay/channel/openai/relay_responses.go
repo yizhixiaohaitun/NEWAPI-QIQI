@@ -383,6 +383,18 @@ func responsesStreamDataCommitsOutput(event *dto.ResponsesStreamResponse, data s
 	switch strings.ToLower(strings.TrimSpace(event.Type)) {
 	case "response.created", "response.queued", "response.in_progress", "keepalive", "ping":
 		return false
+	case "response.audio.done":
+		// Some providers send this empty marker while queued, even for text.
+		// Actual audio deltas already commit. Never buffer additional payload.
+		if raw["type"] == nil {
+			return true
+		}
+		seq, present := raw["sequence_number"]
+		if !present {
+			return len(raw) != 1
+		}
+		var number *uint64
+		return len(raw) != 2 || common.Unmarshal(seq, &number) != nil || number == nil
 	case "response.output_item.added", "response.output_item.done":
 		return responsesRawItemHasOutput(raw["item"], event.Type == "response.output_item.done")
 	case "response.content_part.added", "response.content_part.done",

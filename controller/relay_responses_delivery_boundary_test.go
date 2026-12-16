@@ -249,6 +249,41 @@ func runResponsesBoundaryRelay(t *testing.T, f responsesBoundaryFixture) respons
 	return responsesBoundaryResult{status: rec.Code, headers: rec.Result().Header, body: rec.Body.String(), calls: actualCalls, db: db, writer: shortWriter}
 }
 
+func TestRelayHTTPResponsesQueuedAudioDone(t *testing.T) {
+	// Reproduce the observed order, not the original request or response data.
+	// The fixture sends response.created before these frames.
+	const marker = `data: {"type":"response.audio.done","sequence_number":2}` + "\n\n"
+	const prelude = `data: {"type":"response.queued","sequence_number":1,"response":{"status":"queued","output":[]}}` + "\n\n" + marker +
+		`data: {"type":"response.created","sequence_number":3,"response":{"status":"in_progress","output":[]}}` + "\n\n" +
+		`data: {"type":"response.in_progress","sequence_number":4,"response":{"status":"in_progress","output":[]}}` + "\n\n"
+	const failure = `data: {"type":"response.failed","sequence_number":7,"response":{"status":"failed","output":[],"error":{"code":"server_error","message":"Our servers are currently overloaded. Please try again later."}}}` + "\n\n"
+
+	t.Run("overload_before_output_retries_and_settles_only_B", func(t *testing.T) {
+		r := runResponsesBoundaryRelay(t, responsesBoundaryFixture{a: prelude + failure, holdA: true, streamRetries: 1, paid: true})
+		require.Equal(t, []string{"A", "B"}, r.calls)
+		assert.Equal(t, http.StatusOK, r.status)
+		assert.NotContains(t, r.body, "attempt-A")
+		assert.NotContains(t, r.body, "response.audio.done")
+		assert.NotContains(t, r.body, "overloaded")
+		assert.Contains(t, r.body, "attempt-B")
+		assert.Equal(t, 1, strings.Count(r.body, "delivered text"))
+		assertResponsesBoundaryBilling(t, r, responsesBoundaryB, true)
+	})
+	t.Run("successful_stream_preserves_marker_in_order", func(t *testing.T) {
+		r := runResponsesBoundaryRelay(t, responsesBoundaryFixture{a: prelude + responsesBoundaryDelta + responsesBoundaryFinish, streamRetries: 1})
+		assert.Equal(t, []string{"A"}, r.calls)
+		require.Equal(t, 1, strings.Count(r.body, marker))
+		assert.Greater(t, strings.Index(r.body, "delivered text"), strings.Index(r.body, marker))
+	})
+	t.Run("real_audio_still_prevents_replay", func(t *testing.T) {
+		audio := `data: {"type":"response.audio.delta","delta":"AQID"}` + "\n\n"
+		r := runResponsesBoundaryRelay(t, responsesBoundaryFixture{a: audio + marker + failure, streamRetries: 1})
+		assert.Equal(t, []string{"A"}, r.calls)
+		assert.Equal(t, 1, strings.Count(r.body, "AQID"))
+		assert.Equal(t, 1, strings.Count(r.body, "overloaded"))
+	})
+}
+
 func TestRelayHTTPResponsesTerminalHeaderFallback(t *testing.T) {
 	t.Run("code_only_rate_limit_retries_without_leaking_prelude", func(t *testing.T) {
 		r := runResponsesBoundaryRelay(t, responsesBoundaryFixture{a: "event: error\n: upstream comment\ndata: {\"code\":429}\n\n", holdA: true, streamRetries: 1})
@@ -428,7 +463,7 @@ func TestRelayHTTPResponsesPaidDeliveryBoundary(t *testing.T) {
 			}
 			assert.True(t, strings.HasPrefix(r.writer.firstPrefix, firstEvent), "first write: %q", r.writer.firstPrefix)
 			assert.Equal(t, r.writer.firstPrefix[:accepted], r.body)
-			assertResponsesBoundaryBilling(t, r, true, false)
+			assertResponsesBoundaryBilling(t, r, 0, false)
 		})
 	}
 	t.Run("normal_completion_settles_once", func(t *testing.T) {
@@ -436,7 +471,7 @@ func TestRelayHTTPResponsesPaidDeliveryBoundary(t *testing.T) {
 		assert.Equal(t, []string{"A"}, r.calls)
 		assert.Contains(t, r.body, "delivered text")
 		assert.Contains(t, r.body, "response.completed")
-		assertResponsesBoundaryBilling(t, r, false, true)
+		assertResponsesBoundaryBilling(t, r, responsesBoundaryA, true)
 	})
 	t.Run("delivered_upstream_terminal_settles_partial_usage", func(t *testing.T) {
 		err := "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"upstream ended after delivery\"}}}\n\n"
@@ -445,12 +480,14 @@ func TestRelayHTTPResponsesPaidDeliveryBoundary(t *testing.T) {
 		assert.Contains(t, r.body, "delivered text")
 		assert.Equal(t, 1, strings.Count(r.body, "event: response.failed\n"))
 		assert.NotContains(t, r.body, "response.completed")
-		assertResponsesBoundaryBilling(t, r, false, false)
+		assertResponsesBoundaryBilling(t, r, responsesBoundaryA, false)
 	})
 }
 
-func assertResponsesBoundaryBilling(t *testing.T, r responsesBoundaryResult, refunded, complete bool) {
+// A zero chargedChannel means delivery failed and the precharge must be refunded.
+func assertResponsesBoundaryBilling(t *testing.T, r responsesBoundaryResult, chargedChannel int, complete bool) {
 	t.Helper()
+	refunded := chargedChannel == 0
 	wantBalance, wantUsed, wantRequests := responsesBoundaryBalance-responsesBoundaryFee, responsesBoundaryFee, 1
 	deltas := []int{-responsesBoundaryFee}
 	if refunded {
@@ -469,23 +506,27 @@ func assertResponsesBoundaryBilling(t *testing.T, r responsesBoundaryResult, ref
 	}
 	var user model.User
 	var token model.Token
-	var a, b model.Channel
 	require.NoError(t, r.db.First(&user, responsesBoundaryUser).Error)
 	require.NoError(t, r.db.First(&token, responsesBoundaryToken).Error)
-	require.NoError(t, r.db.First(&a, responsesBoundaryA).Error)
-	require.NoError(t, r.db.First(&b, responsesBoundaryB).Error)
 	assert.Equal(t, wantBalance, user.Quota)
 	assert.Equal(t, wantUsed, user.UsedQuota)
 	assert.Equal(t, wantRequests, user.RequestCount)
 	assert.Equal(t, wantBalance, token.RemainQuota)
 	assert.Equal(t, wantUsed, token.UsedQuota)
-	assert.EqualValues(t, wantUsed, a.UsedQuota)
-	assert.Zero(t, b.UsedQuota)
+	for _, id := range []int{responsesBoundaryA, responsesBoundaryB} {
+		var channel model.Channel
+		require.NoError(t, r.db.First(&channel, id).Error)
+		if id == chargedChannel {
+			assert.EqualValues(t, wantUsed, channel.UsedQuota)
+		} else {
+			assert.Zero(t, channel.UsedQuota)
+		}
+	}
 	var logs []model.Log
 	require.NoError(t, r.db.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
 	require.Len(t, logs, wantRequests, "a zero-cost settlement must not masquerade as a refund")
 	if !refunded {
-		assert.Equal(t, responsesBoundaryA, logs[0].ChannelId)
+		assert.Equal(t, chargedChannel, logs[0].ChannelId)
 		assert.Equal(t, responsesBoundaryFee, logs[0].Quota)
 		assert.Positive(t, logs[0].CompletionTokens)
 		if complete {
