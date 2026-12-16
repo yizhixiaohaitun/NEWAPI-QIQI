@@ -44,7 +44,7 @@ jobs:
           set -o pipefail
           report="$(mktemp)"
           go test ./model ./service -count=1 -json -run '^TestXingaiVerified' | tee "$report"
-          for name in Boundary Protections Registration BillingReceipts WalletPosting SafePosting FailClosed; do
+          for name in Boundary Protections Registration BillingReceipts WalletPosting SafePosting AsyncDispatch FailClosed; do
             grep -E '"Action":"pass".*"Test":"TestXingaiVerified'"$name"'"' "$report"
           done
 

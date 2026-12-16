@@ -106,3 +106,40 @@ func verifiedHistory(tx *gorm.DB, u *User, now int64) (int64, error) {
 	}
 	return 0, nil
 }
+
+// A remote task can be accepted before its row or eventual wallet debit exists.
+// Enter a durable hold before dispatch; we have no final task refund receipt.
+// This is not a second debit or a change to the upstream payment contract.
+func HoldVerifiedDispatch(id int) error {
+	if !VerifiedRegistrationReview() {
+		return nil
+	}
+	_, err := BeginVerifiedBilling(id)
+	return err
+}
+
+var ErrWalletReservation = errors.New("wallet no longer eligible for the requested reservation")
+
+// Reserve only at admission. A committed task's settlement/refund still goes through
+// the original adjustment functions, even after a manual status change.
+func ReserveWalletForBilling(id, amount int) error {
+	if !VerifiedRegistrationReview() {
+		return DecreaseUserQuota(id, amount, false)
+	}
+	if amount <= 0 {
+		return ErrWalletReservation
+	}
+	result := DB.Model(&User{}).Where("id=? AND status=? AND quota >= ?", id, common.UserStatusEnabled, amount).UpdateColumn("quota", gorm.Expr("quota - ?", amount))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrWalletReservation
+	}
+	if common.RedisEnabled {
+		if err := cacheDecrUserQuota(id, int64(amount)); err != nil {
+			common.SysError("wallet reservation committed; cache refresh pending")
+		}
+	}
+	return nil
+}

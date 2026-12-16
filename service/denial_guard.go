@@ -246,6 +246,9 @@ func FastDenial(c *gin.Context) bool { return c.GetBool(fastDenialKey) }
 type walletAtPricing struct{ user, balance int }
 
 func walletQuotaForBilling(c *gin.Context, user int) (int, error) {
+	if model.VerifiedRegistrationReview() {
+		return model.GetUserQuota(user, true)
+	}
 	if c != nil && model.RegistrationReviewEnabled() {
 		if v, ok := c.Get("guard_wallet"); ok {
 			if w, ok := v.(walletAtPricing); ok && w.user == user {

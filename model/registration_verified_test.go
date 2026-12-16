@@ -223,3 +223,26 @@ func TestXingaiVerifiedSafePosting(t *testing.T) {
 	require.Equal(t, 49999, u.Quota)
 	require.Equal(t, common.UserStatusDisabled, u.Status)
 }
+
+func TestXingaiVerifiedAsyncDispatch(t *testing.T) {
+	now := verifiedFixture(t)
+	for id := 71; id <= 73; id++ {
+		proofUser(t, id, now, 49999)
+	}
+	require.NoError(t, HoldVerifiedDispatch(71))
+	require.NoError(t, DB.Create(&SubscriptionOrder{UserId: 73, TradeNo: "first", Status: common.TopUpStatusPending, PaymentProvider: PaymentProviderStripe}).Error)
+	require.NoError(t, DB.Create(&SubscriptionOrder{UserId: 73, TradeNo: "second", Status: common.TopUpStatusPending, PaymentProvider: PaymentProviderStripe}).Error)
+	require.Equal(t, []int{72}, verifiedBatch(t, now, false).Suspensions)
+	require.Error(t, HoldVerifiedDispatch(72))
+	require.ErrorIs(t, ReserveWalletForBilling(72, 1), ErrWalletReservation)
+	require.NoError(t, ReserveWalletForBilling(71, 49999))
+	require.ErrorIs(t, ReserveWalletForBilling(71, 1), ErrWalletReservation)
+	q, e := GetUserQuota(71, false)
+	require.NoError(t, e)
+	require.Zero(t, q)
+	q, e = GetUserQuota(72, false)
+	require.NoError(t, e)
+	require.Equal(t, 49999, q)
+	require.NoError(t, DB.Model(&SubscriptionOrder{}).Where("trade_no=?", "first").Update("status", common.TopUpStatusSuccess).Error)
+	require.Empty(t, verifiedBatch(t, now.Add(100*time.Hour), false).Suspensions)
+}

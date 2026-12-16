@@ -316,6 +316,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 
 	// 9. 发送请求
+	if info.Billing == nil {
+		if err := model.HoldVerifiedDispatch(info.UserId); err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "account_unavailable", http.StatusForbidden)
+		}
+	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)

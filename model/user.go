@@ -1008,6 +1008,15 @@ func ValidateAccessToken(token string) (*User, error) {
 
 // GetUserQuota gets quota from Redis first, falls back to DB if needed
 func GetUserQuota(id int, fromDB bool) (quota int, err error) {
+	// A complete but stale user hash can be repopulated concurrently with a credit.
+	// Never use it as a wallet admission decision or write a read snapshot over a newer credit.
+	if VerifiedRegistrationReview() {
+		var current User
+		if err := DB.Select("quota").Take(&current, id).Error; err != nil {
+			return 0, err
+		}
+		return current.Quota, nil
+	}
 	defer func() {
 		// Update Redis cache asynchronously on successful DB read
 		if shouldUpdateRedis(fromDB, err) {
