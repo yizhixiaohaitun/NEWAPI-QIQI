@@ -447,6 +447,9 @@ func TokenAuth() func(c *gin.Context) {
 		}
 
 		userCache, err := model.GetUserCache(token.UserId)
+		if err == nil && model.VerifiedRegistrationReview() && userCache.Status != status {
+			userCache, err = model.RefreshUserCacheFromDB(c.Request.Context(), token.UserId)
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return

@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 )
+
+var verifiedReviewAt, verifiedReviewSince atomic.Int64
 
 func StartAccountClosureTask() {
 	if !common.IsMasterNode || model.DB == nil {
@@ -27,7 +30,10 @@ func StartAccountClosureTask() {
 	}
 	go func() {
 		after := 0
-		if model.RegistrationReviewEnabled() {
+		first := true
+		if model.VerifiedRegistrationReview() {
+			common.SysLog("registration review: xingai-verified010, age >= 72h, total < 0.10 USD, positive evidence only, mode=" + mode)
+		} else if model.RegistrationReviewEnabled() {
 			common.SysLog("registration review: total72, verified payments protected, mode=" + mode)
 		}
 		interval := time.Minute
@@ -42,17 +48,25 @@ func StartAccountClosureTask() {
 			if model.RegistrationReviewEnabled() {
 				batch, err := model.ReviewRegistrations(ctx, now, after, 200, mode == "preview")
 				after = batch.NextID
-				if mode == "enforce" {
+				if err == nil && mode == "enforce" && batch.VerifiedSince > 0 {
+					verifiedReviewSince.Store(batch.VerifiedSince)
+					verifiedReviewAt.Store(now.Unix())
+				}
+				if mode == "enforce" && !model.VerifiedRegistrationReview() {
 					for _, id := range batch.Suspensions {
 						common.SysLog(fmt.Sprintf("registration review: disabled account %d after 72 hours; unpaid, total quota (used + remaining) <= 1 USD", id))
 					}
 				}
-				if len(batch.Suspensions)+batch.Retained+batch.Deferred > 0 {
+				if (err == nil && first && model.VerifiedRegistrationReview()) || len(batch.Suspensions)+batch.Retained+batch.Deferred > 0 {
+					first = false
 					common.SysLog(fmt.Sprintf("registration review %s: suspend=%d retain=%d defer=%d", mode, len(batch.Suspensions), batch.Retained, batch.Deferred))
 				}
 				if err != nil {
 					common.SysError("registration review held: " + err.Error())
 				}
+			} else if model.RegistrationPolicy != "legacy" {
+				cancel()
+				return
 			} else if mode == "preview" {
 				count, err := model.PreviewAccountClosures(ctx, now)
 				if err != nil {

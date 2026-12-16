@@ -3,8 +3,7 @@ name: Build NEWAPI-QIQI image
 on:
   push:
     branches:
-      - release/xingai-audio-done-20261216
-  workflow_dispatch:
+      - release/xingai-verified-010-20261216
 
 permissions:
   contents: read
@@ -16,6 +15,7 @@ env:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/release/xingai-verified-010-20261216'
     name: Build and push image
     runs-on: ubuntu-latest
 
@@ -37,6 +37,16 @@ jobs:
           go test ./relay -count=1 -json -run '^TestClaudeSignature(ReleaseGate|NativeToolRoundTrip)$' | tee "$report"
           grep -E '"Action":"pass".*"Test":"TestClaudeSignatureReleaseGate"' "$report"
           grep -E '"Action":"pass".*"Test":"TestClaudeSignatureNativeToolRoundTrip"' "$report"
+
+      - name: Verify evidence-only registration review
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$(mktemp)"
+          go test ./model ./service -count=1 -json -run '^TestXingaiVerified' | tee "$report"
+          for name in Boundary Protections Registration BillingReceipts WalletPosting SafePosting FailClosed; do
+            grep -E '"Action":"pass".*"Test":"TestXingaiVerified'"$name"'"' "$report"
+          done
 
       - name: Resolve image version
         id: version
@@ -70,7 +80,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          build-args: REGISTRATION_POLICY=total72
+          build-args: REGISTRATION_POLICY=xingai-verified010
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

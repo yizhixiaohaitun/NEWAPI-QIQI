@@ -13,15 +13,23 @@ const accountReviewWindow = 72 * time.Hour
 
 // Enroll only registrations whose balance history can be observed from the start.
 func (user *User) enrollAccountReview(tx *gorm.DB) {
-	user.AccountReviewTracked = !user.CreatedByAdmin
+	user.AccountReviewTracked = !user.CreatedByAdmin && RegistrationPolicy != "off"
 	user.AccountQualifiedAt = 0
-	if user.CreatedAt == 0 {
+	newRegistration := user.CreatedAt == 0
+	if newRegistration {
 		user.CreatedAt = tx.NowFunc().Unix()
 	}
 	if RegistrationReviewEnabled() {
 		user.AccountReviewTracked = !user.CreatedByAdmin && (user.Role == common.RoleCommonUser || user.Role == 0)
 		if user.AccountReviewTracked {
 			user.AccountQualifiedAt = reviewPending
+			if VerifiedRegistrationReview() {
+				// Never infer provenance from an existing row, an imported date or a missing log.
+				user.AccountQualifiedAt = 0
+				if user.Id == 0 && newRegistration && user.CreatedAt > 0 && user.UsedQuota == 0 && user.RequestCount == 0 {
+					user.AccountQualifiedAt = verifiedReady
+				}
+			}
 		}
 		return
 	}
@@ -53,7 +61,7 @@ func updateUserBalance(tx *gorm.DB, userID int, balance any, other map[string]an
 		}
 
 		now := inner.NowFunc().Unix()
-		if user.AccountReviewTracked && user.AccountQualifiedAt == 0 &&
+		if !VerifiedRegistrationReview() && user.AccountReviewTracked && user.AccountQualifiedAt == 0 &&
 			user.CreatedAt > now-int64(accountReviewWindow/time.Second) && user.CreatedAt <= now {
 			var current User
 			if err := inner.Select("quota").First(&current, "id = ?", userID).Error; err != nil {
@@ -109,13 +117,16 @@ func accountClosureCandidates(tx *gorm.DB, now time.Time) *gorm.DB {
 }
 
 func PreviewAccountClosures(ctx context.Context, now time.Time) (int64, error) {
+	if RegistrationPolicy != "legacy" {
+		return 0, nil
+	}
 	var count int64
 	err := accountClosureCandidates(DB.WithContext(ctx), now).Count(&count).Error
 	return count, err
 }
 
 func CloseExpiredAccounts(ctx context.Context, now time.Time, limit int) ([]int, error) {
-	if RegistrationReviewEnabled() || limit <= 0 {
+	if RegistrationPolicy != "legacy" || limit <= 0 {
 		return nil, nil
 	}
 	var ids, closed []int

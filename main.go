@@ -61,6 +61,10 @@ func main() {
 		return
 	}
 
+	if !model.VerifiedRegistrationReview() || !model.VerifiedSiteBound() {
+		model.RegistrationPolicy = "off"
+		common.SysError("registration review disabled: no matching main-site release and database")
+	}
 	common.SysLog("New API " + common.Version + " started")
 	if os.Getenv("GIN_MODE") != "debug" {
 		gin.SetMode(gin.ReleaseMode)
@@ -162,7 +166,10 @@ func main() {
 	}
 
 	service.InitGuardIngress()
-	service.StartAccountClosureTask()
+	// A missing or incompatible build flag must not fall back to legacy deletion.
+	if model.VerifiedRegistrationReview() {
+		service.StartAccountClosureTask()
+	}
 
 	if os.Getenv("ENABLE_PPROF") == "true" {
 		gopool.Go(func() {

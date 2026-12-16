@@ -697,13 +697,37 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	update := tx.Model(&current).Omit("quota", "used_quota", "request_count", "created_at", "account_review_tracked", "account_qualified_at", "created_by_admin")
 	// Only an administrator working from the already-suspended record may
 	// restore it. A profile saved from a stale snapshot is not a restoration.
-	if RegistrationReviewEnabled() && newUser.Status == common.UserStatusEnabled && newUser.AccountQualifiedAt != reviewSuspended {
+	if VerifiedRegistrationReview() && newUser.Status == common.UserStatusEnabled {
+		update = update.Where("status = ?", common.UserStatusEnabled)
+	} else if RegistrationReviewEnabled() && newUser.Status == common.UserStatusEnabled && newUser.AccountQualifiedAt != reviewSuspended {
 		update = update.Where("account_qualified_at <> ? OR status <> ?", reviewSuspended, common.UserStatusDisabled)
 	}
 	if err = update.Updates(newUser).Error; err != nil {
 		return err
 	}
 	return tx.First(user, user.Id).Error
+}
+
+// EnableStatusOnly records an explicit admin restore atomically, without writing a stale profile.
+func (user *User) EnableStatusOnly() error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var current User
+		if err := lockForUpdate(tx).Select("id", "role").
+			Where("role = ?", user.Role).Take(&current, user.Id).Error; err != nil {
+			return err
+		}
+		return tx.Model(&current).Updates(map[string]any{"status": common.UserStatusEnabled, "account_qualified_at": reviewRestored}).Error
+	})
+	if err != nil {
+		return err
+	}
+	user.Status = common.UserStatusEnabled
+	// The restore already committed. A cache fault is not a failed restore;
+	// TokenAuth checks the database and repairs conflicts on a later read.
+	if err := invalidateUserCache(user.Id); err != nil {
+		common.SysLog(fmt.Sprintf("account restored; cache invalidation pending for user %d: %v", user.Id, err))
+	}
+	return nil
 }
 
 func (user *User) Edit(updatePassword bool) error {
@@ -1160,33 +1184,30 @@ func UpdateUserLastLoginAt(id int) {
 	}
 }
 
-func UpdateUserUsedQuotaAndRequestCount(id int, quota int) {
+func UpdateUserUsedQuotaAndRequestCount(id int, quota int) bool {
 	// Match immediate wallet writes for tracked users: the review must not
 	// see a debit while its used quota is still queued for a later batch.
 	if common.BatchUpdateEnabled && !(RegistrationReviewEnabled() && isAccountReviewTracked(id)) {
 		addNewRecord(BatchUpdateTypeUsedQuota, id, quota)
 		addNewRecord(BatchUpdateTypeRequestCount, id, 1)
-		return
+		return false
 	}
-	updateUserUsedQuotaAndRequestCount(id, quota, 1)
+	return updateUserUsedQuotaAndRequestCount(id, quota, 1)
 }
 
-func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
-	err := DB.Model(&User{}).Where("id = ?", id).Updates(
+func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) bool {
+	result := DB.Model(&User{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
 			"used_quota":    gorm.Expr("used_quota + ?", quota),
 			"request_count": gorm.Expr("request_count + ?", count),
 		},
-	).Error
-	if err != nil {
+	)
+	if err := result.Error; err != nil {
 		common.SysLog("failed to update user used quota and request count: " + err.Error())
-		return
+		return false
 	}
 
-	//// 更新缓存
-	//if err := invalidateUserCache(id); err != nil {
-	//	common.SysError("failed to invalidate user cache: " + err.Error())
-	//}
+	return result.RowsAffected == 1
 }
 
 func updateUserQuotaUsedQuotaAndRequestCount(id int, quota int, usedQuota int, requestCount int) {

@@ -23,6 +23,8 @@ import (
 // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
+	// Only the owner of a successfully completed wallet operation can release its hold.
+	reviewReceipt    func()
 	relayInfo        *relaycommon.RelayInfo
 	funding          FundingSource
 	preConsumedQuota int  // 实际预扣额度（信任用户可能为 0）
@@ -62,6 +64,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
+			s.reviewReceipt = nil
 			return err
 		}
 		s.fundingSettled = true
@@ -75,6 +78,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
 		}
 		if tokenErr != nil {
+			s.reviewReceipt = nil
 			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
 			common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
 				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
@@ -96,6 +100,8 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		return
 	}
 	s.refunded = true
+	receipt := s.reviewReceipt
+	s.reviewReceipt = nil
 	s.mu.Unlock()
 
 	logger.LogInfo(c, fmt.Sprintf("用户 %d 请求失败, 返还预扣费（token_quota=%s, funding=%s）",
@@ -119,6 +125,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		defer releaseReview()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
+			receipt = nil
 			common.SysLog("error refunding billing source: " + err.Error())
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
@@ -129,10 +136,30 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
 			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
+				receipt = nil
 				common.SysLog("error refunding token quota: " + err.Error())
 			}
 		}
+		if receipt != nil {
+			receipt()
+		}
 	})
+}
+
+// Called only after the usage write, wallet/token settlement and any zero-reply refund.
+func receiptAfterPosting(info *relaycommon.RelayInfo, posted bool) {
+	s, ok := info.Billing.(*BillingSession)
+	if !ok || s == nil || !model.VerifiedRegistrationReview() {
+		return
+	}
+	s.mu.Lock()
+	receipt := s.reviewReceipt
+	s.reviewReceipt = nil
+	ready := posted && s.settled && !s.refunded
+	s.mu.Unlock()
+	if ready && receipt != nil {
+		receipt()
+	}
 }
 
 // NeedsRefund 返回是否存在需要退还的预扣状态。
@@ -176,9 +203,11 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	}
 
 	if err := s.reserveFunding(delta); err != nil {
+		s.reviewReceipt = nil
 		return err
 	}
 	if err := s.reserveToken(delta); err != nil {
+		s.reviewReceipt = nil
 		s.rollbackFundingReserve(delta)
 		return err
 	}
@@ -377,11 +406,16 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				types.ErrorCodeInsufficientUserQuota,
 			)
 		}
+		receipt, err := model.BeginVerifiedBilling(relayInfo.UserId)
+		if err != nil {
+			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+		}
 		relayInfo.UserQuota = userQuota
 
 		session := &BillingSession{
-			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId},
+			relayInfo:     relayInfo,
+			funding:       &WalletFunding{userId: relayInfo.UserId},
+			reviewReceipt: receipt,
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr

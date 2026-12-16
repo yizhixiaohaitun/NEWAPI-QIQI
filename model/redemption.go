@@ -181,7 +181,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 			if err := lockPayableUser(tx, userId); err != nil {
 				return err
 			}
-			if err := tx.Model(&User{}).Where("id = ? AND account_qualified_at = ?", userId, reviewPending).Update("account_qualified_at", tx.NowFunc().Unix()).Error; err != nil {
+			if err := protectRegistrationTx(tx, userId); err != nil {
 				return err
 			}
 		}

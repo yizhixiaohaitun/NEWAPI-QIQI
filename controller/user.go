@@ -1204,6 +1204,11 @@ func ManageUser(c *gin.Context) {
 				return
 			}
 		}
+	} else if req.Action == "enable" && model.VerifiedRegistrationReview() {
+		if err := user.EnableStatusOnly(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	} else {
 		if err := user.Update(false); err != nil {
 			common.ApiError(c, err)

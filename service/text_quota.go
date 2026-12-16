@@ -436,15 +436,17 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Image Generation Call 花费 %s", decimal.NewFromFloat(summary.ImageGenerationCallPrice).Mul(decimal.NewFromFloat(summary.GroupRatio)).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).String()))
 	}
 
+	posted := summary.Quota == 0
 	if !hasBillableTextUsage(summary) && (deductionAudit.AppliedTokens <= 0 || originUsage == nil || !hasReportedBillableUsage(normalizedUsage)) {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
+		posted = model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
 	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
+		posted = false
 		logger.LogError(ctx, "error settling billing: "+err.Error())
 	}
 
@@ -563,7 +565,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		Other:            other,
 	}
 	// qiqi: 0回复自动回退额度（落日志前执行，命中时把本条日志 quota 置 0 并注明原始金额）
-	MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	refunded := MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	if model.VerifiedRegistrationReview() {
+		receiptAfterPosting(relayInfo, posted && (refunded || (ctx != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyZeroReplyAutoRefunded))))
+	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, consumeLogParams)
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))

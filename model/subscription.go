@@ -559,6 +559,11 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if err := tx.Create(sub).Error; err != nil {
 		return nil, err
 	}
+	if VerifiedRegistrationReview() {
+		if err := protectRegistrationTx(tx, userId); err != nil {
+			return nil, err
+		}
+	}
 	return sub, nil
 }
 

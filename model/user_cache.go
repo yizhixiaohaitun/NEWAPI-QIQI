@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -139,6 +140,20 @@ func GetUserCache(userId int) (userCache *UserBase, err error) {
 	return userCache, nil
 }
 
+// RefreshUserCacheFromDB bypasses a conflicting user cache for authorization.
+// Invalidate rather than copying a stale wallet snapshot back to Redis; the
+// normal cache miss refills it. Failure to repair does not override DB status.
+func RefreshUserCacheFromDB(ctx context.Context, userID int) (*UserBase, error) {
+	var user User
+	if err := DB.WithContext(ctx).Select("id", "group", "email", "quota", "status", "username", "setting").Take(&user, userID).Error; err != nil {
+		return nil, err
+	}
+	if err := invalidateUserCache(userID); err != nil {
+		common.SysLog(fmt.Sprintf("could not clear conflicting cache for user %d: %v", userID, err))
+	}
+	return user.ToBaseUser(), nil
+}
+
 func cacheGetUserBase(userId int) (*UserBase, error) {
 	if !common.RedisEnabled {
 		return nil, fmt.Errorf("redis is not enabled")
@@ -149,6 +164,9 @@ func cacheGetUserBase(userId int) (*UserBase, error) {
 	if err != nil {
 		return nil, err
 	}
+	if VerifiedRegistrationReview() && (userCache.Id != userId || userCache.Status == 0 || userCache.Username == "") {
+		return nil, fmt.Errorf("incomplete user cache")
+	}
 	return &userCache, nil
 }
 
@@ -156,6 +174,10 @@ func cacheGetUserBase(userId int) (*UserBase, error) {
 func cacheIncrUserQuota(userId int, delta int64) error {
 	if !common.RedisEnabled {
 		return nil
+	}
+	if VerifiedRegistrationReview() {
+		// Never recreate an evicted user hash containing just the latest wallet delta.
+		return common.RDB.Eval(context.Background(), `if redis.call('TTL',KEYS[1])>0 and redis.call('HEXISTS',KEYS[1],'Id')==1 and redis.call('HEXISTS',KEYS[1],'Status')==1 and redis.call('HEXISTS',KEYS[1],'Quota')==1 then return redis.call('HINCRBY',KEYS[1],'Quota',ARGV[1]) end return 0`, []string{getUserCacheKey(userId)}, delta).Err()
 	}
 	return common.RedisHIncrBy(getUserCacheKey(userId), "Quota", delta)
 }

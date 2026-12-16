@@ -74,8 +74,13 @@ func createInvitationSettlementWithTx(tx *gorm.DB, inviterId int, inviteeId int,
 		return err
 	}
 
+	// Serialize the reward promise without refusing an unrelated signup when the inviter is disabled.
+	lookup := tx
+	if VerifiedRegistrationReview() {
+		lookup = lockForUpdate(tx)
+	}
 	var inviter User
-	if err := tx.Select("id").First(&inviter, "id = ?", inviterId).Error; err != nil {
+	if err := lookup.Select("id").First(&inviter, "id = ?", inviterId).Error; err != nil {
 		return fmt.Errorf("load inviter %d: %w", inviterId, err)
 	}
 

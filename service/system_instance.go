@@ -36,10 +36,12 @@ type SystemInstanceRoleInfo struct {
 }
 
 type SystemInstanceRuntimeInfo struct {
-	Version   string `json:"version"`
-	GOOS      string `json:"goos"`
-	GOARCH    string `json:"goarch"`
-	StartedAt int64  `json:"started_at"`
+	VerifiedReviewAt    int64  `json:"verified_review_at,omitempty"`
+	VerifiedReviewSince int64  `json:"verified_review_since,omitempty"`
+	Version             string `json:"version"`
+	GOOS                string `json:"goos"`
+	GOARCH              string `json:"goarch"`
+	StartedAt           int64  `json:"started_at"`
 }
 
 type SystemInstanceHostInfo struct {
@@ -98,7 +100,8 @@ func ReportCurrentSystemInstance() error {
 			IsMaster: common.IsMasterNode,
 		},
 		Runtime: SystemInstanceRuntimeInfo{
-			Version:   common.Version,
+			Version:          common.Version,
+			VerifiedReviewAt: verifiedReviewAt.Load(), VerifiedReviewSince: verifiedReviewSince.Load(),
 			GOOS:      runtime.GOOS,
 			GOARCH:    runtime.GOARCH,
 			StartedAt: common.StartTime,

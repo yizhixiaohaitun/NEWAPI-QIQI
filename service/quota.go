@@ -223,6 +223,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// record all the consume log even if quota is 0
+	posted := quota == 0
 	if totalTokens == 0 {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
@@ -231,11 +232,12 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
 	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
+		posted = model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
+		posted = false
 		logger.LogError(ctx, "error settling billing: "+err.Error())
 	}
 
@@ -264,7 +266,10 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		Other:            other,
 	}
 	// qiqi: 0回复自动回退额度（realtime 路径，落日志前执行）
-	MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	refunded := MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	if model.VerifiedRegistrationReview() {
+		receiptAfterPosting(relayInfo, posted && (refunded || (ctx != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyZeroReplyAutoRefunded))))
+	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, consumeLogParams)
 }
 
@@ -354,6 +359,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 
 	// record all the consume log even if quota is 0
+	posted := quota == 0
 	if totalTokens == 0 {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
@@ -362,11 +368,12 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, relayInfo.OriginModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
+		posted = model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
 	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
+		posted = false
 		logger.LogError(ctx, "error settling billing: "+err.Error())
 	}
 
@@ -399,7 +406,10 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		Other:            other,
 	}
 	// qiqi: 0回复自动回退额度（audio 路径，落日志前执行）
-	MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	refunded := MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	if model.VerifiedRegistrationReview() {
+		receiptAfterPosting(relayInfo, posted && (refunded || (ctx != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyZeroReplyAutoRefunded))))
+	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, consumeLogParams)
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(usage.CompletionTokens))
@@ -445,7 +455,12 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 			relayInfo.SubscriptionPostDelta += delta
 		}
 	} else {
-		// Wallet
+		// No per-operation final receipt is available on the legacy realtime and task paths.
+		if quota > 0 && model.VerifiedRegistrationReview() {
+			if _, err := model.BeginVerifiedBilling(relayInfo.UserId); err != nil {
+				return err
+			}
+		}
 		if quota > 0 {
 			err = model.DecreaseUserQuota(relayInfo.UserId, quota, false)
 		} else {
