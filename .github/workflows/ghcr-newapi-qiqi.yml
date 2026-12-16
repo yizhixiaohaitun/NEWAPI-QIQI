@@ -3,7 +3,7 @@ name: Build NEWAPI-QIQI image
 on:
   push:
     branches:
-      - release/xingai-total-20261216
+      - release/xingai-audio-done-20261216
   workflow_dispatch:
 
 permissions:
