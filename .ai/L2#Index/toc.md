@@ -117,7 +117,8 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
 
 - `router/relay-router.go` → `controller/realtime_transcription.go`：仅 `GET /v1/realtime?intent=transcription` 在鉴权、限流后先建立待配置网关会话；从 `session.update.session.audio.input.transcription.model` 取模型，复用 `middleware/distributor.go` 的权限、选路与渠道配置。普通 `?model=` 对话和批量转写走原入口。
 - `relay/channel/openai/transcription.go`、`transcription_turn.go`：仅上游确认 GA 配置后回显原模型，放行 PCM 24 kHz；按 item 匹配手动 commit 和最终转写。`service/quota.go` 按会话累计预留，结束统一结算，未送音频退预扣。
-- 本机回归：`go test -mod=readonly ./router -run ^TestRealtimeTranscription -count=1`（内存 SQLite、回环 WebSocket、合成音频）。
+- 断开时 `ClosingUsage` 只为未完成轮补预留，终稿已拒的补扣不重试。`service/quota.go` 以实扣入账，差额在同条日志标记 `settlement_failed`、`expected_quota`、`unsettled_quota`；`model/subscription.go` 在退款事务内一起更新余额和幂等记录。
+- 本机回归：`go test -mod=readonly ./router -run ^TestRealtimeTranscription -count=1`（内存 SQLite 单连接、回环 WebSocket、合成音频）；`Settlement` / `SubscriptionCancel` / `ZeroReplyRefund` 覆盖余额不足、断开、无音频取消及启用零回复退款后的净额。
 
 ### Fish Audio 语音测试与能力展示
 

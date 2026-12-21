@@ -155,16 +155,18 @@ func (s *TranscriptionSession) receiveTranscript(info *relaycommon.RelayInfo, e 
 	return ""
 }
 
-// Usage includes the current turn even if the peer vanishes or the final ACK
-// is missing. Provider usage replaces, never adds to, the local estimate.
-func (s *TranscriptionSession) Usage() dto.RealtimeUsage {
+// ClosingUsage retains provider usage even if its reservation failed or the ACK
+// never arrived. Never retry a rejected final debit. Only an unfinished turn
+// can have text not yet covered by the PCM reservation.
+func (s *TranscriptionSession) ClosingUsage(info *relaycommon.RelayInfo) (dto.RealtimeUsage, error) {
 	if s.turn.usage != nil {
-		return *s.turn.usage
+		return *s.turn.usage, nil
 	}
 	if s.turn.pcm == 0 {
-		return s.total
+		return s.total, nil
 	}
-	return s.estimate(s.turn.pcm, s.turn.partial.String())
+	usage := s.estimate(s.turn.pcm, s.turn.partial.String())
+	return usage, service.ReserveTranscriptionUsage(info, &usage)
 }
 
 func (s *TranscriptionSession) estimate(pcm int, text string) dto.RealtimeUsage {

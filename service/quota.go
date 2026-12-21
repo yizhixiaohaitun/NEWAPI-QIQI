@@ -257,6 +257,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// record all the consume log even if quota is 0
+	transcription := relayInfo.RealtimeTranscription && relayInfo.Billing != nil
 	posted := quota == 0
 	if totalTokens == 0 {
 		// in this case, must be some error happened
@@ -265,14 +266,27 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logContent += "（可能是上游超时）"
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
-	} else {
+	} else if !transcription {
 		posted = model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
+	// Transcription reserves both funding and token before each final (or
+	// on disconnect for partial text). Never bypass a refused reservation
+	// with an unchecked positive Settle delta. Keep the full usage for audit.
+	expectedQuota := quota
+	if transcription {
+		quota = min(quota, relayInfo.Billing.GetPreConsumedQuota())
+	}
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
 		posted = false
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
+		if transcription && relayInfo.Billing.NeedsRefund() {
+			// Failed to release excess funding. A token-only error after a
+			// successful funding adjustment must not undo that adjustment.
+			quota = relayInfo.Billing.GetPreConsumedQuota()
+		}
 	}
 
 	logModel := modelName
@@ -281,6 +295,15 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	if transcription && (settleErr != nil || expectedQuota != quota) {
+		other["settlement_failed"] = true
+		other["expected_quota"] = expectedQuota
+		other["unsettled_quota"] = max(0, expectedQuota-quota)
+		if quota > expectedQuota {
+			other["pending_refund_quota"] = quota - expectedQuota
+		}
+		logger.LogWarn(ctx, fmt.Sprintf("transcription settlement incomplete: expected=%d charged=%d", expectedQuota, quota))
+	}
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -301,6 +324,16 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 	// qiqi: 0回复自动回退额度（realtime 路径，落日志前执行）
 	refunded := MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
+	if transcription && totalTokens > 0 {
+		if refunded && relayInfo.BillingSource == BillingSourceSubscription {
+			// The refund changed SubscriptionPostDelta after the log was built.
+			delete(other, "subscription_consumed")
+			appendBillingInfo(relayInfo, other)
+		}
+		posted = model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, consumeLogParams.Quota)
+		model.UpdateChannelUsedQuota(relayInfo.ChannelId, consumeLogParams.Quota)
+		posted = posted && settleErr == nil && expectedQuota == quota
+	}
 	if model.VerifiedRegistrationReview() {
 		receiptAfterPosting(relayInfo, posted && (refunded || (ctx != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyZeroReplyAutoRefunded))))
 	}
@@ -574,22 +607,19 @@ func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo, quota int, preCon
 }
 
 func checkAndSendSubscriptionQuotaNotify(relayInfo *relaycommon.RelayInfo) {
+	if relayInfo == nil || relayInfo.SubscriptionId == 0 || relayInfo.SubscriptionAmountTotal <= 0 {
+		return
+	}
+	// Snapshot before a synchronous zero-reply refund can change the delta.
+	usedAfter := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta
+	remaining := relayInfo.SubscriptionAmountTotal - usedAfter
 	gopool.Go(func() {
-		if relayInfo == nil {
-			return
-		}
-		if relayInfo.SubscriptionId == 0 || relayInfo.SubscriptionAmountTotal <= 0 {
-			return
-		}
-
 		userSetting := relayInfo.UserSetting
 		threshold := common.QuotaRemindThreshold
 		if userSetting.QuotaWarningThreshold != 0 {
 			threshold = int(userSetting.QuotaWarningThreshold)
 		}
 
-		usedAfter := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta
-		remaining := relayInfo.SubscriptionAmountTotal - usedAfter
 		if remaining >= int64(threshold) {
 			return
 		}

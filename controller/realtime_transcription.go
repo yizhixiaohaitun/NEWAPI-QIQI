@@ -92,7 +92,10 @@ func relayTranscription(c *gin.Context, info *relaycommon.RelayInfo, s *openai.T
 	// Settle exactly once, including on cancellation. Per-turn reservations
 	// belong to this BillingSession; PreWssConsumeQuota would debit independently.
 	defer func() {
-		usage := s.Usage()
+		usage, reserveErr := s.ClosingUsage(info)
+		if reserveErr != nil && failure == "" {
+			failure = "insufficient_quota"
+		}
 		if usage.TotalTokens == 0 {
 			if info.Billing != nil {
 				info.Billing.Refund(c)

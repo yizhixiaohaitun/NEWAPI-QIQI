@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -147,7 +148,7 @@ func sttWrite(t *testing.T, ws *websocket.Conn, frame string) {
 
 // Hand the provider connection to the test so it can hold back either receipt,
 // inject failures and check the actual ordering without timing assertions.
-func sttLink(t *testing.T, key, name string) (*websocket.Conn, *websocket.Conn, string) {
+func sttLink(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
 	peer := make(chan *websocket.Conn, 1)
 	path, mapped := sttPath, "vendor-transcribe"
@@ -167,10 +168,14 @@ func sttLink(t *testing.T, key, name string) (*websocket.Conn, *websocket.Conn, 
 	t.Cleanup(provider.Close)
 	srv := newTranscriptionGateway(t, provider.URL)
 	if key == "subscription" {
+		left := sttBalance
+		if len(subLeft) > 0 {
+			left = subLeft[0]
+		}
+		key = "fixturestt"
 		require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
 		require.NoError(t, model.DB.Create(&model.SubscriptionPlan{Id: 1001, Title: "voice", TotalAmount: sttBalance}).Error)
-		require.NoError(t, model.DB.Create(&model.UserSubscription{Id: 1, UserId: 1, PlanId: 1001, Status: "active", AmountTotal: sttBalance, EndTime: time.Now().Unix() + 600}).Error)
-		key = "fixturestt"
+		require.NoError(t, model.DB.Create(&model.UserSubscription{Id: 1, UserId: 1, PlanId: 1001, Status: "active", AmountTotal: sttBalance, AmountUsed: int64(sttBalance - left), EndTime: time.Now().Unix() + 600}).Error)
 	}
 	client := sttConnect(t, srv, key, sttPath)
 	created := sttRead(t, client, "session.created")
@@ -191,9 +196,9 @@ func sttLink(t *testing.T, key, name string) (*websocket.Conn, *websocket.Conn, 
 	return client, ws, strings.Replace(update, name, mapped, 1)
 }
 
-func sttPair(t *testing.T, key, name string) (*websocket.Conn, *websocket.Conn, string) {
+func sttPair(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
-	client, ws, want := sttLink(t, key, name)
+	client, ws, want := sttLink(t, key, name, subLeft...)
 	sttWrite(t, ws, sttCreated)
 	request := sttRead(t, ws, "session.update")
 	assert.JSONEq(t, want, request)
@@ -201,9 +206,9 @@ func sttPair(t *testing.T, key, name string) (*websocket.Conn, *websocket.Conn, 
 	return client, ws, ack
 }
 
-func sttReady(t *testing.T, key, name string) (*websocket.Conn, *websocket.Conn) {
+func sttReady(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	client, peer, ack := sttPair(t, key, name)
+	client, peer, ack := sttPair(t, key, name, subLeft...)
 	sttWrite(t, peer, ack)
 	got := sttRead(t, client, "session.updated")
 	require.JSONEq(t, strings.Replace(ack, "vendor-transcribe", name, 1), got)
@@ -703,4 +708,166 @@ func TestRealtimeTranscriptionCancelDuringUpgrade(t *testing.T) {
 		t.Fatal("provider upgrade still pending after cancellation")
 	}
 	waitForTranscriptionRefund(t, "fixturestt")
+}
+
+func TestRealtimeTranscriptionSettlement(t *testing.T) {
+	// 240 ms of PCM reserves 12. The provider reports 20 for a final;
+	// a disconnect after "hello" costs 15 under the same fixture rates.
+	for _, tc := range []struct {
+		name    string
+		subLeft int
+		partial bool
+		charged int
+	}{
+		{"final", 20, false, 20},
+		{"final-short", 16, false, 12},
+		{"partial", 20, true, 15},
+		{"partial-short", 14, true, 12},
+		{"token-short", 100, false, 12},
+		{"wallet-short", 0, true, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "subscription"
+			if tc.subLeft == 0 {
+				key = "fixturestt"
+			}
+			client, peer := sttReady(t, key, "gpt-live-transcribe", tc.subLeft)
+			pcm := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 11520)) + `"}`
+			sttWrite(t, client, pcm)
+			require.JSONEq(t, pcm, sttRead(t, peer, "input_audio_buffer.append"))
+			sttWrite(t, client, sttCommit)
+			sttRead(t, peer, "input_audio_buffer.commit")
+			sttWrite(t, peer, sttCommitted)
+			sttRead(t, client, "input_audio_buffer.committed")
+			// Simulate a competing spend after the audio reservation. Teardown
+			// must not undo a rejected top-up with an unchecked second debit.
+			tokenBalance, walletBalance := sttBalance, sttBalance
+			switch tc.name {
+			case "token-short":
+				tokenBalance = 16
+				require.NoError(t, model.DB.Model(&model.Token{}).Where("id = 1").UpdateColumn("remain_quota", tokenBalance-12).Error)
+			case "wallet-short":
+				walletBalance = 14
+				require.NoError(t, model.DB.Model(&model.User{}).Where("id = 1").UpdateColumn("quota", walletBalance-12).Error)
+			}
+			due, input, output := 20, 8, 2
+			if tc.partial {
+				due, input, output = 15, 6, 1
+				sttWrite(t, peer, sttDelta)
+				require.JSONEq(t, sttDelta, sttRead(t, client, "conversation.item.input_audio_transcription.delta"))
+			} else {
+				sttWrite(t, peer, sttCompleted)
+				if tc.charged < due {
+					require.Equal(t, "insufficient_quota", gjson.Get(sttRead(t, client, "error"), "error.code").String())
+					sttClosed(t, client)
+				} else {
+					require.JSONEq(t, sttCompleted, sttRead(t, client, "conversation.item.input_audio_transcription.completed"))
+				}
+			}
+			require.NoError(t, client.Close())
+			sttClosed(t, peer)
+			var logs []model.Log
+			require.Eventually(t, func() bool {
+				return model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error == nil && len(logs) > 0
+			}, 2*time.Second, time.Millisecond)
+			require.Len(t, logs, 1)
+			log := logs[0]
+			assert.Equal(t, input, log.PromptTokens)
+			assert.Equal(t, output, log.CompletionTokens)
+			assert.Equal(t, tc.charged, log.Quota)
+			assert.Equal(t, tc.partial || tc.charged < due, strings.Contains(log.Content, "interrupted"))
+			if tc.charged < due {
+				assert.True(t, gjson.Get(log.Other, "settlement_failed").Bool())
+				assert.EqualValues(t, due, gjson.Get(log.Other, "expected_quota").Int())
+				assert.EqualValues(t, due-tc.charged, gjson.Get(log.Other, "unsettled_quota").Int())
+			} else {
+				assert.False(t, gjson.Get(log.Other, "settlement_failed").Exists())
+			}
+			var user model.User
+			var token model.Token
+			var ch model.Channel
+			require.NoError(t, model.DB.First(&user, 1).Error)
+			require.NoError(t, model.DB.First(&token, 1).Error)
+			require.NoError(t, model.DB.First(&ch, log.ChannelId).Error)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.Equal(t, tc.charged, user.UsedQuota)
+			assert.EqualValues(t, tc.charged, ch.UsedQuota)
+			assert.Equal(t, tc.charged, token.UsedQuota)
+			assert.Equal(t, tokenBalance-tc.charged, token.RemainQuota)
+			if tc.subLeft > 0 {
+				var sub model.UserSubscription
+				require.NoError(t, model.DB.First(&sub, 1).Error)
+				assert.EqualValues(t, sttBalance-tc.subLeft+tc.charged, sub.AmountUsed)
+				assert.EqualValues(t, tc.charged, gjson.Get(log.Other, "subscription_consumed").Int())
+				assert.Equal(t, walletBalance, user.Quota)
+			} else {
+				assert.Equal(t, walletBalance-tc.charged, user.Quota)
+			}
+		})
+	}
+}
+
+func TestRealtimeTranscriptionSubscriptionCancel(t *testing.T) {
+	client, peer := sttReady(t, "subscription", "gpt-live-transcribe", 100)
+	var record model.SubscriptionPreConsumeRecord
+	require.NoError(t, model.DB.First(&record).Error)
+	require.Equal(t, "consumed", record.Status)
+	var sub model.UserSubscription
+	var token model.Token
+	require.NoError(t, model.DB.First(&sub, 1).Error)
+	require.NoError(t, model.DB.First(&token, 1).Error)
+	require.EqualValues(t, sttBalance-100+10, sub.AmountUsed)
+	require.Equal(t, sttBalance-10, token.RemainQuota)
+	require.NoError(t, client.Close())
+	sttClosed(t, peer)
+
+	// A stuck nested transaction must fail the test, not hang the test DB.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	db := model.DB.WithContext(ctx)
+	require.Eventually(t, func() bool {
+		var tk model.Token
+		return db.First(&tk, 1).Error == nil && tk.RemainQuota == sttBalance && tk.UsedQuota == 0
+	}, 2500*time.Millisecond, time.Millisecond)
+	require.NoError(t, db.First(&record).Error)
+	require.Equal(t, "refunded", record.Status)
+	require.NoError(t, model.RefundSubscriptionPreConsume(record.RequestId)) // delivery retry
+	require.NoError(t, db.First(&sub, 1).Error)
+	assert.EqualValues(t, sttBalance-100, sub.AmountUsed)
+	var n int64
+	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&n).Error)
+	assert.Zero(t, n)
+}
+
+func TestRealtimeTranscriptionZeroReplyRefund(t *testing.T) {
+	setting := operation_setting.GetQiqiSetting()
+	old := setting.ZeroReplyAutoRefundEnabled
+	setting.ZeroReplyAutoRefundEnabled = true
+	t.Cleanup(func() { setting.ZeroReplyAutoRefundEnabled = old })
+	client, peer := sttReady(t, "subscription", "gpt-live-transcribe", 100)
+	sttPush(t, client, peer)
+	sttWrite(t, peer, sttCommitted)
+	sttRead(t, client, "input_audio_buffer.committed")
+	sttWrite(t, peer, `{"type":"error","error":{"code":"server_error"}}`)
+	sttRead(t, client, "error")
+	sttClosed(t, client)
+	sttClosed(t, peer)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Zero(t, logs[0].Quota)
+	assert.EqualValues(t, 2, gjson.Get(logs[0].Other, "zero_reply_refunded_quota").Int())
+	assert.Zero(t, gjson.Get(logs[0].Other, "subscription_consumed").Int())
+	assert.EqualValues(t, 100, gjson.Get(logs[0].Other, "subscription_remain").Int())
+	var sub model.UserSubscription
+	require.NoError(t, model.DB.First(&sub, 1).Error)
+	assert.EqualValues(t, sttBalance-100, sub.AmountUsed)
+	sttBalanceCheck(t, 0)
+	var u model.User
+	var ch model.Channel
+	require.NoError(t, model.DB.First(&u, 1).Error)
+	require.NoError(t, model.DB.First(&ch, logs[0].ChannelId).Error)
+	assert.Equal(t, 1, u.RequestCount)
+	assert.Zero(t, u.UsedQuota)
+	assert.Zero(t, ch.UsedQuota)
 }
