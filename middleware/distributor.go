@@ -31,38 +31,43 @@ type ModelRequest struct {
 }
 
 func Distribute() func(c *gin.Context) {
+	return distribute("", (*gin.Context).Next, abortWithOpenAiMessage)
+}
+
+// DistributeTranscription uses the same routing policy after a WS upgrade.
+// Neither an HTTP error body nor Gin's normal relay (a second upgrade) is valid here.
+func DistributeTranscription(c *gin.Context, name string, serve gin.HandlerFunc) int {
+	if name == "" {
+		return http.StatusBadRequest
+	}
+	var status int
+	distribute(name, serve, func(_ *gin.Context, code int, _ string, _ ...types.ErrorCode) {
+		status = code
+	})(c)
+	return status
+}
+
+func distribute(transcriptionModel string, next gin.HandlerFunc, reject func(*gin.Context, int, string, ...types.ErrorCode)) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var channel *model.Channel
 		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
-		modelRequest, shouldSelectChannel, err := getModelRequest(c)
-		if err != nil {
-			abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
-			return
+		modelRequest, shouldSelectChannel := &ModelRequest{Model: transcriptionModel}, true
+		var err error
+		if transcriptionModel == "" {
+			modelRequest, shouldSelectChannel, err = getModelRequest(c)
+			if err != nil {
+				reject(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
+				return
+			}
 		}
-		if ok {
-			id, err := strconv.Atoi(channelId.(string))
-			if err != nil {
-				abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
-				return
-			}
-			channel, err = model.GetChannelById(id, true)
-			if err != nil {
-				abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
-				return
-			}
-			if channel.Status != common.ChannelStatusEnabled {
-				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
-				return
-			}
-		} else {
-			// Select a channel for the user
-			// check token model mapping
+		// A channel pin must not bypass the model permission on late-bound requests.
+		if !ok || transcriptionModel != "" {
 			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
 			if modelLimitEnable {
 				s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
 				if !ok {
 					// token model limit is empty, all models are not allowed
-					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenNoModelAccess))
+					reject(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenNoModelAccess))
 					return
 				}
 				var tokenModelLimit map[string]bool
@@ -72,14 +77,34 @@ func Distribute() func(c *gin.Context) {
 				}
 				matchName := ratio_setting.FormatMatchingModelName(modelRequest.Model) // match gpts & thinking-*
 				if _, ok := tokenModelLimit[matchName]; !ok {
-					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
+					reject(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
 					return
 				}
 			}
-
+		}
+		if ok {
+			id, err := strconv.Atoi(channelId.(string))
+			if err != nil {
+				reject(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
+				return
+			}
+			channel, err = model.GetChannelById(id, true)
+			if err != nil {
+				reject(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
+				return
+			}
+			if channel.Status != common.ChannelStatusEnabled {
+				reject(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
+				return
+			}
+			if transcriptionModel != "" && !model.IsChannelEnabledForGroupModel(common.GetContextKeyString(c, constant.ContextKeyUsingGroup), transcriptionModel, id) {
+				reject(c, http.StatusForbidden, "model unavailable on pinned channel")
+				return
+			}
+		} else {
 			if shouldSelectChannel {
 				if modelRequest.Model == "" {
-					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
+					reject(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
 					return
 				}
 				var selectGroup string
@@ -89,12 +114,12 @@ func Distribute() func(c *gin.Context) {
 					playgroundRequest := &dto.PlayGroundRequest{}
 					err = common.UnmarshalBodyReusable(c, playgroundRequest)
 					if err != nil {
-						abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
+						reject(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
 						return
 					}
 					if playgroundRequest.Group != "" {
 						if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
-							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+							reject(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 							return
 						}
 						usingGroup = playgroundRequest.Group
@@ -130,7 +155,7 @@ func Distribute() func(c *gin.Context) {
 						}
 					}
 					if !affinityUsable && service.ShouldProtectResponsesStateAffinity(c) {
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable,
+						reject(c, http.StatusServiceUnavailable,
 							fmt.Sprintf("Responses state affinity channel %d is unavailable; refusing cross-resource routing", preferredChannelID),
 							types.ErrorCodeGetChannelFailed)
 						return
@@ -141,7 +166,7 @@ func Distribute() func(c *gin.Context) {
 				}
 
 				if service.ShouldRejectUnresolvedResponsesStateAffinity(c) {
-					abortWithOpenAiMessage(c, http.StatusServiceUnavailable,
+					reject(c, http.StatusServiceUnavailable,
 						"Unable to resolve the Azure OpenAI resource that created this Responses state; refusing cross-resource routing",
 						types.ErrorCodeGetChannelFailed)
 					return
@@ -158,20 +183,26 @@ func Distribute() func(c *gin.Context) {
 					if err != nil {
 						logger.LogError(c, fmt.Sprintf("Channel selection failed: group=%q selected_group=%q model=%q: %v", usingGroup, selectGroup, modelRequest.Model, err))
 						message := i18n.T(c, i18n.MsgDistributorGetChannelFailed, map[string]any{"Model": modelRequest.Model})
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, message, types.ErrorCodeModelNotFound)
+						reject(c, http.StatusServiceUnavailable, message, types.ErrorCodeModelNotFound)
 						return
 					}
 					if channel == nil {
 						logger.LogError(c, fmt.Sprintf("No available channel: group=%q selected_group=%q model=%q", usingGroup, selectGroup, modelRequest.Model))
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorNoAvailableChannel, map[string]any{"Model": modelRequest.Model}), types.ErrorCodeModelNotFound)
+						reject(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorNoAvailableChannel, map[string]any{"Model": modelRequest.Model}), types.ErrorCodeModelNotFound)
 						return
 					}
 				}
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
-		c.Next()
+		if apiErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); apiErr != nil && transcriptionModel != "" {
+			reject(c, http.StatusServiceUnavailable, "channel unavailable")
+			return
+		}
+		next(c)
+		if transcriptionModel != "" && c.IsAborted() {
+			return
+		}
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			channelID := channel.Id
 			if winner := common.GetContextKeyInt(c, constant.ContextKeyStreamHedgeWinner); winner > 0 {

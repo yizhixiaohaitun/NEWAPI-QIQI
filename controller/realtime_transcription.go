@@ -1,0 +1,112 @@
+package controller
+
+import (
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
+)
+
+// RealtimeTranscription runs after the regular auth, audit and rate gates. Chat
+// keeps its original distributor, upgrade and relay. A transcription client
+// only supplies the routing model *after* receiving session.created.
+func RealtimeTranscription(c *gin.Context) {
+	q, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if !q.Has("intent") && err == nil {
+		return
+	}
+	invalidHint := len(q["model"]) > 1 || (q.Has("model") && q.Get("model") == "")
+	if err != nil || len(q["intent"]) != 1 || q.Get("intent") != "transcription" || invalidHint {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	defer c.Abort() // never fall through to the chat upgrade
+	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		return
+	}
+	defer ws.Close()
+	session := openai.NewTranscriptionSession(ws, common.GetContextKeyInt(c, constant.ContextKeyTokenUpstreamTimeout))
+	if code := session.Negotiate(q.Get("model")); code != "" {
+		session.Reject(code)
+		return
+	}
+	var code string
+	status := middleware.DistributeTranscription(c, session.Model, func(c *gin.Context) {
+		info := relaycommon.GenRelayInfoWs(c, ws)
+		info.InitRequestConversionChain()
+		info.InitChannelMeta(c)
+		info.IsStream = true
+		info.RealtimeTranscription = true
+		info.RequestURLPath = "/v1/realtime?intent=transcription"
+		info.ChannelBaseUrl = strings.TrimRight(info.ChannelBaseUrl, "/")
+		code = relayTranscription(c, info, session)
+		if code != "" {
+			c.Abort()
+		}
+	})
+	switch status {
+	case http.StatusForbidden:
+		code = "permission_denied"
+	case http.StatusServiceUnavailable:
+		code = "model_not_found"
+	case http.StatusBadRequest:
+		code = "invalid_request_error"
+	}
+	if code != "" {
+		session.Reject(code)
+	}
+}
+
+func relayTranscription(c *gin.Context, info *relaycommon.RelayInfo, s *openai.TranscriptionSession) (failure string) {
+	if info.ChannelType != constant.ChannelTypeOpenAI || info.ApiKey == "" || helper.ModelMappedHelper(c, info, nil) != nil {
+		return "invalid_model"
+	}
+	addUsedChannel(c, info.ChannelId)
+	ctx, cancel := newRelayRequestUpstreamContext(c.Request.Context(), info, types.RelayFormatOpenAIRealtime)
+	defer cancel()
+	info.UpstreamContext = ctx
+	price, err := helper.ModelPriceHelper(c, info, 0, &types.TokenCountMeta{})
+	if err != nil {
+		return "invalid_model"
+	}
+	defer model.HoldRegistrationReview(info.UserId)()
+	if !price.FreeModel {
+		// A long-lived connection must be able to grow its initial reservation.
+		info.ForcePreConsume = true
+		if apiErr := service.PreConsumePricedRelay(c, price.QuotaToPreConsume, info); apiErr != nil {
+			return "insufficient_quota"
+		}
+	}
+	// Settle exactly once, including on cancellation. Per-turn reservations
+	// belong to this BillingSession; PreWssConsumeQuota would debit independently.
+	defer func() {
+		usage := s.Usage()
+		if usage.TotalTokens == 0 {
+			if info.Billing != nil {
+				info.Billing.Refund(c)
+			}
+			return
+		}
+		outcome := "transcription"
+		if failure != "" {
+			outcome += " (interrupted)"
+		}
+		service.PostWssConsumeQuota(c, info, info.OriginModelName, &usage, outcome)
+	}()
+	if time.Now().After(s.StartDeadline) {
+		return "timeout"
+	}
+	return s.Relay(c, info)
+}

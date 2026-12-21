@@ -161,30 +161,43 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	return nil
 }
 
-func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
-	usage *dto.RealtimeUsage, extraContent string) {
-
-	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, billingexpr.TokenParams{
-		P:   float64(usage.InputTokens),
-		C:   float64(usage.OutputTokens),
-		Len: float64(usage.InputTokens),
-	})
-	if tieredOk {
-		tieredResult = tieredRes
+// ReserveTranscriptionUsage grows a single session hold instead of charging
+// each item and then charging the same usage again when the socket closes.
+func ReserveTranscriptionUsage(info *relaycommon.RelayInfo, usage *dto.RealtimeUsage) error {
+	if info.Billing == nil {
+		return nil
 	}
+	quota, _ := realtimeCharge(info, info.OriginModelName, usage)
+	if info.QuotaClamp != nil {
+		return info.QuotaClamp
+	}
+	delta := quota - info.Billing.GetPreConsumedQuota()
+	if delta <= 0 {
+		return nil
+	}
+	if info.BillingSource == BillingSourceWallet {
+		balance, err := model.GetUserQuota(info.UserId, false)
+		if err != nil {
+			return err
+		}
+		if balance < delta {
+			return errors.New("insufficient wallet balance")
+		}
+	}
+	return info.Billing.Reserve(quota)
+}
 
-	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
+func realtimeCharge(relayInfo *relaycommon.RelayInfo, modelName string, usage *dto.RealtimeUsage) (int, *billingexpr.TieredResult) {
+	params := billingexpr.TokenParams{P: float64(usage.InputTokens), C: float64(usage.OutputTokens), Len: float64(usage.InputTokens)}
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil && relayInfo.RealtimeTranscription {
+		params = BuildTieredTokenParams(&dto.Usage{PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens, PromptTokensDetails: usage.InputTokenDetails, CompletionTokenDetails: usage.OutputTokenDetails}, false, billingexpr.UsedVars(snap.ExprString))
+	}
+	tieredOk, tieredQuota, tieredResult := TryTieredSettle(relayInfo, params)
 	textInputTokens := usage.InputTokenDetails.TextTokens
 	textOutTokens := usage.OutputTokenDetails.TextTokens
 
 	audioInputTokens := usage.InputTokenDetails.AudioTokens
 	audioOutTokens := usage.OutputTokenDetails.AudioTokens
-
-	tokenName := ctx.GetString("token_name")
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(relayInfo.OriginModelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(modelName))
 
 	modelRatio := relayInfo.PriceData.ModelRatio
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
@@ -207,11 +220,32 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		DiscountFactor: relayInfo.PriceData.ConsumptionDiscountMultiplier(),
 	}
 
+	if relayInfo.RealtimeTranscription {
+		quotaInfo.ModelPrice = modelPrice
+	}
 	quota, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
 	if tieredOk {
 		quota = tieredQuota
 	}
+
+	return quota, tieredResult
+}
+
+func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
+	usage *dto.RealtimeUsage, extraContent string) {
+
+	quota, tieredResult := realtimeCharge(relayInfo, modelName, usage)
+	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
+	tokenName := ctx.GetString("token_name")
+	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
+	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(relayInfo.OriginModelName))
+	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(modelName))
+
+	modelRatio := relayInfo.PriceData.ModelRatio
+	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+	modelPrice := relayInfo.PriceData.ModelPrice
+	usePrice := relayInfo.PriceData.UsePrice
 
 	totalTokens := usage.TotalTokens
 	var logContent string

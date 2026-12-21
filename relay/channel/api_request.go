@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -416,7 +417,24 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if info != nil && info.UpstreamContext != nil {
 		requestContext = info.UpstreamContext
 	}
-	targetConn, _, err := websocket.DefaultDialer.DialContext(requestContext, fullRequestURL, targetHeader)
+	dialer := *websocket.DefaultDialer
+	if info != nil && info.RealtimeTranscription {
+		// GA uses the channel's Authorization header, never a client credential
+		// subprotocol or beta opt-in, including wildcard header overrides.
+		targetHeader.Del("Sec-WebSocket-Protocol")
+		targetHeader.Del("OpenAI-Beta")
+		targetHeader.Del("Content-Type")
+		// Gorilla only checks cancellation while dialing TCP. Also interrupt
+		// a stalled TLS or HTTP Upgrade if the downstream disappears.
+		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err == nil {
+				context.AfterFunc(requestContext, func() { _ = conn.Close() })
+			}
+			return conn, err
+		}
+	}
+	targetConn, _, err := dialer.DialContext(requestContext, fullRequestURL, targetHeader)
 	if err != nil {
 		return nil, fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err)
 	}

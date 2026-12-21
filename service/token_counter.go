@@ -382,8 +382,13 @@ func CountAudioTokenInput(audioBase64 string, audioFormat string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return RealtimeInputAudioTokens(duration), nil
+}
+
+// RealtimeInputAudioTokens also counts a whole PCM turn without truncating each packet.
+func RealtimeInputAudioTokens(duration float64) int {
 	// duration 来自用户提供的音频元数据，饱和转换防止 int 回绕
-	return common.QuotaFromFloat(duration / 60 * 100 / 0.06), nil
+	return common.QuotaFromFloat(duration / 60 * 100 / 0.06)
 }
 
 func CountAudioTokenOutput(audioBase64 string, audioFormat string) (int, error) {
