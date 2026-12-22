@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/gorilla/websocket"
@@ -43,7 +44,7 @@ const (
 )
 
 // Use the registered routes (including auth, distributor and quota), never a production DB.
-func newTranscriptionGateway(t *testing.T, upstreamURL string) *httptest.Server {
+func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...func()) *httptest.Server {
 	t.Helper()
 	require.True(t, strings.HasPrefix(upstreamURL, "http://127.0.0.1:"))
 	require.NoError(t, i18n.Init())
@@ -109,7 +110,16 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string) *httptest.Server 
 		defer requests.Done()
 		engine.ServeHTTP(w, r)
 	}))
-	t.Cleanup(func() { srv.Close(); requests.Wait() })
+	t.Cleanup(func() {
+		srv.Close()
+		requests.Wait()
+		// Hijacked handlers enqueue refunds, which can enqueue cache writes.
+		// Drain both before restoring the process-wide DB and Redis settings.
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+		for _, check := range afterDrain {
+			check()
+		}
+	})
 	return srv
 }
 
@@ -348,7 +358,29 @@ func TestRealtimeTranscriptionFinalHandshake(t *testing.T) {
 				_, _, _ = ws.ReadMessage()
 			}))
 			t.Cleanup(provider.Close)
-			srv := newTranscriptionGateway(t, provider.URL)
+			srv := newTranscriptionGateway(t, provider.URL, func() {
+				var wallet, token []int
+				require.NoError(t, model.DB.Raw(`SELECT delta FROM movements WHERE source = 'wallet' ORDER BY rowid`).Scan(&wallet).Error)
+				require.NoError(t, model.DB.Raw(`SELECT delta FROM movements WHERE source = 'token' ORDER BY rowid`).Scan(&token).Error)
+				t.Logf("after drain: wallet=%v token=%v", wallet, token)
+				if tc.beta != "" || strings.Contains(tc.protocol, "openai-beta") {
+					assert.Empty(t, wallet)
+					assert.Empty(t, token)
+					return
+				}
+				assert.Equal(t, []int{-10, 10}, wallet)
+				assert.Equal(t, []int{-10, 10}, token)
+				var tok model.Token
+				require.NoError(t, model.DB.First(&tok, 2).Error)
+				assert.Zero(t, tok.UsedQuota)
+				assert.Equal(t, sttBalance, tok.RemainQuota)
+			})
+			// SQLite-only fixture: observe committed movements, not just a net balance.
+			require.NoError(t, model.DB.Exec(`CREATE TEMP TABLE movements(source TEXT, delta INTEGER)`).Error)
+			require.NoError(t, model.DB.Exec(`CREATE TEMP TRIGGER wallet_changes AFTER UPDATE OF quota ON users WHEN NEW.id=1
+                BEGIN INSERT INTO movements VALUES ('wallet', NEW.quota-OLD.quota); END`).Error)
+			require.NoError(t, model.DB.Exec(`CREATE TEMP TRIGGER token_changes AFTER UPDATE OF remain_quota ON tokens WHEN NEW.id=2
+                BEGIN INSERT INTO movements VALUES ('token', NEW.remain_quota-OLD.remain_quota); END`).Error)
 			if tc.override != "" {
 				require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 1).Update("header_override", tc.override).Error)
 			}
