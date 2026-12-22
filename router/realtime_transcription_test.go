@@ -59,6 +59,7 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 	oldMemory, oldRedis, oldConsume := common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled
 	oldRatios, oldAudio, oldCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.AudioRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
 	oldPre := common.PreConsumedQuota
+	oldReminder := common.QuotaRemindThreshold
 	oldMode := gin.Mode()
 	t.Cleanup(func() {
 		gin.SetMode(oldMode)
@@ -67,6 +68,7 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 		common.SetLogDatabaseType(oldLog)
 		common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled = oldMemory, oldRedis, oldConsume
 		common.PreConsumedQuota = oldPre
+		common.QuotaRemindThreshold = oldReminder
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
 		require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(oldAudio))
 		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(oldCompletion))
@@ -79,6 +81,8 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 	require.NoError(t, model.InitLogDB())
 	common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled = false, false, true
 	common.PreConsumedQuota = 10
+	// No outbound reminders or persistent notification cleanup worker in this fixture.
+	common.QuotaRemindThreshold = 0
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.UserSubscription{}, &model.Log{}))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-live-transcribe":1,"other-transcribe":1,"talk":1,"batch":1}`))
 	require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(`{"gpt-live-transcribe":2}`))
