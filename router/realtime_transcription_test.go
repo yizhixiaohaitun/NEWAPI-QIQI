@@ -16,6 +16,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -93,6 +94,7 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string) *httptest.Server 
 		{Name: "second", Models: "other-transcribe", BaseURL: common.GetPointer(upstreamURL + "/second")},
 	} {
 		ch.Type = constant.ChannelTypeOpenAI
+		ch.SetOtherSettings(dto.ChannelOtherSettings{RealtimeTranscriptionGA: true})
 		ch.Key = "fixtureprovider"
 		ch.Group = "default"
 		ch.Status = common.ChannelStatusEnabled
@@ -301,6 +303,28 @@ func TestRealtimeTranscriptionHandshake(t *testing.T) {
 			sttPosting(t, client, 29, 11, 3)
 		})
 	}
+}
+
+func TestRealtimeTranscriptionUnknownCompatibleUpstreamFailsClosed(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(origin.Close)
+	srv := newTranscriptionGateway(t, origin.URL)
+	var ch model.Channel
+	require.NoError(t, model.DB.First(&ch, 1).Error)
+	ch.SetOtherSettings(dto.ChannelOtherSettings{}) // no explicit GA opt-in for this unknown endpoint
+	require.NoError(t, model.DB.Model(&ch).Update("settings", ch.OtherSettings).Error)
+
+	client := sttConnect(t, srv, "fixturestt", sttPath)
+	defer client.Close()
+	require.Equal(t, "session.created", gjson.Get(sttRead(t, client, "session.created"), "type").String())
+	sttWrite(t, client, sttUpdate)
+	errorFrame := sttRead(t, client, "error")
+	require.Equal(t, "server_error", gjson.Get(errorFrame, "error.code").String())
+	assert.Zero(t, hits.Load(), "unknown compatible upstream must not receive an unconfirmed GA session")
 }
 
 func TestRealtimeTranscriptionDenied(t *testing.T) {

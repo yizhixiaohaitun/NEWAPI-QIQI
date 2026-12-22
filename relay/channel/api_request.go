@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -393,6 +394,19 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	return resp, nil
 }
 
+// UsesRealtimeTranscriptionGA limits the GA handshake to the official OpenAI
+// endpoint or an explicitly opted-in OpenAI-compatible channel.
+func UsesRealtimeTranscriptionGA(info *common.RelayInfo) bool {
+	if info == nil || !info.RealtimeTranscription || info.ChannelType != constant2.ChannelTypeOpenAI {
+		return false
+	}
+	if info.ChannelOtherSettings.RealtimeTranscriptionGA {
+		return true
+	}
+	endpoint, err := url.Parse(info.ChannelBaseUrl)
+	return err == nil && strings.EqualFold(endpoint.Hostname(), "api.openai.com")
+}
+
 func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*websocket.Conn, error) {
 	fullRequestURL, err := a.GetRequestURL(info)
 	if err != nil {
@@ -418,12 +432,14 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		requestContext = info.UpstreamContext
 	}
 	dialer := *websocket.DefaultDialer
-	if info != nil && info.RealtimeTranscription {
+	if UsesRealtimeTranscriptionGA(info) {
 		// GA uses the channel's Authorization header, never a client credential
 		// subprotocol or beta opt-in, including wildcard header overrides.
 		targetHeader.Del("Sec-WebSocket-Protocol")
 		targetHeader.Del("OpenAI-Beta")
 		targetHeader.Del("Content-Type")
+	}
+	if info != nil && info.RealtimeTranscription {
 		// Gorilla only checks cancellation while dialing TCP. Also interrupt
 		// a stalled TLS or HTTP Upgrade if the downstream disappears.
 		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {

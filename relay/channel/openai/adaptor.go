@@ -200,7 +200,18 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			info.RelayMode != relayconstant.RelayModeResponsesCompact {
 			return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 		}
-		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, info.RequestURLPath, info.ChannelType), nil
+		fullURL := relaycommon.GetFullRequestURL(info.ChannelBaseUrl, info.RequestURLPath, info.ChannelType)
+		if channel.UsesRealtimeTranscriptionGA(info) {
+			parsed, err := url.Parse(fullURL)
+			if err != nil {
+				return "", err
+			}
+			query := parsed.Query()
+			query.Del("model") // route model stays in RelayInfo; the GA handshake has no routing query
+			parsed.RawQuery = query.Encode()
+			fullURL = parsed.String()
+		}
+		return fullURL, nil
 	}
 }
 

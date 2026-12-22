@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -70,8 +71,8 @@ func RealtimeTranscription(c *gin.Context) {
 }
 
 func relayTranscription(c *gin.Context, info *relaycommon.RelayInfo, s *openai.TranscriptionSession) (failure string) {
-	if info.ChannelType != constant.ChannelTypeOpenAI || info.ApiKey == "" || helper.ModelMappedHelper(c, info, nil) != nil {
-		return "invalid_model"
+	if !channel.UsesRealtimeTranscriptionGA(info) || info.ApiKey == "" || helper.ModelMappedHelper(c, info, nil) != nil {
+		return "server_error"
 	}
 	addUsedChannel(c, info.ChannelId)
 	ctx, cancel := newRelayRequestUpstreamContext(c.Request.Context(), info, types.RelayFormatOpenAIRealtime)
