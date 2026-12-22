@@ -305,6 +305,89 @@ func TestRealtimeTranscriptionHandshake(t *testing.T) {
 	}
 }
 
+func TestRealtimeTranscriptionFinalHandshake(t *testing.T) {
+	const authProtocol = "realtime, openai-insecure-api-key.limitedstt"
+	for _, tc := range []struct {
+		name, beta, protocol, override string
+	}{
+		{name: "plain"},
+		{name: "subprotocol", protocol: authProtocol, override: `{"Authorization":"Bearer fixtureoverride","X-Qa":"keep"}`},
+		{name: "beta header", beta: "realtime=v1"},
+		{name: "beta protocol", protocol: authProtocol + ", openai-beta.realtime-v1"},
+		{name: "beta override", override: `{"OpenAI-Beta":"realtime=v1"}`},
+		{name: "beta protocol override", override: `{"Sec-WebSocket-Protocol":"openai-beta.realtime-v1"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				assert.Equal(t, sttPath+"&trace=keep&trace=two%2Bthree", r.URL.RequestURI())
+				assert.Empty(t, r.Header.Values("OpenAI-Beta"))
+				assert.Empty(t, r.Header.Values("Sec-WebSocket-Protocol"))
+				if tc.name == "subprotocol" {
+					assert.Equal(t, "Bearer fixtureoverride", r.Header.Get("Authorization"))
+					assert.Equal(t, "keep", r.Header.Get("X-Qa"))
+				} else {
+					assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
+				}
+				ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer ws.Close()
+				if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(sttCreated))) {
+					return
+				}
+				_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+				_, data, err := ws.ReadMessage()
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Equal(t, "vendor-transcribe", gjson.GetBytes(data, "session.audio.input.transcription.model").String())
+				assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(strings.Replace(string(data), `"session.update"`, `"session.updated"`, 1))))
+				_, _, _ = ws.ReadMessage()
+			}))
+			t.Cleanup(provider.Close)
+			srv := newTranscriptionGateway(t, provider.URL)
+			if tc.override != "" {
+				require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 1).Update("header_override", tc.override).Error)
+			}
+			headers := http.Header{"Authorization": {"Bearer limitedstt"}}
+			if tc.protocol != "" {
+				headers.Del("Authorization")
+				headers.Set("Sec-WebSocket-Protocol", tc.protocol)
+			}
+			if tc.beta != "" {
+				headers.Set("OpenAI-Beta", tc.beta)
+			}
+			path := sttPath + "&model=gpt-live-transcribe&trace=keep&trace=two%2Bthree"
+			client, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+path, headers)
+			if client != nil {
+				defer client.Close()
+			}
+			if tc.beta != "" || strings.Contains(tc.protocol, "openai-beta") {
+				require.Error(t, err)
+				require.NotNil(t, resp)
+				defer resp.Body.Close()
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				assert.Zero(t, hits.Load())
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			sttRead(t, client, "session.created")
+			sttWrite(t, client, sttUpdate)
+			if strings.Contains(tc.override, "realtime") {
+				assert.Equal(t, "unsupported_realtime_beta", gjson.Get(sttRead(t, client, "error"), "error.code").String())
+				assert.Zero(t, hits.Load())
+				return
+			}
+			assert.Equal(t, "gpt-live-transcribe", gjson.Get(sttRead(t, client, "session.updated"), "session.audio.input.transcription.model").String())
+			assert.Equal(t, int32(1), hits.Load())
+		})
+	}
+}
+
 func TestRealtimeTranscriptionUnknownCompatibleUpstreamFailsClosed(t *testing.T) {
 	var hits atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

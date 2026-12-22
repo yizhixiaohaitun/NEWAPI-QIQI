@@ -394,6 +394,28 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	return resp, nil
 }
 
+var ErrRealtimeBeta = errors.New("GA transcription does not support realtime beta")
+
+// RequestsRealtimeBeta checks both the HTTP and browser WS opt-ins.
+func RequestsRealtimeBeta(h http.Header) bool {
+	for _, line := range h.Values("OpenAI-Beta") {
+		for _, item := range strings.Split(line, ",") {
+			name, version, ok := strings.Cut(item, "=")
+			if ok && strings.EqualFold(strings.TrimSpace(name), "realtime") && strings.EqualFold(strings.TrimSpace(version), "v1") {
+				return true
+			}
+		}
+	}
+	for _, line := range h.Values("Sec-WebSocket-Protocol") {
+		for _, item := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(item), "openai-beta.realtime-v1") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // UsesRealtimeTranscriptionGA limits the GA handshake to the official OpenAI
 // endpoint or an explicitly opted-in OpenAI-compatible channel.
 func UsesRealtimeTranscriptionGA(info *common.RelayInfo) bool {
@@ -433,6 +455,9 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	dialer := *websocket.DefaultDialer
 	if UsesRealtimeTranscriptionGA(info) {
+		if RequestsRealtimeBeta(targetHeader) {
+			return nil, ErrRealtimeBeta
+		}
 		// GA uses the channel's Authorization header, never a client credential
 		// subprotocol or beta opt-in, including wildcard header overrides.
 		targetHeader.Del("Sec-WebSocket-Protocol")

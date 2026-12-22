@@ -194,6 +194,9 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 	adaptor := &Adaptor{}
 	adaptor.Init(info)
 	ws, err := channel.DoWssRequest(adaptor, c, info, nil)
+	if err == channel.ErrRealtimeBeta {
+		return "unsupported_realtime_beta"
+	}
 	if err != nil {
 		switch context.Cause(ctx) {
 		case context.DeadlineExceeded:

@@ -32,6 +32,10 @@ func RealtimeTranscription(c *gin.Context) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
+	if channel.RequestsRealtimeBeta(c.Request.Header) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "unsupported_realtime_beta"}})
+		return
+	}
 	defer c.Abort() // never fall through to the chat upgrade
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -50,7 +54,8 @@ func RealtimeTranscription(c *gin.Context) {
 		info.InitChannelMeta(c)
 		info.IsStream = true
 		info.RealtimeTranscription = true
-		info.RequestURLPath = "/v1/realtime?intent=transcription"
+		// Retain all validated query parameters until the GA adaptor removes model.
+		info.RequestURLPath = c.Request.URL.RequestURI()
 		info.ChannelBaseUrl = strings.TrimRight(info.ChannelBaseUrl, "/")
 		code = relayTranscription(c, info, session)
 		if code != "" {
