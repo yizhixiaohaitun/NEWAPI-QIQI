@@ -523,6 +523,13 @@ func (s *ResponsesToChatStreamState) keyForEvent(event *dto.ResponsesStreamRespo
 		return fmt.Sprintf("output:%d", *event.OutputIndex)
 	}
 	if event.Item != nil {
+		// Terminal snapshots omit output_index. Reuse the streamed tool instead of emitting a second call.
+		if key := s.callIDToKey[strings.TrimSpace(event.Item.CallId)]; key != "" {
+			return key
+		}
+		if key := s.itemIDToKey[strings.TrimSpace(event.Item.ID)]; key != "" {
+			return key
+		}
 		if itemID := strings.TrimSpace(event.Item.ID); itemID != "" {
 			return "item:" + itemID
 		}

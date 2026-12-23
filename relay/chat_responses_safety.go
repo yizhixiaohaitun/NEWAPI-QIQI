@@ -2,10 +2,13 @@ package relay
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -28,6 +31,20 @@ func safeChatResponsesBridge(c *gin.Context, info *relaycommon.RelayInfo) bool {
 		return false
 	}
 	allowed := map[string]bool{"prompt_cache_key": true, "model": true, "messages": true, "stream": true, "stream_options": true, "temperature": true, "top_p": true, "max_tokens": true, "max_completion_tokens": true}
+	policy := model_setting.GetGlobalSettings().AutoChatToolsToResponsesPolicy
+	// Capability is opt-in per upstream, not implied by the OpenAI channel type.
+	toolMode := !policy.AllChannels && len(policy.ChannelTypes) == 0 && service.ShouldChatCompletionsUseResponsesPolicy(policy, info.ChannelId, info.ChannelType, info.OriginModelName)
+	if raw, ok := req["tools"]; toolMode && ok {
+		if !safeFunctionList(raw, false) {
+			return false
+		}
+		if choice, ok := req["tool_choice"]; ok && !safeFunctionChoice(choice) {
+			return false
+		}
+		allowed["tools"] = true
+		allowed["tool_choice"] = true
+		allowed["parallel_tool_calls"] = true
+	}
 	for k := range req {
 		if !allowed[k] {
 			return false
@@ -54,6 +71,21 @@ func safeChatResponsesBridge(c *gin.Context, info *relaycommon.RelayInfo) bool {
 		return false
 	}
 	for i, msg := range messages {
+		if toolMode && string(msg["role"]) == `"tool"` {
+			if !onlyFields(msg, "role", "content", "tool_call_id") || !cleanFunctionField(msg["tool_call_id"]) || common.GetJsonType(msg["content"]) != "string" {
+				return false
+			}
+			continue
+		}
+		if calls, ok := msg["tool_calls"]; toolMode && ok {
+			if string(msg["role"]) != `"assistant"` || !onlyFields(msg, "role", "content", "tool_calls") || !safeFunctionList(calls, true) {
+				return false
+			}
+			if v, ok := msg["content"]; ok && string(v) != "null" && common.GetJsonType(v) != "string" {
+				return false
+			}
+			continue
+		}
 		for k := range msg {
 			if k != "role" && k != "content" {
 				return false
@@ -93,6 +125,50 @@ func headerOnlyOverrides(overrides map[string]interface{}) bool {
 	for _, op := range ops {
 		var mode string
 		if json.Unmarshal(op["mode"], &mode) != nil || mode != "pass_headers" {
+			return false
+		}
+	}
+	return true
+}
+
+func onlyFields(obj map[string]json.RawMessage, keys ...string) bool {
+	for key := range obj {
+		if !slices.Contains(keys, key) {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanFunctionField(raw json.RawMessage) bool {
+	var value string
+	return common.Unmarshal(raw, &value) == nil && value != "" && strings.TrimSpace(value) == value
+}
+
+func safeFunctionChoice(raw json.RawMessage) bool {
+	switch string(raw) {
+	case `"auto"`, `"none"`, `"required"`:
+		return true
+	}
+	var obj, fn map[string]json.RawMessage
+	return common.Unmarshal(raw, &obj) == nil && onlyFields(obj, "type", "function") && string(obj["type"]) == `"function"` && common.Unmarshal(obj["function"], &fn) == nil && onlyFields(fn, "name") && cleanFunctionField(fn["name"])
+}
+
+func safeFunctionList(raw json.RawMessage, history bool) bool {
+	var items []map[string]json.RawMessage
+	if common.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		var fn map[string]json.RawMessage
+		if string(item["type"]) != `"function"` || common.Unmarshal(item["function"], &fn) != nil || !cleanFunctionField(fn["name"]) {
+			return false
+		}
+		if history {
+			if !onlyFields(item, "type", "id", "function") || !cleanFunctionField(item["id"]) || !onlyFields(fn, "name", "arguments") || common.GetJsonType(fn["arguments"]) != "string" {
+				return false
+			}
+		} else if !onlyFields(item, "type", "function") || !onlyFields(fn, "name", "description", "parameters", "strict") {
 			return false
 		}
 	}

@@ -291,12 +291,18 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 		for _, tool := range req.Tools {
 			switch tool.Type {
 			case "function":
-				tools = append(tools, map[string]any{
+				fn := map[string]any{
 					"type":        "function",
 					"name":        tool.Function.Name,
 					"description": tool.Function.Description,
-					"parameters":  tool.Function.Parameters,
-				})
+				}
+				if tool.Function.Parameters != nil {
+					fn["parameters"] = tool.Function.Parameters
+				}
+				if tool.Function.Strict != nil {
+					fn["strict"] = *tool.Function.Strict
+				}
+				tools = append(tools, fn)
 			default:
 				// Best-effort: keep original tool shape for unknown types.
 				var m map[string]any

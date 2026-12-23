@@ -33,6 +33,7 @@ func (p ChatCompletionsToResponsesPolicy) IsChannelEnabled(channelID int, channe
 }
 
 type GlobalSettings struct {
+	AutoChatToolsToResponsesPolicy   ChatCompletionsToResponsesPolicy `json:"auto_chat_tools_to_responses_policy"`
 	AutoChatToResponsesEnabled       bool                             `json:"auto_chat_to_responses_enabled"`
 	PassThroughRequestEnabled        bool                             `json:"pass_through_request_enabled"`
 	ThinkingModelBlacklist           []string                         `json:"thinking_model_blacklist"`
