@@ -164,12 +164,13 @@ func sttWrite(t *testing.T, ws *websocket.Conn, frame string) {
 
 // Hand the provider connection to the test so it can hold back either receipt,
 // inject failures and check the actual ordering without timing assertions.
-func sttLink(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
+func sttLink(t *testing.T, key, update string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
 	peer := make(chan *websocket.Conn, 1)
-	path, mapped := sttPath, "vendor-transcribe"
+	path := sttPath
+	name := gjson.Get(update, "session.audio.input.transcription.model").String()
 	if name == "other-transcribe" {
-		path, mapped = "/second"+sttPath, name
+		path = "/second" + sttPath
 	}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, path, r.URL.RequestURI())
@@ -199,7 +200,6 @@ func sttLink(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *
 	require.NotEmpty(t, gjson.Get(created, "session.id").String())
 	require.False(t, gjson.Get(created, "session.audio.input.transcription.model").Exists())
 	require.Empty(t, peer)
-	update := strings.Replace(sttUpdate, "gpt-live-transcribe", name, 1)
 	sttWrite(t, client, update)
 	var ws *websocket.Conn
 	select {
@@ -209,24 +209,27 @@ func sttLink(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *
 	}
 	t.Cleanup(func() { ws.Close() })
 	require.NoError(t, ws.SetReadDeadline(time.Now().Add(5*time.Second)))
-	return client, ws, strings.Replace(update, name, mapped, 1)
+	return client, ws, gjson.Get(created, "session.id").String()
 }
 
-func sttPair(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
+func sttPair(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string, string) {
 	t.Helper()
-	client, ws, want := sttLink(t, key, name, subLeft...)
+	update := strings.Replace(sttUpdate, "gpt-live-transcribe", name, 1)
+	client, ws, id := sttLink(t, key, update, subLeft...)
+	want := strings.Replace(update, "gpt-live-transcribe", "vendor-transcribe", 1)
 	sttWrite(t, ws, sttCreated)
 	request := sttRead(t, ws, "session.update")
 	assert.JSONEq(t, want, request)
 	ack := strings.NewReplacer(`"session.update"`, `"session.updated"`, `"requested"`, `"upstream-receipt"`).Replace(request)
-	return client, ws, ack
+	return client, ws, ack, id
 }
 
 func sttReady(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	client, peer, ack := sttPair(t, key, name, subLeft...)
+	client, peer, ack, id := sttPair(t, key, name, subLeft...)
 	sttWrite(t, peer, ack)
 	got := sttRead(t, client, "session.updated")
+	ack = strings.Replace(ack, `"audio":`, `"id":"`+id+`","audio":`, 1)
 	require.JSONEq(t, strings.Replace(ack, "vendor-transcribe", name, 1), got)
 	return client, peer
 }
@@ -315,6 +318,59 @@ func TestRealtimeTranscriptionHandshake(t *testing.T) {
 			require.JSONEq(t, second, sttRead(t, client, "conversation.item.input_audio_transcription.completed"))
 			sttBalanceCheck(t, 29)
 			sttPosting(t, client, 29, 11, 3)
+		})
+	}
+}
+
+func TestRealtimeTranscriptionLiveOptions(t *testing.T) {
+	for _, delay := range []string{"client-default", "minimal", "low", "medium", "high", "xhigh"} {
+		t.Run(delay, func(t *testing.T) {
+			options := `"languages":["zh-cn","en","yue"],"keywords":["星爱","AC-42"],"delay":"` + delay + `","prompt":"星爱语音测试",`
+			update := strings.Replace(sttUpdate, `"model":`, options+`"model":`, 1)
+			first := strings.Replace(update, `,"turn_detection":null`, "", 1)
+			if delay == "client-default" {
+				// Existing client: no event ID or hints, explicit manual turn detection.
+				update = strings.Replace(sttUpdate, `"event_id":"requested",`, "", 1)
+				first = update
+			}
+			client, peer, id := sttLink(t, "fixturestt", first)
+			sttWrite(t, peer, sttCreated)
+			request := sttRead(t, peer, "session.update")
+			require.JSONEq(t, strings.Replace(update, "gpt-live-transcribe", "vendor-transcribe", 1), request)
+			ack := strings.NewReplacer(`"session.update"`, `"session.updated"`, "gpt-live-transcribe", "vendor-transcribe", `,"turn_detection":null`, "").Replace(update)
+			sttWrite(t, peer, ack)
+			got := sttRead(t, client, "session.updated")
+			expected := strings.Replace(update, `"session.update"`, `"session.updated"`, 1)
+			require.JSONEq(t, strings.Replace(expected, `"audio":`, `"id":"`+id+`","audio":`, 1), got)
+
+			// A live provider emits text before the user finishes speaking.
+			sttWrite(t, client, sttAppend)
+			require.JSONEq(t, sttAppend, sttRead(t, peer, "input_audio_buffer.append"))
+			sttWrite(t, peer, sttDelta)
+			require.JSONEq(t, sttDelta, sttRead(t, client, "conversation.item.input_audio_transcription.delta"))
+			sttPush(t, client, peer) // another append, then the manual commit
+			for _, frame := range []string{sttCommitted, sttCompleted} {
+				sttWrite(t, peer, frame)
+				require.JSONEq(t, frame, sttRead(t, client, gjson.Get(frame, "type").String()))
+			}
+			sttPosting(t, client, 20, 8, 2)
+			sttClosed(t, peer)
+		})
+	}
+}
+
+func TestRealtimeTranscriptionLanguageCompatibility(t *testing.T) {
+	for _, name := range []string{"gpt-live-transcribe", "other-transcribe"} {
+		t.Run(name, func(t *testing.T) {
+			update := strings.NewReplacer("gpt-live-transcribe", name, `"model":`, `"language":"en","model":`).Replace(sttUpdate)
+			client, peer, _ := sttLink(t, "fixturestt", update)
+			sttWrite(t, peer, sttCreated)
+			if name == "gpt-live-transcribe" {
+				update = strings.NewReplacer(name, "vendor-transcribe", `"language":"en"`, `"languages":["en"]`).Replace(update)
+			}
+			require.JSONEq(t, update, sttRead(t, peer, "session.update"))
+			require.NoError(t, client.Close())
+			sttClosed(t, peer)
 		})
 	}
 }
@@ -474,7 +530,8 @@ func TestRealtimeTranscriptionDenied(t *testing.T) {
 		{"token-denied", "limitedstt", "", strings.Replace(sttUpdate, "gpt-live-transcribe", "other-transcribe", 1), "permission_denied"},
 		{"no-channel", "fixturestt", "", strings.Replace(sttUpdate, "gpt-live-transcribe", "unavailable", 1), "model_not_found"},
 		{"low-quota", "poorstt", "", sttUpdate, "insufficient_quota"},
-		{"no-vad-setting", "fixturestt", "", strings.Replace(sttUpdate, `,"turn_detection":null`, "", 1), "invalid_model"},
+		{"server-vad", "fixturestt", "", strings.Replace(sttUpdate, `null`, `{"type":"server_vad"}`, 1), "invalid_request_error"},
+		{"semantic-vad", "fixturestt", "", strings.Replace(sttUpdate, `null`, `{"type":"semantic_vad"}`, 1), "invalid_request_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := sttConnect(t, srv, tc.key, sttPath+tc.query)
@@ -482,6 +539,20 @@ func TestRealtimeTranscriptionDenied(t *testing.T) {
 			sttWrite(t, client, tc.first)
 			frame := sttRead(t, client, "error")
 			assert.Equal(t, tc.code, gjson.Get(frame, "error.code").String())
+			sttClosed(t, client)
+		})
+	}
+	for _, options := range []string{
+		`"languages":"en"`, `"languages":["en",null]`, `"languages":["bad tag"]`, `"languages":null`,
+		`"language":"en","languages":["en"]`, `"keywords":["a\nb"]`, `"keywords":["a\rb"]`,
+		`"keywords":["<foo"]`, `"keywords":["bar>"]`, `"keywords":[{"model":"other"}]`, `"keywords":false`,
+		`"delay":"slow"`, `"delay":1`, `"delay":"low","delay":"high"`, `"prompt":{}`, `"extra":true`,
+	} {
+		t.Run(options, func(t *testing.T) {
+			client := sttConnect(t, srv, "fixturestt", sttPath)
+			sttRead(t, client, "session.created")
+			sttWrite(t, client, strings.Replace(sttUpdate, `"model":`, options+`,"model":`, 1))
+			require.Equal(t, "invalid_request_error", gjson.Get(sttRead(t, client, "error"), "error.code").String())
 			sttClosed(t, client)
 		})
 	}
@@ -513,7 +584,7 @@ func TestRealtimeTranscriptionNotReady(t *testing.T) {
 			if stage == "timeout" {
 				key = "shortstt"
 			}
-			client, peer, ack := sttPair(t, key, "gpt-live-transcribe")
+			client, peer, ack, _ := sttPair(t, key, "gpt-live-transcribe")
 			switch stage {
 			case "duplicate-created":
 				sttWrite(t, peer, sttCreated)
@@ -759,7 +830,7 @@ func TestRealtimeTranscriptionWaitForUpdate(t *testing.T) {
 }
 
 func TestRealtimeTranscriptionWrongProviderSession(t *testing.T) {
-	client, peer, _ := sttLink(t, "fixturestt", "gpt-live-transcribe")
+	client, peer, _ := sttLink(t, "fixturestt", sttUpdate)
 	sttWrite(t, peer, `{"type":"session.created","session":{"type":"realtime"}}`)
 	sttRead(t, client, "error")
 	sttClosed(t, peer)
@@ -768,7 +839,8 @@ func TestRealtimeTranscriptionWrongProviderSession(t *testing.T) {
 }
 
 func TestRealtimeTranscriptionSessionIdentity(t *testing.T) {
-	client, peer, want := sttLink(t, "fixturestt", "gpt-live-transcribe")
+	client, peer, _ := sttLink(t, "fixturestt", sttUpdate)
+	want := strings.Replace(sttUpdate, "gpt-live-transcribe", "vendor-transcribe", 1)
 	sttWrite(t, peer, `{"type":"session.created","session":{"type":"transcription","id":"session-a"}}`)
 	require.JSONEq(t, want, sttRead(t, peer, "session.update"))
 	wrongSession := strings.NewReplacer(`"session.update"`, `"session.updated"`, `"audio":`, `"id":"session-b","audio":`).Replace(want)

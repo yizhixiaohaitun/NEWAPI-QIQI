@@ -109,12 +109,58 @@ func uniqueConfig(obj gjson.Result, depth int) bool {
 	return ok
 }
 
+// Check the shape of language hints locally; the provider decides which
+// ISO codes and regional variants are supported by the selected model.
+var transcriptionLanguage = regexp.MustCompile(`^[a-zA-Z]{2,3}(-[a-zA-Z]{2})?$`)
+
+func (config sttEvent) validTranscriptionOptions() bool {
+	if config == nil || !config.only("model", "language", "languages", "prompt", "keywords", "delay") {
+		return false
+	}
+	if prompt, present := config["prompt"]; present {
+		if _, ok := prompt.(string); !ok {
+			return false
+		}
+	}
+	if _, singular := config["language"]; singular {
+		if _, plural := config["languages"]; plural || !transcriptionLanguage.MatchString(config.str("language")) {
+			return false
+		}
+	}
+	if _, present := config["delay"]; present {
+		switch config.str("delay") {
+		case "minimal", "low", "medium", "high", "xhigh":
+		default:
+			return false
+		}
+	}
+	for _, key := range []string{"languages", "keywords"} {
+		raw, present := config[key]
+		if !present {
+			continue
+		}
+		values, ok := raw.([]any)
+		if !ok {
+			return false
+		}
+		for _, value := range values {
+			text, ok := value.(string)
+			if !ok || strings.TrimSpace(text) == "" || strings.ContainsAny(text, "<>\r\n") {
+				return false
+			}
+			if key == "languages" && !transcriptionLanguage.MatchString(text) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (e sttEvent) config() sttEvent {
 	session := e.child("session")
 	input := session.child("audio").child("input")
 	format := input.child("format")
-	vad, present := input["turn_detection"]
-	if session["type"] != "transcription" || !present || vad != nil || format["type"] != "audio/pcm" || format["rate"] != json.Number("24000") {
+	if session["type"] != "transcription" || input["turn_detection"] != nil || format["type"] != "audio/pcm" || format["rate"] != json.Number("24000") {
 		return nil
 	}
 	return input.child("transcription")
@@ -145,13 +191,15 @@ func (s *TranscriptionSession) Negotiate(queryModel string) string {
 	config := s.update.config()
 	if !s.update.only("type", "event_id", "session") || !session.only("type", "audio", "include") || !audio.only("input") ||
 		!input.only("format", "noise_reduction", "transcription", "turn_detection") || !input.child("format").only("type", "rate") ||
-		!config.only("model", "language", "prompt") {
+		!config.validTranscriptionOptions() {
 		return invalidTranscription
 	}
 	s.Model = config.str("model")
 	if !transcriptionModel.MatchString(s.Model) || strings.HasPrefix(strings.ToLower(s.Model), "sk-") || (queryModel != "" && s.Model != queryModel) {
 		return "invalid_model"
 	}
+	// Omission is allowed, but never let a provider default turn on VAD.
+	input["turn_detection"] = nil
 	_ = s.client.SetReadDeadline(time.Time{})
 	return ""
 }
@@ -208,6 +256,7 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 	}
 	defer ws.Close()
 	go read(ws, false)
+	live := s.Model == "gpt-live-transcribe" || info.UpstreamModelName == "gpt-live-transcribe"
 	var upstreamID string
 	sentUpdate := false
 	for {
@@ -252,7 +301,13 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 					return upstreamFailure
 				}
 				upstreamID = event.child("session").str("id")
-				s.update.config()["model"] = info.UpstreamModelName
+				config := s.update.config()
+				config["model"] = info.UpstreamModelName
+				// Older clients send one language. Live only accepts the plural form.
+				if language, ok := config["language"].(string); live && ok {
+					config["languages"] = []string{language}
+					delete(config, "language")
+				}
 				if s.update.write(ws) != nil {
 					return upstreamFailure
 				}
@@ -266,11 +321,15 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 				if kind != "session.updated" || config["model"] != info.UpstreamModelName || wrongSession || ctx.Err() != nil || !uniqueConfig(gjson.ParseBytes(f.data), 0) {
 					return upstreamFailure
 				}
+				input := session.child("audio").child("input")
+				if _, explicit := input["turn_detection"]; !explicit && !live {
+					return upstreamFailure
+				}
+				// Keep the client-facing handshake stable even when Live omits nulls or the ID.
+				input["turn_detection"] = nil
 				config["model"] = s.Model
 				delete(session, "client_secret")
-				if _, ok := session["id"]; ok {
-					session["id"] = s.id
-				}
+				session["id"] = s.id
 				info.SetFirstResponseTime()
 				timer.Reset(120 * time.Second)
 				s.ready.Store(true)
