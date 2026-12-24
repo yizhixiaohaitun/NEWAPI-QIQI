@@ -429,6 +429,20 @@ func UsesRealtimeTranscriptionGA(info *common.RelayInfo) bool {
 	return err == nil && strings.EqualFold(endpoint.Hostname(), "api.openai.com")
 }
 
+// UsesRealtimeGA is only for conversation WebSockets, never the calls API
+// or the separately negotiated transcription socket.
+func UsesRealtimeGA(info *common.RelayInfo) bool {
+	if info == nil || info.ChannelMeta == nil || info.ChannelType != constant2.ChannelTypeOpenAI || info.RelayMode != constant.RelayModeRealtime || info.RealtimeTranscription {
+		return false
+	}
+	path, _, _ := strings.Cut(info.RequestURLPath, "?")
+	if path != "/v1/realtime" {
+		return false
+	}
+	endpoint, err := url.Parse(info.ChannelBaseUrl)
+	return info.ChannelOtherSettings.RealtimeGA || info.ChannelBaseUrl == "" || (err == nil && strings.EqualFold(endpoint.Hostname(), "api.openai.com"))
+}
+
 func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*websocket.Conn, error) {
 	fullRequestURL, err := a.GetRequestURL(info)
 	if err != nil {
@@ -454,8 +468,9 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		requestContext = info.UpstreamContext
 	}
 	dialer := *websocket.DefaultDialer
-	if UsesRealtimeTranscriptionGA(info) {
-		if RequestsRealtimeBeta(targetHeader) {
+	ga := UsesRealtimeGA(info)
+	if ga || UsesRealtimeTranscriptionGA(info) {
+		if !ga && RequestsRealtimeBeta(targetHeader) {
 			return nil, ErrRealtimeBeta
 		}
 		// GA uses the channel's Authorization header, never a client credential
@@ -464,7 +479,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		targetHeader.Del("OpenAI-Beta")
 		targetHeader.Del("Content-Type")
 	}
-	if info != nil && info.RealtimeTranscription {
+	if ga || (info != nil && info.RealtimeTranscription) {
 		// Gorilla only checks cancellation while dialing TCP. Also interrupt
 		// a stalled TLS or HTTP Upgrade if the downstream disappears.
 		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {

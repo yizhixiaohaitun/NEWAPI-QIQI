@@ -38,4 +38,4 @@
 
 ## 旧协议
 
-显式旧版 `OpenAI-Beta: realtime=v1` 或 `openai-beta.realtime-v1` 子协议在客户端升级前返回 HTTP 400；若渠道头覆盖在选路后才引入上述标记，客户端收到 `unsupported_realtime_beta` 错误事件。两者均不会连接上游。请移除旧版标记并按 GA 格式发送；不要给未知上游打开该开关。普通 Realtime 继续保留其现有 Beta 行为。
+显式旧版 `OpenAI-Beta: realtime=v1` 或 `openai-beta.realtime-v1` 子协议在客户端升级前返回 HTTP 400；若渠道头覆盖在选路后才引入上述标记，客户端收到 `unsupported_realtime_beta` 错误事件。两者均不会连接上游。请移除旧版标记并按 GA 格式发送；不要给未知上游打开该开关。普通对话的协议选择、WebRTC 及图片输入另见 [Realtime GA 对话接入](realtime-ga.md)，与本转写开关独立。

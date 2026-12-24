@@ -344,6 +344,11 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 }
 
 func TokenAuth() func(c *gin.Context) {
+	return tokenAuth(model.ValidateUserToken)
+}
+
+// Scoped relay credentials must pass the same IP, account and group checks.
+func tokenAuth(validate func(string) (*model.Token, error)) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		// 先检测是否为ws
 		if c.Request.Header.Get("Sec-WebSocket-Protocol") != "" {
@@ -399,7 +404,7 @@ func TokenAuth() func(c *gin.Context) {
 			parts = strings.Split(key, "-")
 			key = parts[0]
 		}
-		token, err := model.ValidateUserToken(key)
+		token, err := validate(key)
 		if token != nil {
 			id := c.GetInt("id")
 			if id == 0 {

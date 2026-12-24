@@ -12,7 +12,18 @@ func CORS() gin.HandlerFunc {
 	config.AllowCredentials = true
 	config.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
 	config.AllowHeaders = []string{"*"}
-	return cors.New(config)
+	standard := cors.New(config)
+	// Fetch does not include Authorization in the wildcard for a preflight.
+	// Explicitly allow it for browser SDP negotiation only.
+	config.AllowHeaders = []string{"*", "Authorization", "Content-Type"}
+	realtime := cors.New(config)
+	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/v1/realtime/calls" || c.Request.URL.Path == "/v1/realtime/client_secrets" {
+			realtime(c)
+			return
+		}
+		standard(c)
+	}
 }
 
 func Version() gin.HandlerFunc {

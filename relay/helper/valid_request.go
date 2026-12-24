@@ -120,6 +120,15 @@ func GetAndValidateEmbeddingRequest(c *gin.Context, relayMode int) (*dto.Embeddi
 // overflow the conversion and corrupt billing.
 const maxTokensLimit = math.MaxInt32 / 2
 
+// ValidRealtimeMaxTokens expects a JSON literal, not a decoded string.
+func ValidRealtimeMaxTokens(raw string) bool {
+	if raw == `"inf"` {
+		return true
+	}
+	var n uint
+	return common.UnmarshalJsonStr(raw, &n) == nil && n > 0 && n <= maxTokensLimit
+}
+
 func exceedsMaxTokensLimit(values ...*uint) bool {
 	for _, v := range values {
 		if lo.FromPtrOr(v, uint(0)) > maxTokensLimit {

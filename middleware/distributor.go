@@ -34,6 +34,16 @@ func Distribute() func(c *gin.Context) {
 	return distribute("", (*gin.Context).Next, abortWithOpenAiMessage)
 }
 
+// DistributeRealtime selects a channel using the model in the validated session,
+// not the request's top-level body (which may be raw SDP).
+func DistributeRealtime(c *gin.Context, name string, serve gin.HandlerFunc) {
+	if name == "" {
+		abortWithOpenAiMessage(c, http.StatusBadRequest, "session.model is required")
+		return
+	}
+	distribute(name, serve, abortWithOpenAiMessage)(c)
+}
+
 // DistributeTranscription uses the same routing policy after a WS upgrade.
 // Neither an HTTP error body nor Gin's normal relay (a second upgrade) is valid here.
 func DistributeTranscription(c *gin.Context, name string, serve gin.HandlerFunc) int {
@@ -47,13 +57,13 @@ func DistributeTranscription(c *gin.Context, name string, serve gin.HandlerFunc)
 	return status
 }
 
-func distribute(transcriptionModel string, next gin.HandlerFunc, reject func(*gin.Context, int, string, ...types.ErrorCode)) func(c *gin.Context) {
+func distribute(sessionModel string, next gin.HandlerFunc, reject func(*gin.Context, int, string, ...types.ErrorCode)) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var channel *model.Channel
 		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
-		modelRequest, shouldSelectChannel := &ModelRequest{Model: transcriptionModel}, true
+		modelRequest, shouldSelectChannel := &ModelRequest{Model: sessionModel}, true
 		var err error
-		if transcriptionModel == "" {
+		if sessionModel == "" {
 			modelRequest, shouldSelectChannel, err = getModelRequest(c)
 			if err != nil {
 				reject(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
@@ -61,7 +71,7 @@ func distribute(transcriptionModel string, next gin.HandlerFunc, reject func(*gi
 			}
 		}
 		// A channel pin must not bypass the model permission on late-bound requests.
-		if !ok || transcriptionModel != "" {
+		if !ok || sessionModel != "" {
 			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
 			if modelLimitEnable {
 				s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
@@ -97,7 +107,7 @@ func distribute(transcriptionModel string, next gin.HandlerFunc, reject func(*gi
 				reject(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled))
 				return
 			}
-			if transcriptionModel != "" && !model.IsChannelEnabledForGroupModel(common.GetContextKeyString(c, constant.ContextKeyUsingGroup), transcriptionModel, id) {
+			if sessionModel != "" && !model.IsChannelEnabledForGroupModel(common.GetContextKeyString(c, constant.ContextKeyUsingGroup), sessionModel, id) {
 				reject(c, http.StatusForbidden, "model unavailable on pinned channel")
 				return
 			}
@@ -195,12 +205,12 @@ func distribute(transcriptionModel string, next gin.HandlerFunc, reject func(*gi
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		if apiErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); apiErr != nil && transcriptionModel != "" {
+		if apiErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); apiErr != nil && sessionModel != "" {
 			reject(c, http.StatusServiceUnavailable, "channel unavailable")
 			return
 		}
 		next(c)
-		if transcriptionModel != "" && c.IsAborted() {
+		if sessionModel != "" && c.IsAborted() {
 			return
 		}
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {

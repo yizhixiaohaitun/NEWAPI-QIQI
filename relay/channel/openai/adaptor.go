@@ -128,6 +128,9 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	if info.RelayMode == relayconstant.RelayModeRealtime {
+		if info.ChannelBaseUrl == "" && channel.UsesRealtimeGA(info) {
+			info.ChannelBaseUrl = constant.ChannelBaseURLs[constant.ChannelTypeOpenAI]
+		}
 		if strings.HasPrefix(info.ChannelBaseUrl, "https://") {
 			baseUrl := strings.TrimPrefix(info.ChannelBaseUrl, "https://")
 			baseUrl = "wss://" + baseUrl
@@ -200,6 +203,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			info.RelayMode != relayconstant.RelayModeResponsesCompact {
 			return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 		}
+		if channel.UsesRealtimeGA(info) {
+			return strings.TrimRight(info.ChannelBaseUrl, "/") + "/v1/realtime?model=" + url.QueryEscape(info.UpstreamModelName), nil
+		}
 		fullURL := relaycommon.GetFullRequestURL(info.ChannelBaseUrl, info.RequestURLPath, info.ChannelType)
 		if channel.UsesRealtimeTranscriptionGA(info) {
 			parsed, err := url.Parse(fullURL)
@@ -235,7 +241,7 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 			}
 		}
 	}
-	if info.RelayMode == relayconstant.RelayModeRealtime && !info.RealtimeTranscription {
+	if info.RelayMode == relayconstant.RelayModeRealtime && !info.RealtimeTranscription && !channel.UsesRealtimeGA(info) {
 		swp := c.Request.Header.Get("Sec-WebSocket-Protocol")
 		if swp != "" {
 			items := []string{

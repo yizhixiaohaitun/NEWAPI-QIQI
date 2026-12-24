@@ -24,6 +24,11 @@ import (
 // only supplies the routing model *after* receiving session.created.
 func RealtimeTranscription(c *gin.Context) {
 	q, err := url.ParseQuery(c.Request.URL.RawQuery)
+	// A sideband connection needs a verified call owner and channel binding.
+	if q.Has("call_id") {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "unsupported_call_id", "message": "Realtime sideband is not supported."}})
+		return
+	}
 	if !q.Has("intent") && err == nil {
 		return
 	}

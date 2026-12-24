@@ -69,6 +69,11 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router := router.Group("/v1")
 	relayV1Router.Use(middleware.RouteTag("relay"))
 	relayV1Router.Use(middleware.SystemPerformanceCheck())
+	// SDP includes ICE credentials, and the issuance response contains a secret.
+	// Keep both out of the body audit, but use the normal user and rate gates.
+	rtc := relayV1Router.Group("/realtime", middleware.RealtimeTokenAuth, middleware.ModelRequestRateLimit())
+	rtc.POST("/client_secrets", controller.RealtimeClientSecret)
+	rtc.POST("/calls", controller.RealtimeCall)
 	relayV1Router.Use(middleware.TokenAuth())
 	relayV1Router.Use(middleware.ContextRequestAudit())
 	relayV1Router.Use(middleware.ModelRequestRateLimit())

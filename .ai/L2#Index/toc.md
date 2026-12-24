@@ -113,6 +113,12 @@ ZERO 是以文件夹路径为唯一主体的命名规范框架（路径为王）
 - **异步边界**：`controller/relay.go` 标记新任务 `BillingSnapshotCaptured`，`service/task_billing.go` 对新任务持久化的零模型/分组倍率不回退当前值，旧任务无此标记时保留历史查找；`service/task_polling.go` 的 adaptor 非零返回值是最终额度，现有生产 adaptor 均返回零，不在此分支二次打折。
 - **回归入口**：`setting/ratio_setting/festival_discount_test.go`、`relay/helper/price_test.go`、`relay/helper/festival_retry_test.go`、`service/festival_discount_test.go`、`service/task_billing_test.go`、`pkg/billingexpr/billingexpr_test.go`；聚焦运行 `go test ./setting/ratio_setting ./types ./pkg/billingexpr ./relay/helper ./service ./controller ./relay`。
 
+### OpenAI Realtime GA 对话与 WebRTC
+
+- `GET /v1/realtime?model=…` → `relay/websocket.go` → `relay/channel/openai/realtime_ga*.go`：对话事件、图片、音频和用量回执；`service/realtime_ga.go` / `service/quota.go` 按模态累计预留和结算。官方 OpenAI 或 `settings.realtime_ga` 开启的 OpenAI 兼容渠道。
+- `router/relay-router.go` → `middleware/realtime_auth.go` → `controller/realtime_call*.go`：POST `/v1/realtime/client_secrets` 签发进程内短期凭证，`/v1/realtime/calls` 交换 SDP，`service/realtime_call.go` 按次结算。`settings.realtime_webrtc` 默认关闭，不能按直连媒体的 token 计费。
+- 配置、限制与回退：`docs/channel/realtime-ga.md`。`go test ./router ./middleware -run TestRealtime -count=1`；`go test -tags rtc_browser ./router -run ^TestRealtimeWebRTCChrome$ -count=1 -v` 调用 `router/testdata/realtime/peer.py`，用 Chrome 双端回环核验此功能的浏览器协商、数据通道和单帧图片回执。
+
 ### OpenAI 实时听写（手动分轮）
 
 - `router/relay-router.go` → `controller/realtime_transcription.go`：仅 `GET /v1/realtime?intent=transcription` 在鉴权、限流后先建立待配置网关会话；从 `session.update.session.audio.input.transcription.model` 取模型，复用 `middleware/distributor.go` 的权限、选路与渠道配置。普通 `?model=` 对话和批量转写走原入口。

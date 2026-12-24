@@ -147,6 +147,7 @@ type RelayInfo struct {
 	ShouldIncludeUsage     bool
 	DisablePing            bool // 是否禁止向下游发送自定义 Ping
 	RealtimeTranscription  bool
+	RealtimeGA             bool // conversation WebSocket with a single growing billing hold
 	ClientWs               *websocket.Conn
 	TargetWs               *websocket.Conn
 	InputAudioFormat       string

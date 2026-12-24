@@ -1,0 +1,80 @@
+# OpenAI Realtime GA 对话接入
+
+这是 New API 的网关协议支持。需要支持对应协议的 OpenAI 类型渠道和模型；不把普通聊天模型自动变成实时模型。不改客户端采集方式。
+
+| 需要的能力 | 入口 | 前置条件 |
+| --- | --- | --- |
+| 服务端实时对话，网关转发事件 | `GET /v1/realtime?model=<公开名>`，升级 WebSocket | 官方 OpenAI 地址，或已确认 GA 兼容的渠道；按量倍率 |
+| 浏览器实时通话，媒体直连 | `POST /v1/realtime/client_secrets` → `POST /v1/realtime/calls` | 渠道单独开启 WebRTC，模型按次计价 |
+| 服务端代浏览器交换 SDP | `POST /v1/realtime/calls`，multipart | 同上，无需先领临时凭证 |
+| 仅听写 | `GET /v1/realtime?intent=transcription` | 见 [GA 转写](realtime-transcription-ga.md) |
+
+## 开通和回退
+
+渠道管理 API 的 `settings` 是 **JSON 字符串**（复数，不是代理所在的 `setting`）。保留其他字段，按需合并下列布尔值；示例展示的是解码后的对象：
+
+```json
+{"realtime_ga":true,"realtime_webrtc":true}
+```
+
+- `realtime_ga`：官方 OpenAI WebSocket 对话默认使用 GA，不发送 Beta 标记。其他 OpenAI 兼容渠道确认支持后才打开；关闭后回到原有 WebSocket 路径。Azure 和独立的 `realtime_transcription_ga` 不变。
+- `realtime_webrtc`：**包括官方地址在内都默认关闭**，关闭后不接受新通话。只适用于 OpenAI 类型，使用 HTTPS 基址（本地测试允许回环 IP 的 HTTP），支持渠道代理、组织和模型映射。不要配置请求头覆盖、参数覆盖或渠道系统提示；无法保证执行这些策略的渠道将拒绝协商。多渠道分发时请给公开模型配置一致的通道能力。
+- **建议用两个公开别名**，例如 `voice-ws` 按量、`voice-rtc` 按次，通过 `model_mapping` 映射到同一个上游实时模型。模型权限、选路、计价按公开名，发送给上游的 `model` 使用映射后的名字。不要为打开 WebRTC 而改掉已有按量模型的定价。
+
+## WebSocket 对话与图片
+
+服务端以 `Authorization: Bearer <New API 令牌>` 连接 `wss://<网关>/v1/realtime?model=voice-ws`。以下每个 JSON 各发一帧；先等 `session.created`，再发 `session.update`，等配置确认后再提交内容。示例使用手动轮次，图片占位串替换为实际 PNG 的 Base64。不要加 `OpenAI-Beta: realtime=v1`。
+
+```jsonl
+{"type":"session.update","session":{"type":"realtime","output_modalities":["audio"],"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":null},"output":{"voice":"marin"}}}}
+{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"图里有什么？"},{"type":"input_image","image_url":"data:image/png;base64,<BASE64>"}]}}
+{"type":"response.create"}
+```
+
+语音可用 `input_audio_buffer.append` 后 `input_audio_buffer.commit`，手动轮次再发 `response.create`；接收 `response.output_audio.delta`、`response.done` 等事件。GA 对话按上游用量回执累加，需使用正常的正倍率按量计费；检查模型、音频、图片、输出和缓存倍率。没有可信的用量回执时不要用兼容上游开通对话。按次或阶梯表达式不是该 WS 模式的计价方式。
+
+当客户端在生成中断开时，网关会尝试取消已知的响应，最多等 2 秒接收最后的 `response.done`。按响应 ID 去重；取消且用量为零的会话退预扣。用量只取实际收到的 `response.done.usage`，上游失联或漏报可能产生未计入的成本。余额不足以追加预扣时终止会话，实扣不超过已预留金额，差额在消费日志标记。额外单独收费的输入转写、工具等不包含在该回执内，开通前请核算；独立听写请使用专用转写入口。
+
+视觉指客户端主动发送 `input_image` 单帧，不是把连续摄像头视频轨交给模型，也不会自动打开任何采集设备。是否看得懂、是否支持某种音色取决于模型。
+
+## 浏览器 WebRTC
+
+**应用后端**验证自己的用户后，持 New API 长期令牌向网关发 `POST /v1/realtime/client_secrets`，`Content-Type: application/json`：
+
+```json
+{"expires_after":{"anchor":"created_at","seconds":60},"session":{"type":"realtime","model":"voice-rtc","audio":{"output":{"voice":"marin"}}}}
+```
+
+返回顶层字段 `value`（`ek_` 开头）、`expires_at`（Unix 秒）和 `session`。只将 `value` 及必要的过期时间交给浏览器。`session` 是本机已接受的初始配置和本地会话标识，不是上游实例；提供方最终校验及默认值以建连后的 `session.created` 为准。不要把长期令牌、上游密钥、私有指令或工具凭据放进网页。
+
+**浏览器**在本地 `pc`（RTCPeerConnection）上添加用户许可的音频轨或接收方向，创建数据通道，再把 SDP 发回**同一网关**：
+
+```js
+const events = pc.createDataChannel('oai-events');
+const offer = await pc.createOffer();
+await pc.setLocalDescription(offer);
+const answer = await fetch(`${gateway}/v1/realtime/calls`, {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${value}`, 'Content-Type': 'application/sdp' },
+  body: pc.localDescription.sdp,
+});
+if (!answer.ok) throw new Error((await answer.json()).error.message);
+await pc.setRemoteDescription({type:'answer', sdp:await answer.text()});
+```
+
+成功为 200/201 和原始 `application/sdp`；可读取规范化的 `Location`（若提供）。`events` 打开后可用 `events.send(JSON.stringify(event))` 传上述图文和控制事件；音频走媒体轨。网页应自行处理 `pc.ontrack`、错误及关闭。一个会话不要同时提交两种建连请求。
+
+**另一种方式**：在应用后端用长期令牌直接 POST `/v1/realtime/calls`。`multipart/form-data` 使用 `sdp`（offer）和 `session`（上例内层对象的 JSON 字符串），支持普通 FormData 字段和 SDK 的类型化文件部件。若只有原始 `application/sdp` 且使用长期令牌，带 `?model=voice-rtc`。网关要求明确路由模型，不猜默认模型。会话上限 64 KiB，单份 SDP 上限 128 KiB。WebRTC 只支持 `type: realtime`，不支持独立转写、SIP 操作或 `?call_id=` 旁路接入。
+
+### 凭证与费用
+
+- 本地 `ek_` 不是 OpenAI 密钥，不能拿到 OpenAI、其他接口或 WS 上用。默认有效 600 秒，可配 10–7200 秒。签发不扣费；同一凭证可在有效期内多次建连，每次单独计费。不可用另一份 session 覆盖签发配置。数据通道直连后，后续会话更新由上游处理，不应把初始指令当成不可变的权限控制。
+- 凭证仅存单进程内存，重启失效，多副本要将签发与使用路由到同一进程。每用户最多 32 个、全进程最多 1024 个未过期凭证。每次建连重新查父令牌、账号、IP、分组、模型权限、渠道、价格和额度；注意应用后端与浏览器出口 IP 可能不同。撤销凭证或关渠道不能切断已直连的媒体。
+- 网关看不到后续直连媒体的完整用量。必须显式配置正的按次价格 `ModelPrice`，按现有分组/折扣计算并足额预扣，收到通过基本 SDP 格式检查的上游成功应答后结算一次；上游拒绝、协议错误等未取得应答时退回预扣，不跟随重定向。**计费点不是连通 ICE 或首次说话**：客户端断网、播放失败或通话时长不会改变该笔费用。不要依赖前端自报 token 计费；开通前按上游最长会话成本评估风险。只写按次消费记录，不记录 SDP 或临时凭证正文。
+- `401` 重新签发并检查父令牌、过期及实例；`403` 检查模型权限、IP 和额度；`400/415` 核对会话与请求类型；`429` 检查速率和凭证数量；`503 webrtc_requires_call_price` 检查按次价格；`503 webrtc_unavailable` 检查渠道；`502` 检查上游是否支持 GA、SDP 及其响应类型。
+
+## 本机复验
+
+- `go test ./router ./middleware -run 'TestRealtime' -count=1`：真实网关路由、内存 SQLite、本机测试上游，含既有转写。
+- `go test -tags rtc_browser ./router -run '^TestRealtimeWebRTCChrome$' -count=1 -v`：可选，需要 `python`、Playwright Python 和已安装的 Chrome。`router/realtime_chrome_test.go` 调用 `router/testdata/realtime/peer.py`，用两个真实的 RTCPeerConnection 和本机上游验证跨域、SDP、DataChannel 发图与回执，不打开摄像头或麦克风，不访问真实模型。
+- 参考：[官方 WebRTC 指南](https://developers.openai.com/api/docs/guides/realtime-webrtc)、[Calls SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/calls.ts)、[Client Secrets SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/client-secrets.ts)。

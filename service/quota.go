@@ -168,6 +168,10 @@ func ReserveTranscriptionUsage(info *relaycommon.RelayInfo, usage *dto.RealtimeU
 		return nil
 	}
 	quota, _ := realtimeCharge(info, info.OriginModelName, usage)
+	return reserveRealtimeQuota(info, quota)
+}
+
+func reserveRealtimeQuota(info *relaycommon.RelayInfo, quota int) error {
 	if info.QuotaClamp != nil {
 		return info.QuotaClamp
 	}
@@ -188,6 +192,9 @@ func ReserveTranscriptionUsage(info *relaycommon.RelayInfo, usage *dto.RealtimeU
 }
 
 func realtimeCharge(relayInfo *relaycommon.RelayInfo, modelName string, usage *dto.RealtimeUsage) (int, *billingexpr.TieredResult) {
+	if relayInfo.RealtimeGA {
+		return realtimeGACharge(relayInfo, usage), nil
+	}
 	params := billingexpr.TokenParams{P: float64(usage.InputTokens), C: float64(usage.OutputTokens), Len: float64(usage.InputTokens)}
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil && relayInfo.RealtimeTranscription {
 		params = BuildTieredTokenParams(&dto.Usage{PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens, PromptTokensDetails: usage.InputTokenDetails, CompletionTokenDetails: usage.OutputTokenDetails}, false, billingexpr.UsedVars(snap.ExprString))
@@ -257,7 +264,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// record all the consume log even if quota is 0
-	transcription := relayInfo.RealtimeTranscription && relayInfo.Billing != nil
+	reserved := (relayInfo.RealtimeTranscription || relayInfo.RealtimeGA) && relayInfo.Billing != nil
 	posted := quota == 0
 	if totalTokens == 0 {
 		// in this case, must be some error happened
@@ -266,23 +273,23 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logContent += "（可能是上游超时）"
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
-	} else if !transcription {
+	} else if !reserved {
 		posted = model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	// Transcription reserves both funding and token before each final (or
+	// Metered sessions reserve both funding and token before each final (or
 	// on disconnect for partial text). Never bypass a refused reservation
 	// with an unchecked positive Settle delta. Keep the full usage for audit.
 	expectedQuota := quota
-	if transcription {
+	if reserved {
 		quota = min(quota, relayInfo.Billing.GetPreConsumedQuota())
 	}
 	settleErr := SettleBilling(ctx, relayInfo, quota)
 	if settleErr != nil {
 		posted = false
 		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
-		if transcription && relayInfo.Billing.NeedsRefund() {
+		if reserved && relayInfo.Billing.NeedsRefund() {
 			// Failed to release excess funding. A token-only error after a
 			// successful funding adjustment must not undo that adjustment.
 			quota = relayInfo.Billing.GetPreConsumedQuota()
@@ -295,14 +302,24 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
-	if transcription && (settleErr != nil || expectedQuota != quota) {
+	if relayInfo.RealtimeGA {
+		other["realtime_ga"] = true
+		other["image_input"] = usage.InputTokenDetails.ImageTokens
+		other["image_ratio"] = relayInfo.PriceData.ImageRatio
+		other["cache_tokens"] = usage.InputTokenDetails.CachedTokens
+		other["cache_ratio"] = relayInfo.PriceData.CacheRatio
+		other["completion_ratio"] = relayInfo.PriceData.CompletionRatio
+		other["audio_ratio"] = relayInfo.PriceData.AudioRatio
+		other["audio_completion_ratio"] = relayInfo.PriceData.AudioCompletionRatio
+	}
+	if reserved && (settleErr != nil || expectedQuota != quota) {
 		other["settlement_failed"] = true
 		other["expected_quota"] = expectedQuota
 		other["unsettled_quota"] = max(0, expectedQuota-quota)
 		if quota > expectedQuota {
 			other["pending_refund_quota"] = quota - expectedQuota
 		}
-		logger.LogWarn(ctx, fmt.Sprintf("transcription settlement incomplete: expected=%d charged=%d", expectedQuota, quota))
+		logger.LogWarn(ctx, fmt.Sprintf("realtime settlement incomplete: expected=%d charged=%d", expectedQuota, quota))
 	}
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
@@ -324,7 +341,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 	// qiqi: 0回复自动回退额度（realtime 路径，落日志前执行）
 	refunded := MaybeAutoRefundZeroReplyQuota(ctx, relayInfo, &consumeLogParams)
-	if transcription && totalTokens > 0 {
+	if reserved && totalTokens > 0 {
 		if refunded && relayInfo.BillingSource == BillingSourceSubscription {
 			// The refund changed SubscriptionPostDelta after the log was built.
 			delete(other, "subscription_consumed")

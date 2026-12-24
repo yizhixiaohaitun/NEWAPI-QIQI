@@ -278,7 +278,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
 		var err error
-		if s.relayInfo.RealtimeTranscription {
+		if s.relayInfo.RealtimeTranscription || s.relayInfo.RealtimeGA {
 			// Preserve the initial hold in funding.consumed for a later rollback.
 			err = model.ReserveWalletForBilling(funding.userId, delta)
 		} else {

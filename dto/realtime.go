@@ -38,6 +38,8 @@ type RealtimeResponse struct {
 }
 
 type RealtimeUsage struct {
+	// Subset of input_token_details, retained for GA per-modality cache pricing.
+	CachedDetails      InputTokenDetails  `json:"-"`
 	TotalTokens        int                `json:"total_tokens"`
 	InputTokens        int                `json:"input_tokens"`
 	OutputTokens       int                `json:"output_tokens"`
