@@ -86,7 +86,7 @@ type ChannelOtherSettings struct {
 	AllowIncludeObfuscation               bool                  `json:"allow_include_obfuscation,omitempty"`  // 是否允许 stream_options.include_obfuscation 透传（默认过滤以避免关闭流混淆保护）
 	DisableTaskPollingSleep               bool                  `json:"disable_task_polling_sleep,omitempty"` // 是否跳过异步任务轮询间隔
 	RealtimeGA                            bool                  `json:"realtime_ga,omitempty"`                // WebSocket GA 对话（非官方兼容渠道须确认支持）
-	RealtimeWebRTC                        bool                  `json:"realtime_webrtc,omitempty"`            // WebRTC 另行启用，仅允许明确配置正单价的按次模型
+	RealtimeWebRTC                        bool                  `json:"realtime_webrtc,omitempty"`            // Deprecated compatibility field; WebRTC is attempted automatically for eligible OpenAI channels
 	RealtimeTranscriptionGA               bool                  `json:"realtime_transcription_ga,omitempty"`  // OpenAI 兼容上游明确支持 GA 转写时启用
 	AwsKeyType                            AwsKeyType            `json:"aws_key_type,omitempty"`
 	UpstreamModelUpdateCheckEnabled       bool                  `json:"upstream_model_update_check_enabled,omitempty"`        // 是否检测上游模型更新

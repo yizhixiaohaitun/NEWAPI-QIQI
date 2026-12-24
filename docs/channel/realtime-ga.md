@@ -5,21 +5,17 @@
 | 需要的能力 | 入口 | 前置条件 |
 | --- | --- | --- |
 | 服务端实时对话，网关转发事件 | `GET /v1/realtime?model=<公开名>`，升级 WebSocket | 官方 OpenAI 地址，或已确认 GA 兼容的渠道；按量倍率 |
-| 浏览器实时通话，媒体直连 | `POST /v1/realtime/client_secrets` → `POST /v1/realtime/calls` | 渠道单独开启 WebRTC，模型按次计价 |
+| 浏览器实时通话，媒体直连 | `POST /v1/realtime/client_secrets` → `POST /v1/realtime/calls` | 可路由的 OpenAI 类型渠道、正数按次价；上游须实际支持 Realtime WebRTC |
 | 服务端代浏览器交换 SDP | `POST /v1/realtime/calls`，multipart | 同上，无需先领临时凭证 |
 | 仅听写 | `GET /v1/realtime?intent=transcription` | 见 [GA 转写](realtime-transcription-ga.md) |
 
 ## 开通和回退
 
-渠道管理 API 的 `settings` 是 **JSON 字符串**（复数，不是代理所在的 `setting`）。保留其他字段，按需合并下列布尔值；示例展示的是解码后的对象：
+渠道管理 API 的 `settings` 是 **JSON 字符串**（复数，不是代理所在的 `setting`）。无需添加 `realtime_webrtc`；该旧字段保留用于读取历史配置，但不再控制 WebRTC 是否尝试。`realtime_ga` 仅控制非官方兼容渠道的 WebSocket GA 对话，Azure 和独立的 `realtime_transcription_ga` 不变。
 
-```json
-{"realtime_ga":true,"realtime_webrtc":true}
-```
-
-- 官方 `api.openai.com` OpenAI 通道自动使用 GA，不发送 Beta 标记；`realtime_ga` 开关不会让官方端点回退 Beta。其他 OpenAI 兼容端点仅在确认支持后显式开启此设置。Azure 和独立的 `realtime_transcription_ga` 不变。
-- `realtime_webrtc`：**包括官方地址在内都默认关闭**，关闭后不接受新通话。只适用于 OpenAI 类型，使用 HTTPS 基址（本地测试允许回环 IP 的 HTTP），支持渠道代理、组织和模型映射。不要配置请求头覆盖、参数覆盖或渠道系统提示；无法保证执行这些策略的渠道将拒绝协商。多渠道分发时请给公开模型配置一致的通道能力。
-- **建议用两个公开别名**，例如 `voice-ws` 按量、`voice-rtc` 按次，通过 `model_mapping` 映射到同一个上游实时模型。模型权限、选路、计价按公开名，发送给上游的 `model` 使用映射后的名字。不要为打开 WebRTC 而改掉已有按量模型的定价。
+- WebRTC 会对符合前置条件的 OpenAI 类型渠道自动尝试 SDP 协商，不要求手工打开渠道开关。普通聊天或转写模型不会因此变成实时模型；上游必须实际支持 Realtime WebRTC。
+- 自动尝试不是能力探测：建连时网关才把 SDP offer 发送给所选上游。上游拒绝或返回无效 answer 时建连失败并退还预扣；只在收到格式有效的成功 SDP answer 后按次结算。仅具备 HTTPS（本地回环测试可用 HTTP）、渠道凭证、可路由模型映射，且没有网关无法保证执行的请求头/参数覆盖或渠道系统提示的渠道会尝试。
+- **建议用两个公开别名**，例如 `voice-ws` 按量、`voice-rtc` 按次，通过 `model_mapping` 映射到同一个上游实时模型。模型权限、选路、计价按公开名，发送给上游的 `model` 使用映射后的名字。不要为 WebRTC 改掉已有按量模型的定价；WebRTC 必须给公开别名配置正数按次价。多渠道分发时仍须保证模型权限与计价一致；实际选中的渠道是否支持 SDP 以协商结果为准。
 
 ## WebSocket 对话与图片
 
@@ -83,7 +79,7 @@ await pc.setRemoteDescription({type:'answer', sdp:await answer.text()});
 - 本地 `ek_` 不是 OpenAI 密钥，不能拿到 OpenAI、其他接口或 WS 上用。默认有效 600 秒，可配 10–7200 秒。签发不扣费；同一凭证可在有效期内多次建连，每次单独计费。不可用另一份 session 覆盖签发配置。数据通道直连后，后续会话更新由上游处理，不应把初始指令当成不可变的权限控制。
 - 凭证仅存单进程内存，重启失效，多副本要将签发与使用路由到同一进程。每用户最多 32 个、全进程最多 1024 个未过期凭证。每次建连重新查父令牌、账号、IP、分组、模型权限、渠道、价格和额度；注意应用后端与浏览器出口 IP 可能不同。撤销凭证或关渠道不能切断已直连的媒体。
 - 网关看不到后续直连媒体的完整用量。必须显式配置正的按次价格 `ModelPrice`，按现有分组/折扣计算并足额预扣，收到通过基本 SDP 格式检查的上游成功应答后结算一次；上游拒绝、协议错误等未取得应答时退回预扣，不跟随重定向。**计费点不是连通 ICE 或首次说话**：客户端断网、播放失败或通话时长不会改变该笔费用。不要依赖前端自报 token 计费；开通前按上游最长会话成本评估风险。只写按次消费记录，不记录 SDP 或临时凭证正文。
-- `401` 重新签发并检查父令牌、过期及实例；`403` 检查模型权限、IP 和额度；`400/415` 核对会话与请求类型；`429` 检查速率和凭证数量；`503 webrtc_requires_call_price` 检查按次价格；`503 webrtc_unavailable` 检查渠道；`502` 检查上游是否支持 GA、SDP 及其响应类型。
+- `401` 重新签发并检查父令牌、过期及实例；`403` 检查模型权限、IP 和额度；`400/415` 核对会话与请求类型；`429` 检查速率和凭证数量；`503 webrtc_requires_call_price` 检查公开模型的正数按次价格；`503 webrtc_unavailable` 检查是否为可路由的 OpenAI 类型渠道及 HTTPS、凭证、策略覆盖等网关前置条件；`502 webrtc_upstream_error` 或 `502 invalid_sdp_answer` 表示上游拒绝或响应不符合 SDP 协议，不能据此把该上游当成已支持。
 
 ## 本机复验
 

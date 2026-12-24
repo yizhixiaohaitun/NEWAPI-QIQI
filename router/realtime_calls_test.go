@@ -187,6 +187,24 @@ func TestRealtimeWebRTCOfficialClients(t *testing.T) {
 	assert.EqualValues(t, 4, calls.Load())
 }
 
+func TestRealtimeWebRTCDoesNotRequireChannelOptIn(t *testing.T) {
+	var calls atomic.Int32
+	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, rtcCalls, r.URL.RequestURI())
+		w.Header().Set("Content-Type", "application/sdp")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, rtcAnswer)
+	})
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "first").Update("settings", `{}`).Error)
+	issued, _ := rtcPost(t, srv, rtcSecrets, "fixturestt", "application/json", rtcIssue, 200)
+	secret := gjson.Get(issued, "value").String()
+	answer, _ := rtcPost(t, srv, rtcCalls, secret, "application/sdp", rtcOffer, 201)
+	assert.Equal(t, rtcAnswer, answer)
+	assert.EqualValues(t, 1, calls.Load())
+}
+
 func TestRealtimeWebRTCGates(t *testing.T) {
 	srv := rtcGateway(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") }, func() { sttBalanceCheck(t, 0) })
 	for _, tc := range []struct {
@@ -227,8 +245,6 @@ func TestRealtimeWebRTCGates(t *testing.T) {
 	rtcPost(t, srv, rtcCalls, secret, "application/sdp", rtcOffer, 503)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"talk":0.01}`))
 	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "first").Update("settings", `{}`).Error)
-	rtcPost(t, srv, rtcCalls, secret, "application/sdp", rtcOffer, 503)
-	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "first").Update("settings", `{"realtime_webrtc":true}`).Error)
 	token := model.DB.Model(&model.Token{}).Where("id = ?", 1)
 	require.NoError(t, token.Update("allow_ips", "192.0.2.1").Error)
 	rtcPost(t, srv, rtcCalls, secret, "application/sdp", rtcOffer, 403)

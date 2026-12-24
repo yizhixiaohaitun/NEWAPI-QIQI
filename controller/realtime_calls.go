@@ -268,10 +268,10 @@ func routeRTC(c *gin.Context, raw []byte, serve func(*relaycommon.RelayInfo, rtc
 		if info.ChannelBaseUrl == "" && info.ChannelType == constant.ChannelTypeOpenAI {
 			info.ChannelBaseUrl = constant.ChannelBaseURLs[constant.ChannelTypeOpenAI]
 		}
-		if info.ChannelType != constant.ChannelTypeOpenAI || !info.ChannelOtherSettings.RealtimeWebRTC || info.ApiKey == "" ||
+		if info.ChannelType != constant.ChannelTypeOpenAI || info.ApiKey == "" ||
 			len(info.ParamOverride) != 0 || len(info.HeadersOverride) != 0 || info.ChannelSetting.SystemPrompt != "" ||
 			helper.ModelMappedHelper(c, info, nil) != nil || rtcURL(info) == "" {
-			rtcError(c, 503, "webrtc_unavailable", "WebRTC is not enabled for this channel configuration.")
+			rtcError(c, 503, "webrtc_unavailable", "WebRTC is not available for this channel configuration.")
 			return
 		}
 		// Media travels peer-to-peer. Client-reported usage is not a receipt.
