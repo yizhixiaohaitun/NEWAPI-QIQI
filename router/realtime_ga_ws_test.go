@@ -102,6 +102,8 @@ func TestRealtimeGAWSPendingResponseFinalReceiptAfterDisconnect(t *testing.T) {
 	// Disconnect after create was forwarded but before the provider exposes its response ID.
 	require.NoError(t, client.Close())
 	require.JSONEq(t, `{"type":"response.cancel"}`, sttRead(t, peer, "response.cancel"))
+	// A general upstream error must not discard the unacknowledged response.
+	sttWrite(t, peer, `{"type":"error","event_id":"provider-error","error":{"type":"server_error"}}`)
 	sttWrite(t, peer, `{"type":"response.created","response":{"id":"pending-1"}}`)
 	require.JSONEq(t, `{"type":"response.cancel","response_id":"pending-1"}`, sttRead(t, peer, "response.cancel"))
 	done := `{"type":"response.done","response":{"id":"pending-1","status":"cancelled","usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}}}`

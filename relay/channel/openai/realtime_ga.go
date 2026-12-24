@@ -209,7 +209,9 @@ func RelayRealtimeGA(c *gin.Context, info *relaycommon.RelayInfo) {
 					}
 				}
 			case "error":
-				removePending(event.Get("error.event_id").String())
+				if id := event.Get("error.event_id").String(); id != "" {
+					removePending(id)
+				}
 				if draining != nil && len(active) == 0 && len(pending) == 0 {
 					return
 				}
