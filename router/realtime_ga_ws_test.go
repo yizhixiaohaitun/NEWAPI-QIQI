@@ -94,6 +94,27 @@ func TestRealtimeGAWSCancelledAndZeroUsage(t *testing.T) {
 	waitForTranscriptionRefund(t, "fixturestt")
 }
 
+func TestRealtimeGAWSPendingResponseFinalReceiptAfterDisconnect(t *testing.T) {
+	client, peer := gaPair(t)
+	create := `{"type":"response.create","event_id":"create-1"}`
+	sttWrite(t, client, create)
+	require.JSONEq(t, create, sttRead(t, peer, "response.create"))
+	// Disconnect after create was forwarded but before the provider exposes its response ID.
+	require.NoError(t, client.Close())
+	require.JSONEq(t, `{"type":"response.cancel"}`, sttRead(t, peer, "response.cancel"))
+	sttWrite(t, peer, `{"type":"response.created","response":{"id":"pending-1"}}`)
+	require.JSONEq(t, `{"type":"response.cancel","response_id":"pending-1"}`, sttRead(t, peer, "response.cancel"))
+	done := `{"type":"response.done","response":{"id":"pending-1","status":"cancelled","usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}}}`
+	sttWrite(t, peer, done)
+	sttClosed(t, peer)
+	var log model.Log
+	require.Eventually(t, func() bool {
+		return model.LOG_DB.Where("type = ?", model.LogTypeConsume).First(&log).Error == nil
+	}, 2*time.Second, time.Millisecond)
+	require.Equal(t, 7, log.Quota)
+	sttBalanceCheck(t, 7)
+}
+
 func TestRealtimeGAWSFinalReceiptAfterDisconnect(t *testing.T) {
 	client, peer := gaPair(t)
 	sttWrite(t, peer, `{"type":"response.created","response":{"id":"r1"}}`)

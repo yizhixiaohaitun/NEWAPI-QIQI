@@ -114,17 +114,36 @@ func RelayRealtimeGA(c *gin.Context, info *relaycommon.RelayInfo) {
 	}
 	seen := make(map[string]bool)
 	active := make(map[string]bool)
+	// A response.create is billable work before response.created arrives. Keep
+	// its event ID until a response begins, completes, or returns an error.
+	var pending []string
+	removePending := func(id string) bool {
+		for i, pendingID := range pending {
+			if id == "" || (pendingID != "" && pendingID == id) {
+				pending = append(pending[:i], pending[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
 	var draining <-chan time.Time
 	// Request cancellation must not spin while waiting for a final receipt.
 	canceled := c.Request.Context().Done()
 	disconnect := func() bool {
-		if len(active) == 0 {
+		if len(active) == 0 && len(pending) == 0 {
 			return false
 		}
 		canceled = nil
 		draining = time.After(2 * time.Second)
 		for id := range active {
 			if (sttEvent{"type": "response.cancel", "response_id": id}).write(up) != nil {
+				return false
+			}
+		}
+		// The upstream may be creating a response whose ID was not delivered
+		// yet. Cancel the current response without guessing its future ID.
+		if len(pending) > 0 && len(active) == 0 {
+			if (sttEvent{"type": "response.cancel"}).write(up) != nil {
 				return false
 			}
 		}
@@ -158,6 +177,9 @@ func RelayRealtimeGA(c *gin.Context, info *relaycommon.RelayInfo) {
 				if up.WriteMessage(websocket.TextMessage, b) != nil {
 					return
 				}
+				if gjson.GetBytes(b, "type").String() == "response.create" {
+					pending = append(pending, gjson.GetBytes(b, "event_id").String())
+				}
 				continue
 			}
 			if f.err != nil {
@@ -176,9 +198,27 @@ func RelayRealtimeGA(c *gin.Context, info *relaycommon.RelayInfo) {
 			case "response.created":
 				if id := event.Get("response.id").String(); id != "" {
 					active[id] = true
+				} else {
+					reject("server_error", "Realtime response.created is missing response.id.")
+					return
+				}
+				removePending("")
+				if draining != nil {
+					if (sttEvent{"type": "response.cancel", "response_id": event.Get("response.id").String()}).write(up) != nil {
+						return
+					}
+				}
+			case "error":
+				removePending(event.Get("error.event_id").String())
+				if draining != nil && len(active) == 0 && len(pending) == 0 {
+					return
 				}
 			case dto.RealtimeEventTypeResponseDone:
-				delete(active, event.Get("response.id").String())
+				responseID := event.Get("response.id").String()
+				if !active[responseID] {
+					removePending("")
+				}
+				delete(active, responseID)
 				if !recordGAUsage(event, seen, &usage) {
 					reject("server_error", "Invalid Realtime usage receipt.")
 					return
@@ -191,7 +231,7 @@ func RelayRealtimeGA(c *gin.Context, info *relaycommon.RelayInfo) {
 				}
 			}
 			if draining != nil {
-				if len(active) == 0 {
+				if len(active) == 0 && len(pending) == 0 {
 					return
 				}
 				continue

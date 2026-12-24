@@ -17,7 +17,7 @@
 {"realtime_ga":true,"realtime_webrtc":true}
 ```
 
-- `realtime_ga`：官方 OpenAI WebSocket 对话默认使用 GA，不发送 Beta 标记。其他 OpenAI 兼容渠道确认支持后才打开；关闭后回到原有 WebSocket 路径。Azure 和独立的 `realtime_transcription_ga` 不变。
+- 官方 `api.openai.com` OpenAI 通道自动使用 GA，不发送 Beta 标记；`realtime_ga` 开关不会让官方端点回退 Beta。其他 OpenAI 兼容端点仅在确认支持后显式开启此设置。Azure 和独立的 `realtime_transcription_ga` 不变。
 - `realtime_webrtc`：**包括官方地址在内都默认关闭**，关闭后不接受新通话。只适用于 OpenAI 类型，使用 HTTPS 基址（本地测试允许回环 IP 的 HTTP），支持渠道代理、组织和模型映射。不要配置请求头覆盖、参数覆盖或渠道系统提示；无法保证执行这些策略的渠道将拒绝协商。多渠道分发时请给公开模型配置一致的通道能力。
 - **建议用两个公开别名**，例如 `voice-ws` 按量、`voice-rtc` 按次，通过 `model_mapping` 映射到同一个上游实时模型。模型权限、选路、计价按公开名，发送给上游的 `model` 使用映射后的名字。不要为打开 WebRTC 而改掉已有按量模型的定价。
 
@@ -53,6 +53,18 @@
 const events = pc.createDataChannel('oai-events');
 const offer = await pc.createOffer();
 await pc.setLocalDescription(offer);
+if (pc.iceGatheringState !== 'complete') {
+  await new Promise(resolve => {
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') {
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+    check();
+  });
+}
 const answer = await fetch(`${gateway}/v1/realtime/calls`, {
   method: 'POST',
   headers: { Authorization: `Bearer ${value}`, 'Content-Type': 'application/sdp' },
