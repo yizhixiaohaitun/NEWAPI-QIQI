@@ -74,6 +74,8 @@ func SetRelayRouter(router *gin.Engine) {
 	rtc := relayV1Router.Group("/realtime", middleware.RealtimeTokenAuth, middleware.ModelRequestRateLimit())
 	rtc.POST("/client_secrets", controller.RealtimeClientSecret)
 	rtc.POST("/calls", controller.RealtimeCall)
+	live := relayV1Router.Group("/live", middleware.RealtimeTokenAuth, middleware.ModelRequestRateLimit())
+	live.POST("/sessions", controller.RealtimeLiveSessionCreate)
 	relayV1Router.Use(middleware.TokenAuth())
 	relayV1Router.Use(middleware.ContextRequestAudit())
 	relayV1Router.Use(middleware.ModelRequestRateLimit())

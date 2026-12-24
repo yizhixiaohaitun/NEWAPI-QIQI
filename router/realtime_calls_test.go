@@ -21,12 +21,15 @@ import (
 )
 
 const (
-	rtcCalls   = "/v1/realtime/calls"
-	rtcSecrets = "/v1/realtime/client_secrets"
-	rtcOffer   = "v=0\r\no=- 100 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:fixture-offer\r\na=setup:actpass\r\n"
-	rtcAnswer  = "v=0\r\no=- 101 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:fixture-answer\r\na=setup:active\r\n"
-	rtcConfig  = `{"type":"realtime","model":"talk","audio":{"input":{"turn_detection":null},"output":{"voice":"marin"}},"output_modalities":["audio"],"max_output_tokens":"inf","instructions":"private instruction","tools":[]}`
-	rtcIssue   = `{"expires_after":{"anchor":"created_at","seconds":60},"session":` + rtcConfig + `}`
+	rtcCalls        = "/v1/realtime/calls"
+	rtcSecrets      = "/v1/realtime/client_secrets"
+	rtcLiveSessions = "/v1/live/sessions"
+	rtcOffer        = "v=0\r\no=- 100 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:fixture-offer\r\na=setup:actpass\r\n"
+	rtcAnswer       = "v=0\r\no=- 101 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:fixture-answer\r\na=setup:active\r\n"
+	rtcConfig       = `{"type":"realtime","model":"talk","audio":{"input":{"turn_detection":null},"output":{"voice":"marin"}},"output_modalities":["audio"],"max_output_tokens":"inf","instructions":"private instruction","tools":[]}`
+	rtcIssue        = `{"expires_after":{"anchor":"created_at","seconds":60},"session":` + rtcConfig + `}`
+	rtcLiveConfig   = `{"type":"live","model":"talk","audio":{"output":{"voice":"marin"}}}`
+	rtcLiveIssue    = `{"expires_after":{"anchor":"created_at","seconds":60},"session":` + rtcLiveConfig + `}`
 )
 
 func rtcGateway(t *testing.T, handler http.HandlerFunc, check ...func()) *httptest.Server {
@@ -187,6 +190,90 @@ func TestRealtimeWebRTCOfficialClients(t *testing.T) {
 	assert.EqualValues(t, 4, calls.Load())
 }
 
+func rtcLiveRequestBody(t *testing.T, session string) string {
+	t.Helper()
+	var config map[string]any
+	require.NoError(t, common.Unmarshal([]byte(session), &config))
+	body, err := common.Marshal(map[string]any{
+		"session":   config,
+		"transport": map[string]any{"type": "webrtc", "sdp": rtcOffer},
+	})
+	require.NoError(t, err)
+	return string(body)
+}
+
+func TestRealtimeWebRTCLiveSessionAPI(t *testing.T) {
+	var calls atomic.Int32
+	cost, err := common.QuotaFromFloatStrict(0.01 * common.QuotaPerUnit)
+	require.NoError(t, err)
+	liveResponse, err := common.Marshal(map[string]any{
+		"session":   map[string]string{"id": "live_upstream_123"},
+		"transport": map[string]string{"type": "webrtc", "sdp": rtcAnswer},
+	})
+	require.NoError(t, err)
+	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, rtcLiveSessions, r.URL.RequestURI())
+		assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		assert.Equal(t, "application/json", r.Header.Get("Accept"))
+		for _, h := range []string{"Cookie", "Origin"} {
+			assert.Empty(t, r.Header.Get(h))
+		}
+		body, readErr := io.ReadAll(r.Body)
+		assert.NoError(t, readErr)
+		assert.JSONEq(t, strings.Replace(rtcLiveConfig, `"talk"`, `"vendor-chat"`, 1), gjson.GetBytes(body, "session").Raw)
+		assert.Equal(t, "webrtc", gjson.GetBytes(body, "transport.type").String())
+		assert.Equal(t, rtcOffer, gjson.GetBytes(body, "transport.sdp").String())
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write(liveResponse)
+	}, func() {
+		sttBalanceCheck(t, cost*2)
+		var logs []model.Log
+		require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
+		require.Len(t, logs, 2)
+		for _, log := range logs {
+			assert.Equal(t, "talk", log.ModelName)
+			assert.Equal(t, cost, log.Quota)
+			assert.Equal(t, "call", gjson.Get(log.Other, "billing_unit").String())
+		}
+	})
+
+	body := rtcLiveRequestBody(t, `{"model":"talk","audio":{"output":{"voice":"marin"}}}`)
+	created, _ := rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", body, http.StatusCreated)
+	assert.Equal(t, "live_upstream_123", gjson.Get(created, "session.id").String())
+	assert.Equal(t, "webrtc", gjson.Get(created, "transport.type").String())
+	assert.Equal(t, rtcAnswer, gjson.Get(created, "transport.sdp").String())
+
+	issued, _ := rtcPost(t, srv, rtcSecrets, "fixturestt", "application/json", rtcLiveIssue, http.StatusOK)
+	secret := gjson.Get(issued, "value").String()
+	require.True(t, strings.HasPrefix(secret, "ek_"))
+	assert.Equal(t, "live", gjson.Get(issued, "session.type").String())
+	assert.Equal(t, "live.session", gjson.Get(issued, "session.object").String())
+	created, _ = rtcPost(t, srv, rtcLiveSessions, secret, "application/json", rtcLiveRequestBody(t, `{"type":"live","model":"batch"}`), http.StatusCreated)
+	assert.Equal(t, rtcAnswer, gjson.Get(created, "transport.sdp").String())
+	assert.EqualValues(t, 2, calls.Load())
+}
+
+func TestRealtimeWebRTCLiveInvalidAnswerRefunds(t *testing.T) {
+	var calls atomic.Int32
+	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"session":{"id":"live_upstream_123"},"transport":{"type":"webrtc","sdp":"invalid"}}`)
+	}, func() { sttBalanceCheck(t, 0) })
+
+	rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", rtcLiveRequestBody(t, rtcLiveConfig), http.StatusBadGateway)
+	assert.EqualValues(t, 1, calls.Load())
+	waitForTranscriptionRefund(t, "fixturestt")
+	var count int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
 func TestRealtimeWebRTCDoesNotRequireChannelOptIn(t *testing.T) {
 	var calls atomic.Int32
 	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +317,7 @@ func TestRealtimeWebRTCGates(t *testing.T) {
 	}{
 		{rtcCalls, "fixturestt", rtcOffer, 400}, {rtcCalls + "?model=talk", "poorstt", rtcOffer, 403},
 		{rtcCalls + "?model=talk", "limitedstt", rtcOffer, 403}, {rtcCalls + "?model=talk", "fixturestt", "not SDP", 400},
-		{rtcCalls + "?model=talk", "fixturestt", strings.Repeat("x", 256<<10), 413},
+		{rtcCalls + "?model=talk", "fixturestt", strings.Repeat("x", 400<<10), 413},
 		{rtcCalls + "?model=talk&model=batch", "fixturestt", rtcOffer, 400},
 	} {
 		rtcPost(t, srv, tc.path, tc.key, "application/sdp", tc.body, tc.status)
@@ -241,6 +328,9 @@ func TestRealtimeWebRTCGates(t *testing.T) {
 	rtcPost(t, srv, rtcCalls+"?model=batch", secret, "application/sdp", rtcOffer, 400)
 	kind, form := rtcForm(t, false, `{"type":"realtime","model":"batch"}`)
 	rtcPost(t, srv, rtcCalls, secret, kind, form, 400)
+	kind, form = rtcForm(t, false, rtcLiveConfig)
+	rtcPost(t, srv, rtcCalls, "fixturestt", kind, form, 400)
+	rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", rtcLiveRequestBody(t, rtcConfig), 400)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"talk":0}`))
 	rtcPost(t, srv, rtcCalls, secret, "application/sdp", rtcOffer, 503)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"talk":0.01}`))

@@ -77,3 +77,68 @@ func TestRealtimeWebRTCChrome(t *testing.T) {
 	require.NoError(t, err)
 	sttBalanceCheck(t, cost)
 }
+
+func TestRealtimeWebRTCLiveChrome(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 45*time.Second)
+	offers := make(chan string, 1)
+	answers := make(chan string, 1)
+	defer stop()
+	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
+		assert.Equal(t, rtcLiveSessions, r.URL.Path)
+		body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+		require.NoError(t, err)
+		assert.Equal(t, "vendor-chat", gjson.GetBytes(body, "session.model").String())
+		assert.Equal(t, "live", gjson.GetBytes(body, "session.type").String())
+		assert.Equal(t, "webrtc", gjson.GetBytes(body, "transport.type").String())
+		offers <- gjson.GetBytes(body, "transport.sdp").String()
+		select {
+		case a := <-answers:
+			body, err := common.Marshal(map[string]any{
+				"session":   map[string]string{"id": "live_rtc_local"},
+				"transport": map[string]string{"type": "webrtc", "sdp": a},
+			})
+			require.NoError(t, err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write(body)
+		case <-ctx.Done():
+			w.WriteHeader(http.StatusGatewayTimeout)
+		case <-r.Context().Done():
+			return
+		}
+	})
+	issued, _ := rtcPost(t, srv, rtcSecrets, "sk-fixturestt", "application/json", rtcLiveIssue, http.StatusOK)
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, "<title>Local Live RTC</title>")
+		case "/token":
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = io.WriteString(w, gjson.Get(issued, "value").String())
+		case "/pending":
+			select {
+			case s := <-offers:
+				_, _ = io.WriteString(w, s)
+			case <-ctx.Done():
+				w.WriteHeader(http.StatusGatewayTimeout)
+			case <-r.Context().Done():
+				return
+			}
+		case "/reply":
+			b, _ := io.ReadAll(io.LimitReader(r.Body, 128<<10))
+			answers <- string(b)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer site.Close()
+	out, err := exec.CommandContext(ctx, "python", "-B", "testdata/realtime/peer.py", site.URL, srv.URL+rtcLiveSessions, "live").CombinedOutput()
+	t.Log(string(out))
+	require.NoError(t, err)
+	cost, err := common.QuotaFromFloatStrict(0.01 * common.QuotaPerUnit)
+	require.NoError(t, err)
+	sttBalanceCheck(t, cost)
+}

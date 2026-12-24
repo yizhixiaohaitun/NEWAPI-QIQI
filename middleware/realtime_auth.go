@@ -85,8 +85,8 @@ func RealtimeTokenAuth(c *gin.Context) {
 		TokenAuth()(c)
 		return
 	}
-	if c.FullPath() != "/v1/realtime/calls" {
-		abortWithOpenAiMessage(c, http.StatusUnauthorized, "A client secret is only valid for creating calls.")
+	if c.FullPath() != "/v1/realtime/calls" && c.FullPath() != "/v1/live/sessions" {
+		abortWithOpenAiMessage(c, http.StatusUnauthorized, "A client secret is only valid for creating WebRTC calls or Live sessions.")
 		return
 	}
 	tokenAuth(func(key string) (*model.Token, error) {

@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | 服务端实时对话，网关转发事件 | `GET /v1/realtime?model=<公开名>`，升级 WebSocket | 官方 OpenAI 地址，或已确认 GA 兼容的渠道；按量倍率 |
 | 浏览器实时通话，媒体直连 | `POST /v1/realtime/client_secrets` → `POST /v1/realtime/calls` | 可路由的 OpenAI 类型渠道、正数按次价；上游须实际支持 Realtime WebRTC |
-| 服务端代浏览器交换 SDP | `POST /v1/realtime/calls`，multipart | 同上，无需先领临时凭证 |
+| GPT-Live WebRTC | `POST /v1/live/sessions`，JSON `session` + `transport` | 可路由的 OpenAI 类型渠道、正数按次价；上游须实际支持 Live API |
+| 服务端代浏览器交换 Realtime SDP | `POST /v1/realtime/calls`，multipart | 同上，无需先领临时凭证 |
 | 仅听写 | `GET /v1/realtime?intent=transcription` | 见 [GA 转写](realtime-transcription-ga.md) |
 
 ## 开通和回退
@@ -72,7 +73,22 @@ await pc.setRemoteDescription({type:'answer', sdp:await answer.text()});
 
 成功为 200/201 和原始 `application/sdp`；可读取规范化的 `Location`（若提供）。`events` 打开后可用 `events.send(JSON.stringify(event))` 传上述图文和控制事件；音频走媒体轨。网页应自行处理 `pc.ontrack`、错误及关闭。一个会话不要同时提交两种建连请求。
 
-**另一种方式**：在应用后端用长期令牌直接 POST `/v1/realtime/calls`。`multipart/form-data` 使用 `sdp`（offer）和 `session`（上例内层对象的 JSON 字符串），支持普通 FormData 字段和 SDK 的类型化文件部件。若只有原始 `application/sdp` 且使用长期令牌，带 `?model=voice-rtc`。网关要求明确路由模型，不猜默认模型。会话上限 64 KiB，单份 SDP 上限 128 KiB。WebRTC 只支持 `type: realtime`，不支持独立转写、SIP 操作或 `?call_id=` 旁路接入。
+**另一种方式**：在应用后端用长期令牌直接 POST `/v1/realtime/calls`。`multipart/form-data` 使用 `sdp`（offer）和 `session`（上例内层对象的 JSON 字符串），支持普通 FormData 字段和 SDK 的类型化文件部件。若只有原始 `application/sdp` 且使用长期令牌，带 `?model=voice-rtc`。网关要求明确路由模型，不猜默认模型。会话上限 64 KiB，单份 SDP 上限 128 KiB。Realtime WebRTC 不支持独立转写、SIP 操作或 `?call_id=` 旁路接入。
+
+### GPT-Live WebRTC
+
+GPT-Live 使用独立的 Live API 会话协议，不把 `type: live` 当成 Realtime GA 会话转发。客户端向网关的 `POST /v1/live/sessions` 发送 JSON：
+
+```json
+{
+  "session": {"type": "live", "model": "gpt-live-1.2", "audio": {"output": {"voice": "marin"}}},
+  "transport": {"type": "webrtc", "sdp": "<完整 SDP offer>"}
+}
+```
+
+网关将公开模型按渠道映射后转发到该渠道的 `/v1/live/sessions`，再把上游的 `session.id` 和 SDP answer 按 Live API 的 JSON 结构返回。浏览器把 `transport.sdp` 设为 remote answer；媒体和数据通道随后由浏览器与上游直连，数据通道使用 Live API 事件协议（例如 `session.started`），不是上面的 Realtime GA 事件协议。也可以先向 `POST /v1/realtime/client_secrets` 签发本地短期凭证，把返回的 `value` 作为 `POST /v1/live/sessions` 的 Bearer token；session 中应使用 `type: live`。这条路由只创建 WebRTC Live 会话，不提供通用 Live WebSocket、SIP 或后续会话控制 API。
+
+Live 建连仍沿用公开模型正数按次价，在上游返回有效 SDP answer 后结算一次；不按媒体连接时长计费，网关看不到直连后的时长或用量。上游不支持 Live API、拒绝请求或返回无效 answer 时退还预扣。
 
 ### 凭证与费用
 
@@ -83,6 +99,7 @@ await pc.setRemoteDescription({type:'answer', sdp:await answer.text()});
 
 ## 本机复验
 
-- `go test ./router ./middleware -run 'TestRealtime' -count=1`：真实网关路由、内存 SQLite、本机测试上游，含既有转写。
-- `go test -tags rtc_browser ./router -run '^TestRealtimeWebRTCChrome$' -count=1 -v`：可选，需要 `python`、Playwright Python 和已安装的 Chrome。`router/realtime_chrome_test.go` 调用 `router/testdata/realtime/peer.py`，用两个真实的 RTCPeerConnection 和本机上游验证跨域、SDP、DataChannel 发图与回执，不打开摄像头或麦克风，不访问真实模型。
-- 参考：[官方 WebRTC 指南](https://developers.openai.com/api/docs/guides/realtime-webrtc)、[Calls SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/calls.ts)、[Client Secrets SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/client-secrets.ts)。
+- `go test -mod=readonly -run=TestRealtime ./router ./middleware -count=1`：真实网关路由、内存 SQLite、本机模拟上游，含 GA、Live 和转写测试。
+- `go test -mod=readonly -tags=rtc_browser ./router -run '^TestRealtimeWebRTCChrome$' -count=1 -v`：可选，需要 `python`、Playwright Python 和已安装的 Chrome；用两个本机 RTCPeerConnection 验证 Realtime GA SDP、DataChannel 发图与回执，不打开摄像头或麦克风。
+- `go test -mod=readonly -tags=rtc_browser ./router -run '^TestRealtimeWebRTCLiveChrome$' -count=1 -v`：用两个本机 RTCPeerConnection 实测 Live JSON 建连、SDP answer、DataChannel 打开和 Live 关闭事件回执，不访问真实模型。
+- 参考：[官方 Realtime WebRTC 指南](https://developers.openai.com/api/docs/guides/realtime-webrtc)、[Live API 官方 Node SDK](https://github.com/openai/openai-node/blob/master/src/resources/live/live.ts)、[Realtime Calls SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/calls.ts)、[Realtime Client Secrets SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/client-secrets.ts)。

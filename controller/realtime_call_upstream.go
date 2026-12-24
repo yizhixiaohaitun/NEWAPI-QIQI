@@ -22,10 +22,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const rtcCallPath = "/v1/realtime/calls"
+const (
+	rtcCallPath        = "/v1/realtime/calls"
+	rtcLiveSessionPath = "/v1/live/sessions"
+)
 
 func rtcURL(info *relaycommon.RelayInfo) string {
-	endpoint := relaycommon.GetFullRequestURL(strings.TrimRight(info.ChannelBaseUrl, "/"), rtcCallPath, info.ChannelType)
+	return rtcURLForPath(info, rtcCallPath)
+}
+
+func rtcURLForPath(info *relaycommon.RelayInfo, path string) string {
+	endpoint := relaycommon.GetFullRequestURL(strings.TrimRight(info.ChannelBaseUrl, "/"), path, info.ChannelType)
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return ""
@@ -34,6 +41,44 @@ func rtcURL(info *relaycommon.RelayInfo) string {
 		return ""
 	}
 	return endpoint
+}
+
+func rtcLiveSessionRequest(ctx context.Context, info *relaycommon.RelayInfo, session rtcSession, sdp []byte) (*http.Request, error) {
+	session["model"], _ = common.Marshal(info.UpstreamModelName)
+	body, err := common.Marshal(struct {
+		Session   rtcSession `json:"session"`
+		Transport struct {
+			Type string `json:"type"`
+			SDP  string `json:"sdp"`
+		} `json:"transport"`
+	}{Session: session, Transport: struct {
+		Type string `json:"type"`
+		SDP  string `json:"sdp"`
+	}{Type: "webrtc", SDP: string(sdp)}})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rtcURLForPath(info, rtcLiveSessionPath), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+info.ApiKey)
+	if info.Organization != "" {
+		req.Header.Set("OpenAI-Organization", info.Organization)
+	}
+	return req, nil
+}
+
+type rtcLiveSessionResponse struct {
+	Session struct {
+		ID string `json:"id"`
+	} `json:"session"`
+	Transport struct {
+		Type string `json:"type"`
+		SDP  string `json:"sdp"`
+	} `json:"transport"`
 }
 
 func rtcRequest(ctx context.Context, info *relaycommon.RelayInfo, session rtcSession, sdp []byte) (*http.Request, error) {
@@ -86,7 +131,14 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	info.UpstreamContext = ctx
-	req, err := rtcRequest(ctx, info, session, sdp)
+	isLive := rtcSessionType(session) == "live"
+	var req *http.Request
+	var err error
+	if isLive {
+		req, err = rtcLiveSessionRequest(ctx, info, session, sdp)
+	} else {
+		req, err = rtcRequest(ctx, info, session, sdp)
+	}
 	if err != nil {
 		rtcError(c, 503, "webrtc_unavailable", "Cannot prepare the WebRTC request.")
 		return
@@ -120,7 +172,7 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 	}
 	defer resp.Body.Close()
 	info.SetFirstResponseTime()
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+	if (isLive && resp.StatusCode != http.StatusCreated) || (!isLive && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK) {
 		status := http.StatusBadGateway
 		switch resp.StatusCode {
 		case 400, 413, 415, 422, 429:
@@ -130,17 +182,49 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 		return
 	}
 	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || kind != "application/sdp" {
-		rtcError(c, 502, "invalid_sdp_answer", "Expected an SDP answer from the provider.")
-		return
+	var answer []byte
+	var liveSessionID string
+	if isLive {
+		if err != nil || kind != "application/json" {
+			rtcError(c, 502, "invalid_sdp_answer", "Expected a Live session response from the provider.")
+			return
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRTCSession+2*maxRTCSDP+(16<<10)+1))
+		if readErr != nil || len(body) > maxRTCSession+2*maxRTCSDP+(16<<10) {
+			rtcError(c, 502, "invalid_sdp_answer", "The provider returned an invalid Live session response.")
+			return
+		}
+		var result rtcLiveSessionResponse
+		if common.Unmarshal(body, &result) != nil || result.Session.ID == "" || len(result.Session.ID) > 256 || result.Transport.Type != "webrtc" {
+			rtcError(c, 502, "invalid_sdp_answer", "The provider returned an invalid Live session response.")
+			return
+		}
+		liveSessionID = result.Session.ID
+		answer = []byte(result.Transport.SDP)
+	} else {
+		if err != nil || kind != "application/sdp" {
+			rtcError(c, 502, "invalid_sdp_answer", "Expected an SDP answer from the provider.")
+			return
+		}
+		answer, err = io.ReadAll(io.LimitReader(resp.Body, maxRTCSDP+1))
+		if err != nil {
+			rtcError(c, 502, "invalid_sdp_answer", "The provider returned an invalid SDP answer.")
+			return
+		}
 	}
-	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxRTCSDP+1))
-	if err != nil || bytes.Equal(answer, sdp) || !isRTCSDP(answer, true) {
+	if bytes.Equal(answer, sdp) || !isRTCSDP(answer, true) {
 		rtcError(c, 502, "invalid_sdp_answer", "The provider returned an invalid SDP answer.")
 		return
 	}
 	if err := service.SettleRealtimeCall(c, info); err != nil {
 		rtcError(c, 503, "billing_unavailable", "Cannot settle the call price.")
+		return
+	}
+	if isLive {
+		c.JSON(http.StatusCreated, gin.H{
+			"session":   gin.H{"id": liveSessionID},
+			"transport": gin.H{"type": "webrtc", "sdp": string(answer)},
+		})
 		return
 	}
 	if u, err := url.Parse(resp.Header.Get("Location")); err == nil && rtcLocationPath.MatchString(u.Path) {

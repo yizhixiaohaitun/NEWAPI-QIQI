@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
 
 
-NEGOTIATE = """async calls => {
+NEGOTIATE = """async ({calls, live}) => {
   const caller = new RTCPeerConnection({iceServers: []});
   const provider = new RTCPeerConnection({iceServers: []});
 
@@ -22,7 +22,7 @@ NEGOTIATE = """async calls => {
     return pc.localDescription.sdp;
   }
 
-  // The Go fixture passes the gateway's multipart offer to this peer.
+  // The Go fixture passes the gateway's SDP offer to this peer.
   async function answerOffer() {
     const sdp = await (await fetch('/pending')).text();
     await provider.setRemoteDescription({type: 'offer', sdp});
@@ -36,6 +36,10 @@ NEGOTIATE = """async calls => {
     const dc = caller.createDataChannel('oai-events');
     const accepted = new Promise((resolve, reject) => {
       dc.onopen = () => {
+        if (live) {
+          dc.send(JSON.stringify({type: 'session.close'}));
+          return;
+        }
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 1;
         dc.send(JSON.stringify({
@@ -50,6 +54,11 @@ NEGOTIATE = """async calls => {
         channel.onmessage = async message => {
           try {
             const req = JSON.parse(message.data);
+            if (live) {
+              if (req.type !== 'session.close') throw new Error('bad Live event');
+              channel.send(JSON.stringify({type: 'session.closed'}));
+              return;
+            }
             const pic = req.item.content[0];
             if (req.type !== 'conversation.item.create' || pic.type !== 'input_image') {
               throw new Error('bad image event');
@@ -66,18 +75,20 @@ NEGOTIATE = """async calls => {
     });
     const receive = answerOffer();
     const offer = await localSDP(caller, await caller.createOffer());
-    const resp = await fetch(calls, {
+    const resp = await fetch(live ? live : calls, {
       method: 'POST',
-      headers: {Authorization: 'Bearer ' + secret, 'Content-Type': 'application/sdp'},
-      body: offer
+      headers: {Authorization: 'Bearer ' + secret, 'Content-Type': live ? 'application/json' : 'application/sdp'},
+      body: live ? JSON.stringify({session: {type: 'live', model: 'talk'}, transport: {type: 'webrtc', sdp: offer}}) : offer
     });
     if (resp.status !== 201) throw new Error('unexpected status: ' + resp.status);
-    await caller.setRemoteDescription({type: 'answer', sdp: await resp.text()});
+    const result = live ? await resp.json() : null;
+    await caller.setRemoteDescription({type: 'answer', sdp: live ? result.transport.sdp : await resp.text()});
     await receive;
     const receipt = await accepted;
     return {
       status: resp.status, location: resp.headers.get('Location'),
-      state: caller.connectionState, channel: dc.readyState, receipt
+      state: caller.connectionState, channel: dc.readyState, receipt,
+      sessionId: result?.session?.id
     };
   }
 
@@ -93,7 +104,8 @@ NEGOTIATE = """async calls => {
 }"""
 
 
-def main(site, calls):
+def main(site, calls, mode='realtime'):
+    live = calls if mode == 'live' else None
     if any(urlparse(address).hostname != '127.0.0.1' for address in (site, calls)):
         raise ValueError('only local test peers are allowed')
     with sync_playwright() as pw:
@@ -106,10 +118,13 @@ def main(site, calls):
             page.route('**/*', lambda r: r.continue_() if r.request.url.startswith(
                 (site + '/', calls)) else r.abort())
             page.goto(site, wait_until='domcontentloaded')
-            result = page.evaluate(NEGOTIATE, calls)
+            result = page.evaluate(NEGOTIATE, {'calls': calls, 'live': live})
             print('Chrome', browser.version, result)
-            if result != dict(status=201, location='/v1/realtime/calls/rtc_local',
-                              state='connected', channel='open', receipt='received input_image 1x1'):
+            expected = (dict(status=201, location=None, state='connected', channel='open',
+                              receipt='{"type":"session.closed"}', sessionId='live_rtc_local')
+                        if live else dict(status=201, location='/v1/realtime/calls/rtc_local',
+                                          state='connected', channel='open', receipt='received input_image 1x1', sessionId=None))
+            if result != expected:
                 raise RuntimeError('unexpected WebRTC result')
         finally:
             browser.close()

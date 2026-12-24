@@ -1871,6 +1871,83 @@
         ]
       }
     },
+    "/v1/live/sessions": {
+      "post": {
+        "summary": "创建 GPT-Live WebRTC 会话",
+        "deprecated": false,
+        "description": "按 OpenAI Live API 协议创建 WebRTC 会话。公开模型须配置正数按次价格；媒体时长不参与网关结算。",
+        "operationId": "createLiveWebRTCSession",
+        "tags": [
+          "Realtime"
+        ],
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["session", "transport"],
+                "properties": {
+                  "session": {
+                    "type": "object",
+                    "required": ["model"],
+                    "properties": {
+                      "type": {"type": "string", "enum": ["live"], "description": "Defaults to live when omitted."},
+                      "model": {"type": "string"}
+                    },
+                    "additionalProperties": true
+                  },
+                  "transport": {
+                    "type": "object",
+                    "required": ["type", "sdp"],
+                    "properties": {
+                      "type": {"type": "string", "enum": ["webrtc"]},
+                      "sdp": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Live WebRTC 会话已创建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["session", "transport"],
+                  "properties": {
+                    "session": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "transport": {
+                      "type": "object",
+                      "properties": {
+                        "type": {"type": "string", "enum": ["webrtc"]},
+                        "sdp": {"type": "string"}
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "请求或 SDP 无效",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
+            "headers": {}
+          },
+          "502": {
+            "description": "上游 Live 会话协商失败",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
+            "headers": {}
+          }
+        },
+        "security": [{"BearerAuth": []}]
+      }
+    },
     "/v1/realtime": {
       "get": {
         "summary": "实时 WebSocket 连接",

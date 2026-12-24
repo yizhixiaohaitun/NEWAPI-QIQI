@@ -26,7 +26,7 @@ import (
 const (
 	maxRTCSession = 64 << 10
 	maxRTCSDP     = 128 << 10
-	maxRTCRequest = maxRTCSession + maxRTCSDP + 16<<10
+	maxRTCRequest = maxRTCSession + 2*maxRTCSDP + 16<<10
 )
 
 type rtcSession map[string]json.RawMessage
@@ -95,7 +95,7 @@ func RealtimeClientSecret(c *gin.Context) {
 			return
 		}
 	}
-	routeRTC(c, request.Session, func(_ *relaycommon.RelayInfo, session rtcSession) {
+	routeRTC(c, request.Session, "", func(_ *relaycommon.RelayInfo, session rtcSession) {
 		encoded, err := common.Marshal(session)
 		if err != nil || len(encoded) > maxRTCSession {
 			rtcError(c, 400, "invalid_session", "Session exceeds the size limit.")
@@ -107,9 +107,63 @@ func RealtimeClientSecret(c *gin.Context) {
 			rtcError(c, 429, "client_secret_limit", "Too many active client secrets.")
 			return
 		}
-		session["object"] = json.RawMessage(`"realtime.session"`)
-		session["id"] = json.RawMessage(`"sess_` + rand.Text() + `"`)
+		object, prefix := `"realtime.session"`, "sess_"
+		if rtcSessionType(session) == "live" {
+			object, prefix = `"live.session"`, "live_sess_"
+		}
+		session["object"] = json.RawMessage(object)
+		session["id"] = json.RawMessage(`"` + prefix + rand.Text() + `"`)
 		c.JSON(http.StatusOK, gin.H{"value": value, "expires_at": expiresAt, "session": session})
+	})
+}
+
+type rtcLiveRequest struct {
+	Session   json.RawMessage `json:"session"`
+	Transport struct {
+		Type string `json:"type"`
+		SDP  string `json:"sdp"`
+	} `json:"transport"`
+}
+
+func RealtimeLiveSessionCreate(c *gin.Context) {
+	body, kind, _, ok := readRTCBody(c)
+	if !ok {
+		return
+	}
+	if kind != "application/json" {
+		rtcError(c, 415, "invalid_content_type", "Expected application/json.")
+		return
+	}
+	var request rtcLiveRequest
+	if common.Unmarshal(body, &request) != nil || request.Transport.Type != "webrtc" || !isRTCSDP([]byte(request.Transport.SDP), false) {
+		rtcError(c, 400, "invalid_request", "A Live session and WebRTC SDP offer are required.")
+		return
+	}
+	sessionRaw := request.Session
+	if scoped := middleware.RealtimeScopedSession(c); scoped != "" {
+		// The scoped credential owns the session config; never let the request body override it.
+		sessionRaw = []byte(scoped)
+	}
+	var session rtcSession
+	if common.Unmarshal(sessionRaw, &session) != nil || session == nil {
+		rtcError(c, 400, "invalid_session", "A Live session with a routing model is required.")
+		return
+	}
+	if _, exists := session["type"]; !exists {
+		session["type"] = json.RawMessage(`"live"`)
+	}
+	var sessionType string
+	if common.Unmarshal(session["type"], &sessionType) != nil || sessionType != "live" {
+		rtcError(c, 400, "invalid_session", "A Live session with type live is required.")
+		return
+	}
+	canonicalSession, err := common.Marshal(session)
+	if err != nil {
+		rtcError(c, 400, "invalid_session", "A Live session with a routing model is required.")
+		return
+	}
+	routeRTC(c, canonicalSession, "live", func(info *relaycommon.RelayInfo, session rtcSession) {
+		createRTCCall(c, info, session, []byte(request.Transport.SDP))
 	})
 }
 
@@ -140,7 +194,7 @@ func RealtimeCall(c *gin.Context) {
 		rtcError(c, 400, "invalid_sdp", "Expected a WebRTC SDP offer.")
 		return
 	}
-	routeRTC(c, session, func(info *relaycommon.RelayInfo, session rtcSession) {
+	routeRTC(c, session, "realtime", func(info *relaycommon.RelayInfo, session rtcSession) {
 		createRTCCall(c, info, session, sdp)
 	})
 }
@@ -234,7 +288,7 @@ func parseRTCSession(raw []byte, query string) (rtcSession, string, bool) {
 			return nil, "", false
 		}
 	}
-	if common.Unmarshal(session["type"], &kind) != nil || kind != "realtime" || session["client_secret"] != nil || session["id"] != nil || session["object"] != nil {
+	if common.Unmarshal(session["type"], &kind) != nil || (kind != "realtime" && kind != "live") || session["client_secret"] != nil || session["id"] != nil || session["object"] != nil {
 		return nil, "", false
 	}
 	if m, exists := session["model"]; exists {
@@ -248,16 +302,24 @@ func parseRTCSession(raw []byte, query string) (rtcSession, string, bool) {
 	if name == "" || len(name) > 255 || strings.TrimSpace(name) != name || strings.ContainsAny(name, "\r\n\x00") {
 		return nil, "", false
 	}
-	if limit := session["max_output_tokens"]; limit != nil && !helper.ValidRealtimeMaxTokens(string(limit)) {
-		return nil, "", false
+	if kind == "realtime" {
+		if limit := session["max_output_tokens"]; limit != nil && !helper.ValidRealtimeMaxTokens(string(limit)) {
+			return nil, "", false
+		}
 	}
 	return session, name, true
 }
 
-func routeRTC(c *gin.Context, raw []byte, serve func(*relaycommon.RelayInfo, rtcSession)) {
+func rtcSessionType(session rtcSession) string {
+	var kind string
+	_ = common.Unmarshal(session["type"], &kind)
+	return kind
+}
+
+func routeRTC(c *gin.Context, raw []byte, expectedType string, serve func(*relaycommon.RelayInfo, rtcSession)) {
 	session, name, ok := parseRTCSession(raw, c.Request.URL.RawQuery)
-	if !ok {
-		rtcError(c, 400, "invalid_session", "Use a realtime session with a routing model in session.model or ?model=.")
+	if !ok || (expectedType != "" && rtcSessionType(session) != expectedType) {
+		rtcError(c, 400, "invalid_session", "Use the expected realtime session type and a routing model in session.model or ?model=.")
 		return
 	}
 	middleware.DistributeRealtime(c, name, func(c *gin.Context) {
@@ -268,9 +330,13 @@ func routeRTC(c *gin.Context, raw []byte, serve func(*relaycommon.RelayInfo, rtc
 		if info.ChannelBaseUrl == "" && info.ChannelType == constant.ChannelTypeOpenAI {
 			info.ChannelBaseUrl = constant.ChannelBaseURLs[constant.ChannelTypeOpenAI]
 		}
+		upstreamPath := rtcCallPath
+		if rtcSessionType(session) == "live" {
+			upstreamPath = rtcLiveSessionPath
+		}
 		if info.ChannelType != constant.ChannelTypeOpenAI || info.ApiKey == "" ||
 			len(info.ParamOverride) != 0 || len(info.HeadersOverride) != 0 || info.ChannelSetting.SystemPrompt != "" ||
-			helper.ModelMappedHelper(c, info, nil) != nil || rtcURL(info) == "" {
+			helper.ModelMappedHelper(c, info, nil) != nil || rtcURLForPath(info, upstreamPath) == "" {
 			rtcError(c, 503, "webrtc_unavailable", "WebRTC is not available for this channel configuration.")
 			return
 		}
