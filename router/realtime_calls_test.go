@@ -223,7 +223,8 @@ func TestRealtimeWebRTCLiveSessionAPI(t *testing.T) {
 		}
 		body, readErr := io.ReadAll(r.Body)
 		assert.NoError(t, readErr)
-		assert.JSONEq(t, strings.Replace(rtcLiveConfig, `"talk"`, `"vendor-chat"`, 1), gjson.GetBytes(body, "session").Raw)
+		assert.JSONEq(t, `{"model":"vendor-chat","audio":{"output":{"voice":"marin"}}}`, gjson.GetBytes(body, "session").Raw)
+		assert.False(t, gjson.GetBytes(body, "session.type").Exists())
 		assert.Equal(t, "webrtc", gjson.GetBytes(body, "transport.type").String())
 		assert.Equal(t, rtcOffer, gjson.GetBytes(body, "transport.sdp").String())
 		w.Header().Set("Content-Type", "application/json")

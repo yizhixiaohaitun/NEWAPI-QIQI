@@ -44,14 +44,23 @@ func rtcURLForPath(info *relaycommon.RelayInfo, path string) string {
 }
 
 func rtcLiveSessionRequest(ctx context.Context, info *relaycommon.RelayInfo, session rtcSession, sdp []byte) (*http.Request, error) {
-	session["model"], _ = common.Marshal(info.UpstreamModelName)
+	// `type: live` identifies the gateway route, but it is not part of OpenAI's
+	// Live MediaSessionConfig. Keep it out of the provider request; OpenAI's Live
+	// create schema starts with session.model and rejects unknown session fields.
+	upstreamSession := make(rtcSession, len(session))
+	for key, value := range session {
+		if key != "type" {
+			upstreamSession[key] = value
+		}
+	}
+	upstreamSession["model"], _ = common.Marshal(info.UpstreamModelName)
 	body, err := common.Marshal(struct {
 		Session   rtcSession `json:"session"`
 		Transport struct {
 			Type string `json:"type"`
 			SDP  string `json:"sdp"`
 		} `json:"transport"`
-	}{Session: session, Transport: struct {
+	}{Session: upstreamSession, Transport: struct {
 		Type string `json:"type"`
 		SDP  string `json:"sdp"`
 	}{Type: "webrtc", SDP: string(sdp)}})

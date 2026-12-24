@@ -89,7 +89,7 @@ func TestRealtimeWebRTCLiveChrome(t *testing.T) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
 		require.NoError(t, err)
 		assert.Equal(t, "vendor-chat", gjson.GetBytes(body, "session.model").String())
-		assert.Equal(t, "live", gjson.GetBytes(body, "session.type").String())
+		assert.False(t, gjson.GetBytes(body, "session.type").Exists())
 		assert.Equal(t, "webrtc", gjson.GetBytes(body, "transport.type").String())
 		offers <- gjson.GetBytes(body, "transport.sdp").String()
 		select {
