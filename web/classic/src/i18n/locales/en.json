@@ -3841,6 +3841,25 @@
     "启用节日折扣": "Enable festival discount",
     "折扣系数": "Discount factor",
     "最终消耗 = 原消耗 × 系数": "Final consumption = original consumption × factor",
-    "额度增加": "Quota Increase"
+    "额度增加": "Quota Increase",
+    "按秒计费": "Pay per second",
+    "活跃": "Active",
+    "待机": "Standby",
+    "用量不完整": "Usage incomplete",
+    "活跃时长价格": "Active duration price",
+    "待机时长价格": "Standby duration price",
+    "初始预留": "Initial reservation",
+    "时长计费：{{seconds}} 秒": "Duration billing: {{seconds}} seconds",
+    "活跃时长：{{seconds}} 秒": "Active duration: {{seconds}} seconds",
+    "待机时长：{{seconds}} 秒": "Standby duration: {{seconds}} seconds",
+    "用量未完成：缺少最终回执": "Usage incomplete: final receipt missing",
+    "实际扣费：{{amount}}": "Actual charge: {{amount}}",
+    "实际活跃单价：{{symbol}}{{price}} / 分钟": "Effective active rate: {{symbol}}{{price}} / minute",
+    "实际待机单价：{{symbol}}{{price}} / 分钟": "Effective standby rate: {{symbol}}{{price}} / minute",
+    "折扣系数：{{discount}}x": "Discount factor: {{discount}}x",
+    "结算未完成": "Settlement incomplete",
+    "应计金额：{{amount}}": "Accrued amount: {{amount}}",
+    "未结金额：{{amount}}": "Unsettled amount: {{amount}}",
+    "待退金额：{{amount}}": "Pending refund: {{amount}}"
   }
 }

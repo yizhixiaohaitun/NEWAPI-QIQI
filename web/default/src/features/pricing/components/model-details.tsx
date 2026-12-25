@@ -67,8 +67,17 @@ import {
   isDynamicPricingModel,
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
-import { getAvailableGroups, isTokenBasedModel } from '../lib/model-helpers'
-import { formatFixedPrice, formatGroupPrice } from '../lib/price'
+import {
+  getAvailableGroups,
+  isDurationModel,
+  isTokenBasedModel,
+} from '../lib/model-helpers'
+import {
+  formatDurationGroupPrice,
+  formatDurationPrice,
+  formatFixedPrice,
+  formatGroupPrice,
+} from '../lib/price'
 import type {
   ModelCapability,
   PriceType,
@@ -702,6 +711,52 @@ function PriceSection(props: {
     )
   }
 
+  if (isDurationModel(props.model)) {
+    return (
+      <section>
+        <SectionTitle>{t('Base Price')}</SectionTitle>
+        <div className='space-y-2'>
+          <div className='flex items-baseline justify-between gap-4'>
+            <span className='text-muted-foreground text-sm'>
+              {t('Active audio')} / {t('Minute')}
+            </span>
+            <span className='text-foreground font-mono text-sm font-semibold tabular-nums'>
+              {formatDurationPrice(
+                props.model,
+                'active',
+                props.showRechargePrice,
+                props.priceRate,
+                props.usdExchangeRate
+              )}
+            </span>
+          </div>
+          {props.model.standby_price_per_minute != null && (
+            <div className='flex items-baseline justify-between gap-4'>
+              <span className='text-muted-foreground text-sm'>
+                {t('Standby')} / {t('Minute')}
+              </span>
+              <span className='text-foreground font-mono text-sm font-semibold tabular-nums'>
+                {formatDurationPrice(
+                  props.model,
+                  'standby',
+                  props.showRechargePrice,
+                  props.priceRate,
+                  props.usdExchangeRate
+                )}
+              </span>
+            </div>
+          )}
+          {props.model.minimum_seconds != null &&
+            props.model.minimum_seconds > 0 && (
+              <p className='text-muted-foreground text-xs'>
+                {t('Initial reservation')}: {props.model.minimum_seconds}s
+              </p>
+            )}
+        </div>
+      </section>
+    )
+  }
+
   if (!isTokenBased) {
     return (
       <section>
@@ -909,6 +964,64 @@ function GroupPricingSection(props: {
 
   const thClass =
     'text-muted-foreground py-2 text-[10px] font-medium tracking-wider uppercase'
+
+  if (isDurationModel(props.model)) {
+    return (
+      <section>
+        <SectionTitle>{t('Pricing by Group')}</SectionTitle>
+        <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
+        <StaticDataTable
+          className='-mx-4 rounded-none border-0 sm:mx-0'
+          tableClassName='text-sm'
+          headerRowClassName='hover:bg-transparent'
+          data={availableGroups}
+          getRowKey={(group) => group}
+          columns={[
+            {
+              id: 'group',
+              header: t('Group'),
+              className: thClass,
+              cellClassName: 'py-2.5',
+              cell: (group) => <GroupBadge group={group} size='sm' />,
+            },
+            {
+              id: 'ratio',
+              header: t('Ratio'),
+              className: thClass,
+              cellClassName: 'text-muted-foreground py-2.5 font-mono',
+              cell: (group) => `${props.groupRatio[group] || 1}x`,
+            },
+            {
+              id: 'active',
+              header: t('Active audio'),
+              className: `${thClass} text-right`,
+              cellClassName: 'py-2.5 text-right font-mono',
+              cell: (group: string) =>
+                `${formatDurationGroupPrice(props.model, group, 'active', showRechargePrice, props.priceRate, props.usdExchangeRate, props.groupRatio)} / ${t('Minute')}`,
+            },
+            ...(props.model.standby_price_per_minute != null
+              ? [
+                  {
+                    id: 'standby',
+                    header: t('Standby'),
+                    className: `${thClass} text-right`,
+                    cellClassName: 'py-2.5 text-right font-mono',
+                    cell: (group: string) =>
+                      `${formatDurationGroupPrice(props.model, group, 'standby', showRechargePrice, props.priceRate, props.usdExchangeRate, props.groupRatio)} / ${t('Minute')}`,
+                  },
+                ]
+              : []),
+          ]}
+        />
+        {props.model.minimum_seconds != null &&
+          props.model.minimum_seconds > 0 && (
+            <p className='text-muted-foreground/60 mt-2 text-xs'>
+              {t('Initial reservation')}: {props.model.minimum_seconds}s
+            </p>
+          )}
+      </section>
+    )
+  }
 
   if (isDynamicPricingModel(props.model)) {
     const dynamicTiers = getDynamicPricingTiers(props.model)

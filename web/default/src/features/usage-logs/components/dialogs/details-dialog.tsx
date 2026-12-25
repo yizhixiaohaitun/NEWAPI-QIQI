@@ -53,6 +53,9 @@ import {
   decodeBillingExprB64,
   getTieredBillingSummary,
   hasAnyCacheTokens,
+  isDurationBilling,
+  formatDurationSeconds,
+  durationMinutePrice,
   isViolationFeeLog,
   getFirstResponseTimeColor,
   getResponseTimeColor,
@@ -215,7 +218,70 @@ function BillingBreakdown(props: {
   const fmtPrice = (usd: number) => formatBillingCurrencyFromUSD(usd, priceOpts)
   const baseInputUSD = other.model_ratio != null ? other.model_ratio * 2.0 : 0
 
-  if (isTieredExpr) {
+  if (isDurationBilling(other)) {
+    rows.push({ label: t('Billing Mode'), value: t('Duration-based') })
+    rows.push({
+      label: t('Duration'),
+      value: formatDurationSeconds(other.seconds),
+    })
+    if (other.active_seconds != null) {
+      rows.push({
+        label: t('Active duration'),
+        value: formatDurationSeconds(other.active_seconds),
+      })
+    }
+    if (other.paused_seconds != null) {
+      rows.push({
+        label: t('Paused duration'),
+        value: formatDurationSeconds(other.paused_seconds),
+      })
+    }
+    if (other.price_per_minute != null) {
+      rows.push({
+        label: t('Effective active rate'),
+        value: `${fmtPrice(durationMinutePrice(other, other.price_per_minute))}/min`,
+      })
+    }
+    if (other.standby_price_per_minute != null) {
+      rows.push({
+        label: t('Effective standby rate'),
+        value: `${fmtPrice(durationMinutePrice(other, other.standby_price_per_minute))}/min`,
+      })
+    }
+    if (other.usage_incomplete) {
+      rows.push({ label: t('Usage status'), value: t('Usage incomplete') })
+    }
+    if (
+      other.festival_discount_enabled &&
+      other.festival_discount_factor != null
+    ) {
+      rows.push({
+        label: t('Discount factor'),
+        value: `${other.festival_discount_factor}x`,
+      })
+    }
+    if (other.settlement_failed) {
+      rows.push({ label: t('Settlement'), value: t('Settlement incomplete') })
+      if (other.expected_quota != null) {
+        rows.push({
+          label: t('Expected charge'),
+          value: formatLogQuota(other.expected_quota),
+        })
+      }
+      if (other.unsettled_quota) {
+        rows.push({
+          label: t('Unsettled amount'),
+          value: formatLogQuota(other.unsettled_quota),
+        })
+      }
+      if (other.pending_refund_quota) {
+        rows.push({
+          label: t('Pending refund'),
+          value: formatLogQuota(other.pending_refund_quota),
+        })
+      }
+    }
+  } else if (isTieredExpr) {
     rows.push({
       label: t('Billing Mode'),
       value: t('Dynamic Pricing'),
@@ -273,7 +339,12 @@ function BillingBreakdown(props: {
     })
   }
 
-  if (!isTieredExpr && isClaude && hasAnyCacheTokens(other)) {
+  if (
+    !isDurationBilling(other) &&
+    !isTieredExpr &&
+    isClaude &&
+    hasAnyCacheTokens(other)
+  ) {
     if (other.cache_ratio != null && other.cache_ratio !== 1) {
       rows.push({
         label: t('Cache Read'),
@@ -309,7 +380,7 @@ function BillingBreakdown(props: {
     }
   }
 
-  if (!isTieredExpr) {
+  if (!isDurationBilling(other) && !isTieredExpr) {
     if (other.audio_ratio != null && other.audio_ratio !== 1) {
       rows.push({
         label: t('Audio input'),
@@ -1056,9 +1127,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {/* Token breakdown (for consume/error types with token data) */}
-        {isDisplayableType(props.log.type) && other && (
-          <TokenBreakdown log={props.log} other={other} />
-        )}
+        {isDisplayableType(props.log.type) &&
+          other &&
+          !isDurationBilling(other) && (
+            <TokenBreakdown log={props.log} other={other} />
+          )}
 
         {/* Billing breakdown (consume type) */}
         {isConsume && other && !isViolation && (

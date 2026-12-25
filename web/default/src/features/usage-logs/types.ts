@@ -198,6 +198,19 @@ export interface LogOtherData {
   // billing_mode === 'tiered_expr'. expr_b64 is the base64-encoded billing
   // expression and matched_tier is the label of the tier that fired.
   billing_mode?: string
+  billing_unit?: string
+  seconds?: number
+  active_seconds?: number
+  paused_seconds?: number
+  price_per_minute?: number
+  standby_price_per_minute?: number
+  usage_incomplete?: boolean
+  festival_discount_enabled?: boolean
+  festival_discount_factor?: number
+  settlement_failed?: boolean
+  expected_quota?: number
+  unsettled_quota?: number
+  pending_refund_quota?: number
   expr_b64?: string
   matched_tier?: string
   reasoning_effort?: string

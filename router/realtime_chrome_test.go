@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -83,12 +84,20 @@ func TestRealtimeWebRTCLiveChrome(t *testing.T) {
 	offers := make(chan string, 1)
 	answers := make(chan string, 1)
 	defer stop()
+	peers := make(chan *websocket.Conn, 1)
 	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
+		if r.URL.Path == rtcLiveSessions+"/live_rtc_local/attach" {
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if assert.NoError(t, err) {
+				peers <- conn
+			}
+			return
+		}
 		assert.Equal(t, rtcLiveSessions, r.URL.Path)
 		body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
 		require.NoError(t, err)
-		assert.Equal(t, "vendor-chat", gjson.GetBytes(body, "session.model").String())
+		assert.Equal(t, "gpt-live-1.2", gjson.GetBytes(body, "session.model").String())
 		assert.False(t, gjson.GetBytes(body, "session.type").Exists())
 		assert.Equal(t, "webrtc", gjson.GetBytes(body, "transport.type").String())
 		offers <- gjson.GetBytes(body, "transport.sdp").String()
@@ -108,6 +117,7 @@ func TestRealtimeWebRTCLiveChrome(t *testing.T) {
 			return
 		}
 	})
+	liveRouting(t)
 	issued, _ := rtcPost(t, srv, rtcSecrets, "sk-fixturestt", "application/json", rtcLiveIssue, http.StatusOK)
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -138,7 +148,10 @@ func TestRealtimeWebRTCLiveChrome(t *testing.T) {
 	out, err := exec.CommandContext(ctx, "python", "-B", "testdata/realtime/peer.py", site.URL, srv.URL+rtcLiveSessions, "live").CombinedOutput()
 	t.Log(string(out))
 	require.NoError(t, err)
-	cost, err := common.QuotaFromFloatStrict(0.01 * common.QuotaPerUnit)
-	require.NoError(t, err)
-	sttBalanceCheck(t, cost)
+	// Browser closure is not a billing receipt. Only this separate provider
+	// event authorizes settlement and it includes the 15s WebRTC startup.
+	peer := livePeer(t, peers)
+	sttBalanceCheck(t, 25000)
+	sttWrite(t, peer, `{"type":"session.closed","session":{"id":"live_rtc_local"},"usage":{"seconds":18}}`)
+	livePosting(t, 30000)
 }

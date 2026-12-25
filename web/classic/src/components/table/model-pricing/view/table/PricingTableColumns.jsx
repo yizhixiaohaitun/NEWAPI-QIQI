@@ -47,6 +47,12 @@ function renderQuotaType(type, t) {
           {t('按量计费')}
         </Tag>
       );
+    case 2:
+      return (
+        <Tag color='green' shape='circle'>
+          {t('按秒计费')}
+        </Tag>
+      );
     default:
       return t('未知');
   }

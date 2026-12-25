@@ -279,6 +279,9 @@ func taskPerCallQuota(groupRatioInfo types.GroupRatioInfo, modelPrice, modelRati
 }
 
 func HasModelBillingConfig(modelName string) bool {
+	if _, ok := types.VoiceRateFor(modelName); ok {
+		return true
+	}
 	if _, ok := ratio_setting.GetModelPrice(modelName, false); ok {
 		return true
 	}

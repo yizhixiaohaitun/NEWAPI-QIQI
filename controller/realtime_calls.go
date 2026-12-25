@@ -340,6 +340,22 @@ func routeRTC(c *gin.Context, raw []byte, expectedType string, serve func(*relay
 			rtcError(c, 503, "webrtc_unavailable", "WebRTC is not available for this channel configuration.")
 			return
 		}
+		if name == types.LiveTranscribeModel || info.UpstreamModelName == types.LiveTranscribeModel {
+			rtcError(c, 400, "invalid_session", "Use the transcription WebSocket for Live transcription.")
+			return
+		}
+		if name == types.LiveVoiceModel || info.UpstreamModelName == types.LiveVoiceModel {
+			if rtcSessionType(session) != "live" || !restrictMeteredLiveSession(session) {
+				rtcError(c, 400, "invalid_session", "Use a Live audio session without paid delegation, triggers or unsupported data channel events.")
+				return
+			}
+			if price, err := helper.VoicePrice(c, info); err != nil || price.FreeModel {
+				rtcError(c, 503, "billing_unavailable", "Live WebRTC requires valid positive duration pricing.")
+				return
+			}
+			serve(info, session)
+			return
+		}
 		// Media travels peer-to-peer. Client-reported usage is not a receipt.
 		if billing_setting.GetBillingMode(name) == billing_setting.BillingModeTieredExpr {
 			rtcError(c, 503, "webrtc_requires_call_price", "WebRTC requires a positive per-call price.")

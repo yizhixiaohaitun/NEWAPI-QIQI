@@ -107,3 +107,8 @@ export function replaceModelInPath(path: string, modelName: string): string {
 export function isTokenBasedModel(model: PricingModel): boolean {
   return model.quota_type === QUOTA_TYPE_VALUES.TOKEN
 }
+
+/** Duration models are billed by seconds, not by tokens or requests. */
+export function isDurationModel(model: PricingModel): boolean {
+  return model.quota_type === 2 && model.billing_mode === 'duration'
+}

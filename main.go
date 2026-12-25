@@ -255,6 +255,9 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(fmt.Sprintf("server forced to shutdown: %v", err))
 	}
+	if err := controller.ShutdownLiveMeters(ctx); err != nil {
+		common.SysError("Live billing drain incomplete: " + err.Error())
+	}
 	if err := middleware.ShutdownContextRequestAudit(ctx); err != nil {
 		common.SysError(fmt.Sprintf("context request audit shutdown incomplete: %v", err))
 	}

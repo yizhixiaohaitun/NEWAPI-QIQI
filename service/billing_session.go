@@ -75,7 +75,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		if delta > 0 {
 			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
 		} else {
-			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+			tokenErr = model.RestoreTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta, s.relayInfo.PriceData.Voice != nil)
 		}
 		if tokenErr != nil {
 			s.reviewReceipt = nil
@@ -113,6 +113,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	// 复制需要的值到闭包中
 	tokenId := s.relayInfo.TokenId
 	tokenKey := s.relayInfo.TokenKey
+	immediate := s.relayInfo.PriceData.Voice != nil
 	isPlayground := s.relayInfo.IsPlayground
 	tokenConsumed := s.tokenConsumed
 	extraReserved := s.extraReserved
@@ -135,7 +136,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
-			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
+			if err := model.RestoreTokenQuota(tokenId, tokenKey, tokenConsumed, immediate); err != nil {
 				receipt = nil
 				common.SysLog("error refunding token quota: " + err.Error())
 			}
@@ -249,7 +250,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
-			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
+			if rollbackErr := model.RestoreTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed, s.relayInfo.PriceData.Voice != nil); rollbackErr != nil {
 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
 			}
@@ -278,9 +279,9 @@ func (s *BillingSession) reserveFunding(delta int) error {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
 		var err error
-		if s.relayInfo.RealtimeTranscription || s.relayInfo.RealtimeGA {
+		if funding.immediate || s.relayInfo.RealtimeTranscription || s.relayInfo.RealtimeGA {
 			// Preserve the initial hold in funding.consumed for a later rollback.
-			err = model.ReserveWalletForBilling(funding.userId, delta)
+			err = funding.reserve(delta)
 		} else {
 			err = model.DecreaseUserQuota(funding.userId, delta, false)
 		}
@@ -305,7 +306,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.IncreaseUserQuota(funding.userId, delta, false); err != nil {
+		if err := model.IncreaseUserQuota(funding.userId, delta, funding.immediate); err != nil {
 			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
 		} else {
 			funding.consumed -= delta
@@ -424,7 +425,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 		session := &BillingSession{
 			relayInfo:     relayInfo,
-			funding:       &WalletFunding{userId: relayInfo.UserId},
+			funding:       &WalletFunding{userId: relayInfo.UserId, immediate: relayInfo.PriceData.Voice != nil},
 			reviewReceipt: receipt,
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {

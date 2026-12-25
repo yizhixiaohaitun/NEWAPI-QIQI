@@ -5512,6 +5512,23 @@
     "The logo image must be 256 KiB or smaller": "The logo image must be 256 KiB or smaller",
     "Choose a PNG, JPEG, WebP, or GIF image": "Choose a PNG, JPEG, WebP, or GIF image",
     "The logo dimensions must not exceed 4096 x 4096 pixels": "The logo dimensions must not exceed 4096 x 4096 pixels",
-    "Quota Increase": "Quota Increase"
+    "Quota Increase": "Quota Increase",
+    "Duration-based": "Duration-based",
+    "Active audio": "Active audio",
+    "Standby": "Standby",
+    "Minimum duration": "Minimum duration",
+    "Initial reservation": "Initial reservation",
+    "Duration billing": "Duration billing",
+    "Active duration": "Active duration",
+    "Paused duration": "Paused duration",
+    "Usage status": "Usage status",
+    "Usage incomplete": "Usage incomplete",
+    "Effective active rate": "Effective active rate",
+    "Effective standby rate": "Effective standby rate",
+    "Settlement": "Settlement",
+    "Settlement incomplete": "Settlement incomplete",
+    "Expected charge": "Expected charge",
+    "Unsettled amount": "Unsettled amount",
+    "Pending refund": "Pending refund"
   }
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gorilla/websocket"
+	"github.com/shopspring/decimal"
 )
 
 const pcmBytesPerSecond = 24000 * 2
@@ -170,7 +171,17 @@ func (s *TranscriptionSession) ClosingUsage(info *relaycommon.RelayInfo) (dto.Re
 }
 
 func (s *TranscriptionSession) estimate(pcm int, text string) dto.RealtimeUsage {
-	audio := max(1, service.RealtimeInputAudioTokens(float64(pcm)/pcmBytesPerSecond))
+	return s.withDuration(float64(pcm)/pcmBytesPerSecond, text)
+}
+
+func (s *TranscriptionSession) withDuration(seconds float64, text string) dto.RealtimeUsage {
+	if s.Live {
+		// Keep decimal receipts on the right side of quota half-steps
+		// (e.g. 0.7 + 0.2 must reach the billing layer as 0.9).
+		total := decimal.NewFromFloat(s.total.DurationSeconds).Add(decimal.NewFromFloat(seconds))
+		return dto.RealtimeUsage{DurationSeconds: total.InexactFloat64()}
+	}
+	audio := max(1, service.RealtimeInputAudioTokens(seconds))
 	return s.withTurn(audio, 0, service.CountTextToken(text, s.Model))
 }
 
@@ -199,7 +210,7 @@ func (s *TranscriptionSession) completedUsage(e sttEvent, transcript string) *dt
 		if !ok || err != nil || value < 0 || value > 300 {
 			return nil
 		}
-		sum = s.withTurn(max(1, service.RealtimeInputAudioTokens(value)), 0, service.CountTextToken(transcript, s.Model))
+		sum = s.withDuration(value, transcript)
 	case "tokens":
 		// 128 turns at this bound still fit int32. Omitted details mean all
 		// audio input and text output, not zero billable tokens.
@@ -227,7 +238,12 @@ func (s *TranscriptionSession) completedUsage(e sttEvent, transcript string) *dt
 		if audio+text != usage.InputTokens {
 			return nil
 		}
-		sum = s.withTurn(audio, text, usage.OutputTokens)
+		if s.Live {
+			// A valid token receipt carries no duration. Only charge sent PCM.
+			sum = s.estimate(s.turn.pcm, "")
+		} else {
+			sum = s.withTurn(audio, text, usage.OutputTokens)
+		}
 	default:
 		return nil
 	}

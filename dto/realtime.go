@@ -38,6 +38,8 @@ type RealtimeResponse struct {
 }
 
 type RealtimeUsage struct {
+	// Cumulative audio seconds for duration-billed transcription sessions.
+	DurationSeconds float64 `json:"-"`
 	// Subset of input_token_details, retained for GA per-modality cache pricing.
 	CachedDetails      InputTokenDetails  `json:"-"`
 	TotalTokens        int                `json:"total_tokens"`

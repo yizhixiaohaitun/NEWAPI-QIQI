@@ -172,6 +172,12 @@ const PricingCardView = ({
           {t('按量计费')}
         </Tag>
       );
+    } else if (record.quota_type === 2) {
+      billingTag = (
+        <Tag key='billing' shape='circle' color='green' size='small'>
+          {t('按秒计费')}
+        </Tag>
+      );
     }
 
     // 自定义标签（右边）
@@ -268,11 +274,13 @@ const PricingCardView = ({
                         {model.model_name}
                       </h3>
                       <div className='flex flex-col gap-1 text-xs mt-1'>
-                        {priceData.isDynamicPricing ? (
-                          formatDynamicPriceSummary(priceData.billingExpr, t, priceData.usedGroupRatio)
-                        ) : (
-                          formatPriceInfo(priceData, t, siteDisplayType)
-                        )}
+                        {priceData.isDynamicPricing
+                          ? formatDynamicPriceSummary(
+                              priceData.billingExpr,
+                              t,
+                              priceData.usedGroupRatio,
+                            )
+                          : formatPriceInfo(priceData, t, siteDisplayType)}
                       </div>
                     </div>
                   </div>

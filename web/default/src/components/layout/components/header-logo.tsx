@@ -16,10 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { DEFAULT_LOGO } from '@/lib/constants'
 import { cn } from '@/lib/utils'
 
 interface HeaderLogoProps {
-  src: string
+  src?: string
   alt?: string
   loading: boolean
   logoLoaded: boolean
@@ -39,7 +40,7 @@ export function HeaderLogo({
 }: HeaderLogoProps) {
   return (
     <img
-      src={src}
+      src={src || DEFAULT_LOGO}
       alt={alt}
       className={cn(
         'h-6 w-6 rounded-full transition-opacity duration-200',

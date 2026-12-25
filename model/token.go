@@ -440,7 +440,37 @@ func DeleteTokenById(id int, userId int) (err error) {
 	return token.Delete()
 }
 
-func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
+// ReserveVoiceToken atomically checks the current limit and debits it. Never
+// authorize the next audio chunk from stale cache or a pending batch delta.
+func ReserveVoiceToken(id int, key string, quota int) error {
+	if quota <= 0 {
+		return errors.New("invalid voice token hold")
+	}
+	result := DB.Model(&Token{}).Where("id = ? AND status = ? AND (unlimited_quota = ? OR remain_quota >= ?)", id, common.TokenStatusEnabled, true, quota).
+		Updates(map[string]interface{}{
+			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
+			"used_quota":    gorm.Expr("used_quota + ?", quota),
+			"accessed_time": common.GetTimestamp(),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("insufficient token quota or disabled token")
+	}
+	if common.RedisEnabled {
+		if err := cacheDecrTokenQuota(key, int64(quota)); err != nil {
+			common.SysError("voice token hold committed; cache refresh pending")
+		}
+	}
+	return nil
+}
+
+func IncreaseTokenQuota(tokenId int, key string, quota int) error {
+	return RestoreTokenQuota(tokenId, key, quota, false)
+}
+
+func RestoreTokenQuota(tokenId int, key string, quota int, immediate bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
@@ -452,7 +482,7 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 			}
 		})
 	}
-	if common.BatchUpdateEnabled && !VerifiedRegistrationReview() {
+	if !immediate && common.BatchUpdateEnabled && !VerifiedRegistrationReview() {
 		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
 		return nil
 	}

@@ -56,9 +56,9 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 	sqlDB.SetMaxOpenConns(1)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
-	oldMemory, oldRedis, oldConsume := common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled
+	oldMemory, oldRedis, oldConsume, oldBatch := common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled
 	oldRatios, oldAudio, oldCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.AudioRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
-	oldPre := common.PreConsumedQuota
+	oldPre, oldUnit := common.PreConsumedQuota, common.QuotaPerUnit
 	oldReminder := common.QuotaRemindThreshold
 	oldMode := gin.Mode()
 	t.Cleanup(func() {
@@ -66,8 +66,8 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 		model.DB, model.LOG_DB = oldDB, oldLogDB
 		common.SetMainDatabaseType(oldMain)
 		common.SetLogDatabaseType(oldLog)
-		common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled = oldMemory, oldRedis, oldConsume
-		common.PreConsumedQuota = oldPre
+		common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled = oldMemory, oldRedis, oldConsume, oldBatch
+		common.PreConsumedQuota, common.QuotaPerUnit = oldPre, oldUnit
 		common.QuotaRemindThreshold = oldReminder
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
 		require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(oldAudio))
@@ -79,14 +79,15 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitLogDB())
-	common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled = false, false, true
-	common.PreConsumedQuota = 10
+	common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled = false, false, true, false
+	common.PreConsumedQuota, common.QuotaPerUnit = 10, 500000
 	// No outbound reminders or persistent notification cleanup worker in this fixture.
 	common.QuotaRemindThreshold = 0
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.UserSubscription{}, &model.Log{}))
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-live-transcribe":1,"other-transcribe":1,"talk":1,"batch":1}`))
-	require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(`{"gpt-live-transcribe":2}`))
-	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"gpt-live-transcribe":3}`))
+	// The similarly named versioned model must keep ordinary token/fixed billing.
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-live-transcribe":1,"gpt-live-transcribe-v2":1,"other-transcribe":1,"talk":1,"batch":1}`))
+	require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(`{"gpt-live-transcribe":2,"gpt-live-transcribe-v2":2}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"gpt-live-transcribe":3,"gpt-live-transcribe-v2":3}`))
 	require.NoError(t, db.Create(&model.User{Id: 1, Username: "fixture", Group: "default", Status: common.UserStatusEnabled, Quota: sttBalance}).Error)
 	require.NoError(t, db.Create(&[]model.Token{
 		{Id: 1, UserId: 1, Key: "fixturestt", Group: "default", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: sttBalance},
@@ -95,8 +96,8 @@ func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...fun
 		{Id: 4, UserId: 1, Key: "shortstt", Group: "default", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: sttBalance, UpstreamTimeout: 1},
 	}).Error)
 	for _, ch := range []model.Channel{
-		{Name: "first", Models: "gpt-live-transcribe,talk,batch", BaseURL: &upstreamURL, ModelMapping: common.GetPointer(`{"gpt-live-transcribe":"vendor-transcribe"}`)},
-		{Name: "second", Models: "other-transcribe", BaseURL: common.GetPointer(upstreamURL + "/second")},
+		{Name: "first", Models: "gpt-live-transcribe,gpt-live-transcribe-v2,talk,batch", BaseURL: &upstreamURL, ModelMapping: common.GetPointer(`{"gpt-live-transcribe":"vendor-transcribe","gpt-live-transcribe-v2":"vendor-transcribe"}`)},
+		{Name: "second", Models: "other-transcribe,live-alias", BaseURL: common.GetPointer(upstreamURL + "/second"), ModelMapping: common.GetPointer(`{"live-alias":"gpt-live-transcribe"}`)},
 	} {
 		ch.Type = constant.ChannelTypeOpenAI
 		ch.SetOtherSettings(dto.ChannelOtherSettings{RealtimeTranscriptionGA: true})
@@ -165,11 +166,15 @@ func sttWrite(t *testing.T, ws *websocket.Conn, frame string) {
 // Hand the provider connection to the test so it can hold back either receipt,
 // inject failures and check the actual ordering without timing assertions.
 func sttLink(t *testing.T, key, update string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
+	return sttLinkWithSetup(t, key, update, nil, subLeft...)
+}
+
+func sttLinkWithSetup(t *testing.T, key, update string, setup func(), subLeft ...int) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
 	peer := make(chan *websocket.Conn, 1)
 	path := sttPath
 	name := gjson.Get(update, "session.audio.input.transcription.model").String()
-	if name == "other-transcribe" {
+	if name == "other-transcribe" || name == "live-alias" {
 		path = "/second" + sttPath
 	}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,6 +189,9 @@ func sttLink(t *testing.T, key, update string, subLeft ...int) (*websocket.Conn,
 	}))
 	t.Cleanup(provider.Close)
 	srv := newTranscriptionGateway(t, provider.URL)
+	if setup != nil {
+		setup()
+	}
 	if key == "subscription" {
 		left := sttBalance
 		if len(subLeft) > 0 {
@@ -213,10 +221,21 @@ func sttLink(t *testing.T, key, update string, subLeft ...int) (*websocket.Conn,
 }
 
 func sttPair(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn, string, string) {
+	return sttPairWithSetup(t, key, name, nil, subLeft...)
+}
+
+func sttPairWithSetup(t *testing.T, key, name string, setup func(), subLeft ...int) (*websocket.Conn, *websocket.Conn, string, string) {
 	t.Helper()
 	update := strings.Replace(sttUpdate, "gpt-live-transcribe", name, 1)
-	client, ws, id := sttLink(t, key, update, subLeft...)
-	want := strings.Replace(update, "gpt-live-transcribe", "vendor-transcribe", 1)
+	client, ws, id := sttLinkWithSetup(t, key, update, setup, subLeft...)
+	upstream := name
+	switch name {
+	case "gpt-live-transcribe", "gpt-live-transcribe-v2":
+		upstream = "vendor-transcribe"
+	case "live-alias":
+		upstream = "gpt-live-transcribe"
+	}
+	want := strings.Replace(sttUpdate, "gpt-live-transcribe", upstream, 1)
 	sttWrite(t, ws, sttCreated)
 	request := sttRead(t, ws, "session.update")
 	assert.JSONEq(t, want, request)
@@ -225,12 +244,17 @@ func sttPair(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *
 }
 
 func sttReady(t *testing.T, key, name string, subLeft ...int) (*websocket.Conn, *websocket.Conn) {
+	return sttReadyWithSetup(t, key, name, nil, subLeft...)
+}
+
+func sttReadyWithSetup(t *testing.T, key, name string, setup func(), subLeft ...int) (*websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	client, peer, ack, id := sttPair(t, key, name, subLeft...)
+	client, peer, ack, id := sttPairWithSetup(t, key, name, setup, subLeft...)
 	sttWrite(t, peer, ack)
 	got := sttRead(t, client, "session.updated")
 	ack = strings.Replace(ack, `"audio":`, `"id":"`+id+`","audio":`, 1)
-	require.JSONEq(t, strings.Replace(ack, "vendor-transcribe", name, 1), got)
+	upstream := gjson.Get(ack, "session.audio.input.transcription.model").String()
+	require.JSONEq(t, strings.Replace(ack, upstream, name, 1), got)
 	return client, peer
 }
 
@@ -271,7 +295,7 @@ func sttBalanceCheck(t *testing.T, cost int) {
 	assert.Equal(t, sttBalance-cost, token.RemainQuota, "token")
 }
 
-func sttPosting(t *testing.T, client *websocket.Conn, cost, input, output int) {
+func sttPosting(t *testing.T, client *websocket.Conn, cost, input, output int) model.Log {
 	t.Helper()
 	require.NoError(t, client.Close())
 	var logs []model.Log
@@ -290,10 +314,148 @@ func sttPosting(t *testing.T, client *websocket.Conn, cost, input, output int) {
 	var ch model.Channel
 	require.NoError(t, model.DB.First(&ch, logs[0].ChannelId).Error)
 	assert.EqualValues(t, cost, ch.UsedQuota)
+	return logs[0]
+}
+
+func TestRealtimeTranscriptionLiveSeconds(t *testing.T) {
+	client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe")
+	sttBalanceCheck(t, 142) // one second at $0.017/minute
+	sttPush(t, client, peer)
+	first := `{"type":"conversation.item.input_audio_transcription.completed","event_id":"done1","item_id":"A","content_index":0,"transcript":"hello!","usage":{"type":"duration","seconds":1.125}}`
+	sttWrite(t, peer, sttCommitted)
+	sttRead(t, client, "input_audio_buffer.committed")
+	sttWrite(t, peer, first)
+	require.JSONEq(t, first, sttRead(t, client, "conversation.item.input_audio_transcription.completed"))
+	sttBalanceCheck(t, 159)
+
+	sttPush(t, client, peer)
+	sttWrite(t, peer, first) // late replay from A
+	second := strings.NewReplacer(`"A"`, `"B"`, `"done1"`, `"done2"`).Replace(first)
+	sttWrite(t, peer, second) // final before its ACK
+	sttWrite(t, peer, `{"type":"input_audio_buffer.committed","event_id":"ack2","item_id":"B","previous_item_id":"A"}`)
+	sttRead(t, client, "input_audio_buffer.committed")
+	require.JSONEq(t, second, sttRead(t, client, "conversation.item.input_audio_transcription.completed"))
+	sttBalanceCheck(t, 319) // round once over 2.25s, not 159 twice
+	log := sttPosting(t, client, 319, 0, 0)
+	assert.Equal(t, "second", gjson.Get(log.Other, "billing_unit").String())
+	assert.Equal(t, 2.25, gjson.Get(log.Other, "seconds").Float())
+}
+
+func TestRealtimeTranscriptionLivePCMFallback(t *testing.T) {
+	oldGroup := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroup)) })
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":2}`))
+	for _, mode := range []string{"tokens", "missing-usage", "disconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			// No public model ratio; only the resolved target is gpt-live-transcribe.
+			client, peer := sttReady(t, "fixturestt", "live-alias")
+			sttBalanceCheck(t, 283)
+			packet := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 30000)) + `"}`
+			for _, hold := range []int{283, 354} { // 0.625s, then 1.25s at 2x
+				sttWrite(t, client, packet)
+				require.JSONEq(t, packet, sttRead(t, peer, "input_audio_buffer.append"))
+				sttBalanceCheck(t, hold)
+			}
+			sttWrite(t, peer, sttDelta)
+			sttRead(t, client, "conversation.item.input_audio_transcription.delta")
+			if mode != "disconnect" {
+				sttWrite(t, client, sttCommit)
+				sttRead(t, peer, "input_audio_buffer.commit")
+				sttWrite(t, peer, sttCommitted)
+				sttRead(t, client, "input_audio_buffer.committed")
+				final := sttCompleted
+				if mode == "missing-usage" {
+					final, _, _ = strings.Cut(final, `,"usage":`)
+					final += `}`
+				}
+				sttWrite(t, peer, final)
+				require.JSONEq(t, final, sttRead(t, client, "conversation.item.input_audio_transcription.completed"))
+			}
+			log := sttPosting(t, client, 354, 0, 0)
+			assert.Equal(t, 1.25, gjson.Get(log.Other, "seconds").Float())
+			assert.Equal(t, mode == "disconnect", strings.Contains(log.Content, "interrupted"))
+		})
+	}
+}
+
+func TestRealtimeTranscriptionLiveBatchReserveCannotOverdrawToken(t *testing.T) {
+	// Batch updates may be enabled for ordinary traffic, but every duration
+	// reservation must still see the current token balance before forwarding PCM.
+	// Set it only after the fixture has forced its default off; otherwise the
+	// fixture captures the test value and silently disables the scenario.
+	client, peer := sttReadyWithSetup(t, "fixturestt", "gpt-live-transcribe", func() {
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("id = 1").Update("remain_quota", 150).Error)
+		common.BatchUpdateEnabled = true
+	})
+	first := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 24000)) + `"}`
+	sttWrite(t, client, first)
+	require.JSONEq(t, first, sttRead(t, peer, "input_audio_buffer.append"))
+	second := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 48000)) + `"}`
+	sttWrite(t, client, second)
+	require.Equal(t, "insufficient_quota", gjson.Get(sttRead(t, client, "error"), "error.code").String())
+	sttClosed(t, peer)
+	sttClosed(t, client)
+
+	var logs []model.Log
+	require.Eventually(t, func() bool {
+		return model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error == nil && len(logs) == 1
+	}, 2*time.Second, time.Millisecond)
+	assert.Equal(t, 71, logs[0].Quota)
+	var token model.Token
+	require.NoError(t, model.DB.First(&token, 1).Error)
+	// Initial one-second hold (142) minus the unused half-second (71): 79.
+	assert.Equal(t, 79, token.RemainQuota)
+}
+
+func TestRealtimeTranscriptionLiveRejectedAppend(t *testing.T) {
+	// No transcript is returned, but the sent PCM is still billable.
+	setting := operation_setting.GetQiqiSetting()
+	old := setting.ZeroReplyAutoRefundEnabled
+	setting.ZeroReplyAutoRefundEnabled = true
+	t.Cleanup(func() { setting.ZeroReplyAutoRefundEnabled = old })
+	// A subscription with 150 left can hold the initial 142, not 1.5s.
+	client, peer := sttReady(t, "subscription", "gpt-live-transcribe", 150)
+	packet := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 24000)) + `"}`
+	sttWrite(t, client, packet)
+	require.JSONEq(t, packet, sttRead(t, peer, "input_audio_buffer.append"))
+	sttWrite(t, client, `{"type":"input_audio_buffer.append","audio":"`+base64.StdEncoding.EncodeToString(make([]byte, 48000))+`"}`)
+	require.Equal(t, "insufficient_quota", gjson.Get(sttRead(t, client, "error"), "error.code").String())
+	sttClosed(t, peer) // the denied second packet never reached upstream
+	sttClosed(t, client)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, 0.5, gjson.Get(logs[0].Other, "seconds").Float())
+	assert.Equal(t, 71, logs[0].Quota)
+	var sub model.UserSubscription
+	var token model.Token
+	var user model.User
+	require.NoError(t, model.DB.First(&sub, 1).Error)
+	require.NoError(t, model.DB.First(&token, 1).Error)
+	require.NoError(t, model.DB.First(&user, 1).Error)
+	assert.EqualValues(t, sttBalance-150+71, sub.AmountUsed)
+	assert.Equal(t, sttBalance-71, token.RemainQuota)
+	assert.Equal(t, sttBalance, user.Quota)
+}
+
+func TestRealtimeTranscriptionLiveZeroSeconds(t *testing.T) {
+	client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe")
+	sttPush(t, client, peer)
+	sttWrite(t, peer, sttCommitted)
+	sttRead(t, client, "input_audio_buffer.committed")
+	final := `{"type":"conversation.item.input_audio_transcription.completed","event_id":"done1","item_id":"A","content_index":0,"transcript":"hello","usage":{"type":"duration","seconds":0}}`
+	sttWrite(t, peer, final)
+	require.JSONEq(t, final, sttRead(t, client, "conversation.item.input_audio_transcription.completed"))
+	require.NoError(t, client.Close())
+	sttClosed(t, peer)
+	waitForTranscriptionRefund(t, "fixturestt")
+	var n int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&n).Error)
+	assert.Zero(t, n)
 }
 
 func TestRealtimeTranscriptionHandshake(t *testing.T) {
-	for _, name := range []string{"gpt-live-transcribe", "other-transcribe"} {
+	for _, name := range []string{"gpt-live-transcribe-v2", "other-transcribe"} {
 		t.Run(name, func(t *testing.T) {
 			client, peer := sttReady(t, "fixturestt", name)
 			sttPush(t, client, peer)
@@ -353,7 +515,7 @@ func TestRealtimeTranscriptionLiveOptions(t *testing.T) {
 				sttWrite(t, peer, frame)
 				require.JSONEq(t, frame, sttRead(t, client, gjson.Get(frame, "type").String()))
 			}
-			sttPosting(t, client, 20, 8, 2)
+			sttPosting(t, client, 1, 0, 0) // sub-centisecond Live audio still costs one quota unit
 			sttClosed(t, peer)
 		})
 	}
@@ -428,8 +590,8 @@ func TestRealtimeTranscriptionFinalHandshake(t *testing.T) {
 					assert.Empty(t, token)
 					return
 				}
-				assert.Equal(t, []int{-10, 10}, wallet)
-				assert.Equal(t, []int{-10, 10}, token)
+				assert.Equal(t, []int{-142, 142}, wallet)
+				assert.Equal(t, []int{-142, 142}, token)
 				var tok model.Token
 				require.NoError(t, model.DB.First(&tok, 2).Error)
 				assert.Zero(t, tok.UsedQuota)
@@ -619,7 +781,7 @@ func TestRealtimeTranscriptionNotReady(t *testing.T) {
 func TestRealtimeTranscriptionInterrupted(t *testing.T) {
 	for _, stage := range []string{"partial-disconnect", "missing-commit-ack", "wrong-item", "failed", "bad-usage"} {
 		t.Run(stage, func(t *testing.T) {
-			client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe")
+			client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe-v2")
 			sttPush(t, client, peer)
 			switch stage {
 			case "partial-disconnect":
@@ -656,9 +818,9 @@ func TestRealtimeTranscriptionDurationAndPCM(t *testing.T) {
 			if mode == "fixed-price" {
 				old := ratio_setting.ModelPrice2JSONString()
 				t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(old)) })
-				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-live-transcribe":0.002}`))
+				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-live-transcribe-v2":0.002}`))
 			}
-			client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe")
+			client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe-v2")
 			// Ten 100 ms packets, identical to one second of synthetic 24 kHz PCM16.
 			packet := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 4800)) + `"}`
 			for range 10 {
@@ -790,10 +952,10 @@ func TestRealtimeTranscriptionTiered(t *testing.T) {
 	}))
 	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode": `{"gpt-live-transcribe":"tiered_expr"}`,
-		"billing_setting.billing_expr": `{"gpt-live-transcribe":"tier(\"voice\", p * 2 + ai * 10 + c * 4)"}`,
+		"billing_setting.billing_mode": `{"gpt-live-transcribe-v2":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"gpt-live-transcribe-v2":"tier(\"voice\", p * 2 + ai * 10 + c * 4)"}`,
 	}))
-	client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe")
+	client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe-v2")
 	sttPush(t, client, peer)
 	sttWrite(t, peer, sttCommitted)
 	sttRead(t, client, "input_audio_buffer.committed")
@@ -803,7 +965,7 @@ func TestRealtimeTranscriptionTiered(t *testing.T) {
 }
 
 func TestRealtimeTranscriptionInsufficientForAppend(t *testing.T) {
-	client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe")
+	client, peer := sttReady(t, "fixturestt", "gpt-live-transcribe-v2")
 	sttBalanceCheck(t, 10)
 	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 1).UpdateColumn("remain_quota", 1).Error)
 	sttWrite(t, client, `{"type":"input_audio_buffer.append","audio":"`+base64.StdEncoding.EncodeToString(make([]byte, 48000))+`"}`)
@@ -852,7 +1014,7 @@ func TestRealtimeTranscriptionSessionIdentity(t *testing.T) {
 }
 
 func TestRealtimeTranscriptionSubscription(t *testing.T) {
-	client, peer := sttReady(t, "subscription", "gpt-live-transcribe")
+	client, peer := sttReady(t, "subscription", "gpt-live-transcribe-v2")
 	sttPush(t, client, peer)
 	sttWrite(t, peer, sttCommitted)
 	sttRead(t, client, "input_audio_buffer.committed")
@@ -877,7 +1039,7 @@ func TestRealtimeTranscriptionSubscription(t *testing.T) {
 }
 
 func TestRealtimeTranscriptionCommitTimeout(t *testing.T) {
-	client, peer := sttReady(t, "shortstt", "gpt-live-transcribe")
+	client, peer := sttReady(t, "shortstt", "gpt-live-transcribe-v2")
 	sttPush(t, client, peer)
 	sttWrite(t, peer, sttCommitted)
 	sttRead(t, client, "input_audio_buffer.committed")
@@ -946,7 +1108,7 @@ func TestRealtimeTranscriptionSettlement(t *testing.T) {
 			if tc.subLeft == 0 {
 				key = "fixturestt"
 			}
-			client, peer := sttReady(t, key, "gpt-live-transcribe", tc.subLeft)
+			client, peer := sttReady(t, key, "gpt-live-transcribe-v2", tc.subLeft)
 			pcm := `{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(make([]byte, 11520)) + `"}`
 			sttWrite(t, client, pcm)
 			require.JSONEq(t, pcm, sttRead(t, peer, "input_audio_buffer.append"))
@@ -1023,7 +1185,7 @@ func TestRealtimeTranscriptionSettlement(t *testing.T) {
 }
 
 func TestRealtimeTranscriptionSubscriptionCancel(t *testing.T) {
-	client, peer := sttReady(t, "subscription", "gpt-live-transcribe", 100)
+	client, peer := sttReady(t, "subscription", "gpt-live-transcribe-v2", 100)
 	var record model.SubscriptionPreConsumeRecord
 	require.NoError(t, model.DB.First(&record).Error)
 	require.Equal(t, "consumed", record.Status)
@@ -1059,7 +1221,7 @@ func TestRealtimeTranscriptionZeroReplyRefund(t *testing.T) {
 	old := setting.ZeroReplyAutoRefundEnabled
 	setting.ZeroReplyAutoRefundEnabled = true
 	t.Cleanup(func() { setting.ZeroReplyAutoRefundEnabled = old })
-	client, peer := sttReady(t, "subscription", "gpt-live-transcribe", 100)
+	client, peer := sttReady(t, "subscription", "gpt-live-transcribe-v2", 100)
 	sttPush(t, client, peer)
 	sttWrite(t, peer, sttCommitted)
 	sttRead(t, client, "input_audio_buffer.committed")

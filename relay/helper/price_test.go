@@ -308,3 +308,33 @@ func TestModelPriceHelperRequestBillingRatiosOnlyApplyToFixedPrice(t *testing.T)
 	require.Equal(t, common.QuotaClampOverflow, clamp.Kind)
 	require.Nil(t, info.Billing)
 }
+
+func TestVoicePriceTransportGroupAndDiscount(t *testing.T) {
+	oldUnit := common.QuotaPerUnit
+	oldRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		common.QuotaPerUnit = oldUnit
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
+	})
+	common.QuotaPerUnit = 500000
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"voice-four":4}`))
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	ctx.Set("auto_group", "voice-four")
+	info := &relaycommon.RelayInfo{OriginModelName: types.LiveVoiceModel, UserGroup: "default", UsingGroup: "default", RealtimeTranscription: true,
+		ChannelMeta:              &relaycommon.ChannelMeta{UpstreamModelName: types.LiveTranscribeModel},
+		FestivalDiscountCaptured: true, FestivalDiscountEnabled: true, FestivalDiscountFactor: 0.8}
+	price, err := VoicePrice(ctx, info)
+	require.NoError(t, err)
+	require.Equal(t, "voice-four", info.UsingGroup)
+	require.Equal(t, 453, price.QuotaToPreConsume)
+	common.QuotaPerUnit = 1
+	quota, clamp := price.VoiceQuota(60, 0)
+	require.Nil(t, clamp)
+	require.Equal(t, 27200, quota)
+	common.QuotaPerUnit = 1e24
+	_, err = VoicePrice(ctx, info)
+	require.Error(t, err)
+	require.True(t, HasModelBillingConfig(types.LiveTranscribeModel))
+	require.True(t, HasModelBillingConfig(types.LiveVoiceModel))
+}

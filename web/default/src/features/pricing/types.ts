@@ -37,6 +37,10 @@ export type PricingModel = {
   vendor_icon?: string
   vendor_description?: string
   quota_type: number
+  /** Duration-based billing uses seconds at a per-minute USD price. */
+  price_per_minute?: number
+  standby_price_per_minute?: number
+  minimum_seconds?: number
   model_ratio: number
   completion_ratio: number
   model_price?: number
@@ -108,4 +112,4 @@ export type PriceType =
   | 'image'
   | 'audio_input'
   | 'audio_output'
-export type QuotaType = 0 | 1 // 0: token-based, 1: per-request
+export type QuotaType = 0 | 1 | 2 // 0: token-based, 1: per-request, 2: duration

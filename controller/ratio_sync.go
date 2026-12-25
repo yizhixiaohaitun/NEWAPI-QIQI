@@ -417,6 +417,10 @@ func FetchUpstreamRatios(c *gin.Context) {
 					billingModeMap[item.ModelName] = billing_setting.BillingModeTieredExpr
 					billingExprMap[item.ModelName] = item.BillingExpr
 				}
+				// Duration rates cannot be represented by token or per-call ratios.
+				if item.QuotaType == 2 || item.BillingMode == "duration" {
+					continue
+				}
 				if item.QuotaType == 1 {
 					modelPriceMap[item.ModelName] = item.ModelPrice
 				} else {

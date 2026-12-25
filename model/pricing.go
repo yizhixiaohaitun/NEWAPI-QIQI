@@ -16,6 +16,7 @@ import (
 )
 
 type Pricing struct {
+	types.VoiceRate
 	ResolutionPricesPerVideo map[string]float64      `json:"resolution_prices_per_video,omitempty"`
 	ModelName                string                  `json:"model_name"`
 	Description              string                  `json:"description,omitempty"`
@@ -356,6 +357,7 @@ func updatePricing() {
 	}
 
 	pricingMap = make([]Pricing, 0)
+	voiceRates := catalogVoiceRates(enableAbilities)
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:                model,
@@ -374,6 +376,11 @@ func updatePricing() {
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
+		}
+		if rate, ok := voiceRates[model]; ok {
+			pricing.QuotaType, pricing.BillingMode, pricing.VoiceRate = 2, "duration", rate
+			pricingMap = append(pricingMap, pricing)
+			continue
 		}
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
 		if findPrice {

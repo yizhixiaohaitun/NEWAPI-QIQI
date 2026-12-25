@@ -167,6 +167,9 @@ func ReserveTranscriptionUsage(info *relaycommon.RelayInfo, usage *dto.RealtimeU
 	if info.Billing == nil {
 		return nil
 	}
+	if info.PriceData.Voice != nil {
+		return ReserveVoiceUsage(info, usage.DurationSeconds, 0)
+	}
 	quota, _ := realtimeCharge(info, info.OriginModelName, usage)
 	return reserveRealtimeQuota(info, quota)
 }
@@ -242,6 +245,10 @@ func realtimeCharge(relayInfo *relaycommon.RelayInfo, modelName string, usage *d
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
 	usage *dto.RealtimeUsage, extraContent string) {
 
+	if relayInfo.PriceData.Voice != nil {
+		SettleVoiceUsage(ctx, relayInfo, usage.DurationSeconds, 0, false, extraContent)
+		return
+	}
 	quota, tieredResult := realtimeCharge(relayInfo, modelName, usage)
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
 	tokenName := ctx.GetString("token_name")
@@ -507,9 +514,9 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	if relayInfo.IsPlayground {
 		return nil
 	}
-	//if relayInfo.TokenUnlimited {
-	//	return nil
-	//}
+	if relayInfo.PriceData.Voice != nil {
+		return model.ReserveVoiceToken(relayInfo.TokenId, relayInfo.TokenKey, quota)
+	}
 	token, err := model.GetTokenByKey(relayInfo.TokenKey, false)
 	if err != nil {
 		return err

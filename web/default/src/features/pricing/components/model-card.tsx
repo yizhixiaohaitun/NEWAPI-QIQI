@@ -30,8 +30,12 @@ import {
   getDynamicPricingSummary,
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
-import { isTokenBasedModel } from '../lib/model-helpers'
-import { formatPrice, formatRequestPrice } from '../lib/price'
+import { isDurationModel, isTokenBasedModel } from '../lib/model-helpers'
+import {
+  formatDurationPrice,
+  formatPrice,
+  formatRequestPrice,
+} from '../lib/price'
 import type { PricingModel, TokenUnit } from '../types'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
@@ -127,6 +131,41 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
         </span>
       )
     }
+  } else if (isDurationModel(props.model)) {
+    priceSummary = (
+      <>
+        <span className='text-muted-foreground whitespace-nowrap'>
+          {t('Active audio')}{' '}
+          <span className='text-foreground font-mono font-semibold'>
+            {formatDurationPrice(
+              props.model,
+              'active',
+              showRechargePrice,
+              priceRate,
+              usdExchangeRate,
+              props.selectedGroup
+            )}
+          </span>{' '}
+          / {t('Minute')}
+        </span>
+        {props.model.standby_price_per_minute != null && (
+          <span className='text-muted-foreground whitespace-nowrap'>
+            {t('Standby')}{' '}
+            <span className='text-foreground font-mono font-semibold'>
+              {formatDurationPrice(
+                props.model,
+                'standby',
+                showRechargePrice,
+                priceRate,
+                usdExchangeRate,
+                props.selectedGroup
+              )}
+            </span>{' '}
+            / {t('Minute')}
+          </span>
+        )}
+      </>
+    )
   } else if (isTokenBased) {
     priceSummary = (
       <>
@@ -263,9 +302,11 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               {item}
             </span>
           ))}
-          <span className='text-muted-foreground/50 text-xs'>
-            {tokenUnitLabel}
-          </span>
+          {!isDurationModel(props.model) && (
+            <span className='text-muted-foreground/50 text-xs'>
+              {tokenUnitLabel}
+            </span>
+          )}
           {hiddenCount > 0 && (
             <span className='text-muted-foreground/40 text-xs'>
               +{hiddenCount}

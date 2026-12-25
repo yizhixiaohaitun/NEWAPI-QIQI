@@ -14,6 +14,7 @@ type GroupRatioInfo struct {
 }
 
 type PriceData struct {
+	Voice                   *VoicePriceSnapshot `json:"voice,omitempty"`
 	FreeModel               bool
 	FestivalDiscountEnabled bool
 	FestivalDiscountFactor  float64

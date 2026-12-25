@@ -184,7 +184,7 @@ export function decodeBillingExprB64(exprB64: string | undefined): string {
 
     return decodeURIComponent(
       Array.prototype.map
-        .call(bytes, (byte: number) => '%' + byte.toString(16).padStart(2, '0'))
+        .call(bytes, (byte: number) => `%${byte.toString(16).padStart(2, '0')}`)
         .join('')
     )
   } catch {
@@ -220,6 +220,28 @@ export interface TieredBillingSummary {
   tiers: ParsedTier[]
   tier: ParsedTier
   priceEntries: Array<{ field: string; shortLabel: string; price: number }>
+}
+
+export function isDurationBilling(
+  other: LogOtherData | null | undefined
+): boolean {
+  return other?.billing_unit === 'second' || other?.billing_mode === 'duration'
+}
+
+export function formatDurationSeconds(seconds: number | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '-'
+  return `${Number(seconds.toFixed(6))}s`
+}
+
+// Use the same group and discount snapshot that settled this session.
+export function durationMinutePrice(other: LogOtherData, base: number): number {
+  const special = other.user_group_ratio
+  const ratio =
+    special != null && special >= 0 ? special : (other.group_ratio ?? 1)
+  const discount = other.festival_discount_enabled
+    ? (other.festival_discount_factor ?? 1)
+    : 1
+  return base * ratio * discount
 }
 
 /**

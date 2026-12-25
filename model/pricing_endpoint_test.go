@@ -292,3 +292,34 @@ func TestCacheUpdateChannelSyncsAdvancedCustomConfig(t *testing.T) {
 
 	assert.Nil(t, channel2advancedCustomConfig[401])
 }
+
+func TestPricingLiveDuration(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	insertPricingEndpointChannel(t, 201, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", 201).Update("model_mapping", `{"talk":"live","live":"gpt-live-1.2","stt":"gpt-live-transcribe"}`).Error)
+	for _, model := range []string{"gpt-live-transcribe", "gpt-live-1.2", "talk", "stt", "gpt-live-transcribe-v2"} {
+		insertPricingEndpointAbility(t, 201, model)
+	}
+	InitChannelCache()
+	prices := GetPricing()
+	require.Len(t, prices, 5)
+	for _, p := range prices {
+		if p.ModelName == "gpt-live-transcribe-v2" {
+			assert.NotEqual(t, 2, p.QuotaType)
+			continue
+		}
+		assert.Equal(t, 2, p.QuotaType)
+		assert.Equal(t, "duration", p.BillingMode)
+		assert.Zero(t, p.ModelPrice)
+		assert.Zero(t, p.ModelRatio)
+		assert.Nil(t, p.AudioRatio)
+		if p.ModelName == "talk" || p.ModelName == "gpt-live-1.2" {
+			assert.Equal(t, .05, p.PricePerMinute)
+			assert.Equal(t, .02, p.StandbyPricePerMinute)
+			assert.Equal(t, 15, p.MinimumSeconds)
+		} else {
+			assert.Equal(t, .017, p.PricePerMinute)
+			assert.Zero(t, p.MinimumSeconds)
+		}
+	}
+}

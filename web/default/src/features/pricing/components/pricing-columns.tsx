@@ -34,10 +34,11 @@ import {
   getDynamicPricingSummary,
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import { isDurationModel, isTokenBasedModel } from '../lib/model-helpers'
 import {
   formatPrice,
   formatRequestPrice,
+  formatDurationPrice,
   stripTrailingZeros,
 } from '../lib/price'
 import type { PricingModel, TokenUnit } from '../types'
@@ -174,6 +175,40 @@ export function usePricingColumns(
           )
         }
 
+        if (isDurationModel(model)) {
+          return (
+            <div className='max-w-full min-w-0'>
+              <span className='font-mono text-sm tabular-nums'>
+                {formatDurationPrice(
+                  model,
+                  'active',
+                  showRechargePrice,
+                  priceRate,
+                  usdExchangeRate,
+                  selectedGroup
+                )}
+              </span>
+              <div className='text-muted-foreground/50 text-[10px]'>
+                / {t('Minute')} · {t('Active audio')}
+              </div>
+              {model.standby_price_per_minute != null && (
+                <div className='text-muted-foreground/60 text-[10px]'>
+                  {t('Standby')}{' '}
+                  {formatDurationPrice(
+                    model,
+                    'standby',
+                    showRechargePrice,
+                    priceRate,
+                    usdExchangeRate,
+                    selectedGroup
+                  )}{' '}
+                  / {t('Minute')}
+                </div>
+              )}
+            </div>
+          )
+        }
+
         const isTokenBased = isTokenBasedModel(model)
 
         if (isTokenBased) {
@@ -280,6 +315,10 @@ export function usePricingColumns(
               </div>
             </div>
           )
+        }
+
+        if (isDurationModel(model)) {
+          return <span className='text-muted-foreground/30 text-xs'>—</span>
         }
 
         const isTokenBased = isTokenBasedModel(model)

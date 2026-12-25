@@ -31,6 +31,7 @@ var transcriptionModel = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._+:/@-]{0,1
 // that a provider has been selected or that audio can be sent yet.
 type TranscriptionSession struct {
 	Model         string
+	Live          bool
 	StartDeadline time.Time
 	client        *websocket.Conn
 	id            string
@@ -256,7 +257,6 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 	}
 	defer ws.Close()
 	go read(ws, false)
-	live := s.Model == "gpt-live-transcribe" || info.UpstreamModelName == "gpt-live-transcribe"
 	var upstreamID string
 	sentUpdate := false
 	for {
@@ -304,7 +304,7 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 				config := s.update.config()
 				config["model"] = info.UpstreamModelName
 				// Older clients send one language. Live only accepts the plural form.
-				if language, ok := config["language"].(string); live && ok {
+				if language, ok := config["language"].(string); s.Live && ok {
 					config["languages"] = []string{language}
 					delete(config, "language")
 				}
@@ -322,7 +322,7 @@ func (s *TranscriptionSession) Relay(c *gin.Context, info *relaycommon.RelayInfo
 					return upstreamFailure
 				}
 				input := session.child("audio").child("input")
-				if _, explicit := input["turn_detection"]; !explicit && !live {
+				if _, explicit := input["turn_detection"]; !explicit && !s.Live {
 					return upstreamFailure
 				}
 				// Keep the client-facing handshake stable even when Live omits nulls or the ID.

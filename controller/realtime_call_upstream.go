@@ -134,6 +134,11 @@ func rtcRequest(ctx context.Context, info *relaycommon.RelayInfo, session rtcSes
 var rtcLocationPath = regexp.MustCompile(`^/v1/realtime/calls/[a-zA-Z0-9_-]{1,160}$`)
 
 func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSession, sdp []byte) {
+	metered := info.PriceData.Voice != nil
+	if metered && !liveAudioOnly(sdp) {
+		rtcError(c, 400, "unsupported_live_video", "This duration rate supports audio only.")
+		return
+	}
 	addUsedChannel(c, info.ChannelId)
 	ctx, cancel := newRelayRequestUpstreamContext(c.Request.Context(), info, types.RelayFormatOpenAIRealtime)
 	defer cancel()
@@ -162,7 +167,16 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 	}
 	client := *base
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	defer model.HoldRegistrationReview(info.UserId)()
+	release := model.HoldRegistrationReview(info.UserId)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			if info.Billing != nil {
+				info.Billing.Refund(c)
+			}
+			release()
+		}
+	}()
 	info.ForcePreConsume = true
 	if apiErr := service.PreConsumePricedRelay(c, info.PriceData.QuotaToPreConsume, info); apiErr != nil {
 		if apiErr.StatusCode >= 500 {
@@ -172,8 +186,6 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 		}
 		return
 	}
-	// BillingSession.Refund is a no-op once the accepted call is settled.
-	defer info.Billing.Refund(c)
 	resp, err := client.Do(req)
 	if err != nil {
 		rtcError(c, 502, "webrtc_upstream_error", "Failed to negotiate a WebRTC call.")
@@ -225,7 +237,15 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 		rtcError(c, 502, "invalid_sdp_answer", "The provider returned an invalid SDP answer.")
 		return
 	}
-	if err := service.SettleRealtimeCall(c, info); err != nil {
+	if metered {
+		// The primary connection goes directly to the provider. Do not expose
+		// the answer unless a server-owned receipt channel has been attached.
+		if !liveAudioOnly(answer) || !startLiveMeter(c, info, &client, liveSessionID, release) {
+			rtcError(c, 502, "live_meter_unavailable", "Cannot attach the provider usage channel.")
+			return
+		}
+		handedOff = true
+	} else if err := service.SettleRealtimeCall(c, info); err != nil {
 		rtcError(c, 503, "billing_unavailable", "Cannot settle the call price.")
 		return
 	}

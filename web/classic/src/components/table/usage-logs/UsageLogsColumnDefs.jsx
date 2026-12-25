@@ -150,10 +150,7 @@ function renderType(type, t) {
 
 function buildStreamStatusTooltip(ss, t) {
   if (!ss) return null;
-  const lines = [
-    t('流状态') + '：' + t('异常'),
-    (ss.end_reason || 'unknown'),
-  ];
+  const lines = [t('流状态') + '：' + t('异常'), ss.end_reason || 'unknown'];
   if (ss.error_count > 0) {
     lines.push(`${t('软错误')}: ${ss.error_count}`);
   }
@@ -191,11 +188,7 @@ function renderIsStream(bool, t, streamStatus) {
                 userSelect: 'none',
               }}
             >
-              <CircleAlert
-                size={14}
-                strokeWidth={2.5}
-                color='currentColor'
-              />
+              <CircleAlert size={14} strokeWidth={2.5} color='currentColor' />
             </span>
           </Tooltip>
         )}
@@ -467,7 +460,25 @@ function getUsageLogDetailSummary(record, text, billingDisplayMode, t) {
     };
   }
 
-  const summaryOpts = { ...other, displayMode: billingDisplayMode, outputMode: 'segments' };
+  if (other.billing_unit === 'second' || other.billing_mode === 'duration') {
+    const segments = [
+      {
+        text: `${t('按秒计费')} · ${Number(Number(other.seconds).toFixed(6))}s`,
+        tone: 'primary',
+      },
+    ];
+    if (other.usage_incomplete)
+      segments.push({ text: t('用量不完整'), tone: 'secondary' });
+    if (other.settlement_failed)
+      segments.push({ text: t('结算未完成'), tone: 'secondary' });
+    return { segments };
+  }
+
+  const summaryOpts = {
+    ...other,
+    displayMode: billingDisplayMode,
+    outputMode: 'segments',
+  };
 
   if (other?.billing_mode === 'tiered_expr') {
     return { segments: renderTieredModelPriceSimple(summaryOpts) };
@@ -714,7 +725,8 @@ export const getLogsColumns = ({
             <>
               <Space>
                 {renderUseTime(text, t)}
-                {renderFirstUseTime(other?.frt, t)}
+                {Number.isFinite(other?.frt) &&
+                  renderFirstUseTime(other.frt, t)}
                 {renderIsStream(record.is_stream, t, other?.stream_status)}
               </Space>
             </>
@@ -752,7 +764,9 @@ export const getLogsColumns = ({
         const hasCacheRead = (cacheSummary?.cacheReadTokens || 0) > 0;
         const hasCacheWrite = (cacheSummary?.cacheWriteTokens || 0) > 0;
         const regularInputTokens = toTokenNumber(text);
-        const inputTokensTotal = Number.isFinite(Number(other?.input_tokens_total))
+        const inputTokensTotal = Number.isFinite(
+          Number(other?.input_tokens_total),
+        )
           ? Number(other.input_tokens_total)
           : other?.usage_semantic === 'anthropic' || other?.claude
             ? regularInputTokens +

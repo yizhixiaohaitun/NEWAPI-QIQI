@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 服务端实时对话，网关转发事件 | `GET /v1/realtime?model=<公开名>`，升级 WebSocket | 官方 OpenAI 地址，或已确认 GA 兼容的渠道；按量倍率 |
 | 浏览器实时通话，媒体直连 | `POST /v1/realtime/client_secrets` → `POST /v1/realtime/calls` | 可路由的 OpenAI 类型渠道、正数按次价；上游须实际支持 Realtime WebRTC |
-| GPT-Live WebRTC | `POST /v1/live/sessions`，JSON `session` + `transport` | 可路由的 OpenAI 类型渠道、正数按次价；上游须实际支持 Live API |
+| GPT-Live WebRTC | `POST /v1/live/sessions`，JSON `session` + `transport` | `gpt-live-1.2` 语音按上游累计秒数；需支持 Live API 和服务端旁路 |
 | 服务端代浏览器交换 Realtime SDP | `POST /v1/realtime/calls`，multipart | 同上，无需先领临时凭证 |
 | 仅听写 | `GET /v1/realtime?intent=transcription` | 见 [GA 转写](realtime-transcription-ga.md) |
 
@@ -15,8 +15,8 @@
 渠道管理 API 的 `settings` 是 **JSON 字符串**（复数，不是代理所在的 `setting`）。无需添加 `realtime_webrtc`；该旧字段保留用于读取历史配置，但不再控制 WebRTC 是否尝试。`realtime_ga` 仅控制非官方兼容渠道的 WebSocket GA 对话，Azure 和独立的 `realtime_transcription_ga` 不变。
 
 - WebRTC 会对符合前置条件的 OpenAI 类型渠道自动尝试 SDP 协商，不要求手工打开渠道开关。普通聊天或转写模型不会因此变成实时模型；上游必须实际支持 Realtime WebRTC。
-- 自动尝试不是能力探测：建连时网关才把 SDP offer 发送给所选上游。上游拒绝或返回无效 answer 时建连失败并退还预扣；只在收到格式有效的成功 SDP answer 后按次结算。仅具备 HTTPS（本地回环测试可用 HTTP）、渠道凭证、可路由模型映射，且没有网关无法保证执行的请求头/参数覆盖或渠道系统提示的渠道会尝试。
-- **建议用两个公开别名**，例如 `voice-ws` 按量、`voice-rtc` 按次，通过 `model_mapping` 映射到同一个上游实时模型。模型权限、选路、计价按公开名，发送给上游的 `model` 使用映射后的名字。不要为 WebRTC 改掉已有按量模型的定价；WebRTC 必须给公开别名配置正数按次价。多渠道分发时仍须保证模型权限与计价一致；实际选中的渠道是否支持 SDP 以协商结果为准。
+- 自动尝试不是能力探测：建连时网关才把 SDP offer 发送给所选上游。上游拒绝或返回无效 answer 时建连失败并退还预扣；普通按次模型只在收到格式有效的成功 SDP answer 后按次结算。仅具备 HTTPS（本地回环测试可用 HTTP）、渠道凭证、可路由模型映射，且没有网关无法保证执行的请求头/参数覆盖或渠道系统提示的渠道会尝试。
+- **建议用两个公开别名**，例如 `voice-ws` 按量、`voice-rtc` 按次，通过 `model_mapping` 映射到同一个上游实时模型。模型权限、选路、计价按公开名，发送给上游的 `model` 使用映射后的名字。不要为 WebRTC 改掉已有按量模型的定价；普通按次 WebRTC 必须给公开别名配置正数按次价。多渠道分发时仍须保证模型权限与计价一致；实际选中的渠道是否支持 SDP 以协商结果为准。
 
 ## WebSocket 对话与图片
 
@@ -88,13 +88,20 @@ GPT-Live 使用独立的 Live API 会话协议，不把 `type: live` 当成 Real
 
 网关将公开模型按渠道映射后转发到该渠道的 `/v1/live/sessions`，再把上游的 `session.id` 和 SDP answer 按 Live API 的 JSON 结构返回。浏览器把 `transport.sdp` 设为 remote answer；媒体和数据通道随后由浏览器与上游直连，数据通道使用 Live API 事件协议（例如 `session.started`），不是上面的 Realtime GA 事件协议。也可以先向 `POST /v1/realtime/client_secrets` 签发本地短期凭证，把返回的 `value` 作为 `POST /v1/live/sessions` 的 Bearer token；session 中应使用 `type: live`。这条路由只创建 WebRTC Live 会话，不提供通用 Live WebSocket、SIP 或后续会话控制 API。
 
-Live 建连仍沿用公开模型正数按次价，在上游返回有效 SDP answer 后结算一次；不按媒体连接时长计费，网关看不到直连后的时长或用量。上游不支持 Live API、拒绝请求或返回无效 answer 时退还预扣。
+#### `gpt-live-1.2` 语音按时长结算
+
+- 公开名或渠道映射终点精确命中 `gpt-live-1.2` 时，普通语音 **$0.05/分钟**、暂停推理的待机 **$0.02/分钟**，按秒合并后乘以实际分组倍率和活动折扣。4 倍组无折扣分别为 **$0.20、$0.08/分钟**。静音、没说话、等待后台不等于暂停。旧的按次价或 token 倍率不叠加。其他 WebRTC 模型仍按次。
+- 预留 15 秒普通语音费用（4 倍组 $0.05）。上游累计计费秒数已包含初始化抵扣，**不另加 15 秒**。例：上游报普通语音 60 秒、暂停 30 秒，4 倍组共 $0.24。网关只用服务端 `session.usage.updated` / `session.closed.usage` 的秒数，不看前端计时。`active_seconds`、`paused_seconds` 的和须等于 `seconds`，仅有总秒数视为普通语音。
+- 上游返回有效 SDP 后，网关使用同一渠道与组织通过 `wss://<上游>/v1/live/sessions/{session_id}/attach` 连接可信旁路。握手失败不返回 SDP，退回用户预扣；可能仍有上游初始化成本。上游需支持旁路、累计用量事件和 `session.close`。中途只增加预留，重复和旧回执不累加，结束只结算一笔。余额不足或 60 秒无新用量会请求关闭，断线最多再接一次请求结束。不能假设旁路断开就意味着媒体已结束。
+- 没收到最终回执时只结算已确认的累计量，释放多余预留；从未收到用量则不收费，消费记录标记 `usage_incomplete`。无法补足已发生的费用时以已预留额度为限，记录 `settlement_failed` / `unsettled_quota`。计量在进程内，正常停机请求关闭并等待结算，强制终止或上游彻底失联仍须核账。
+- 目前只接受音频、数据通道。上游秒数没有可核实的视频拆分，拒绝视频 SDP，不猜视频费。拒绝收费的 Responses/Decisions 委派及触发器；前端数据通道仅能关闭、静音/取消静音和追加指令、思考、评论，不能事后改收费配置。`502 live_meter_unavailable` 检查旁路权限、WS 转发及会话 ID。配置别名请保证所有路由使用同一计费类型，避免同名异价。
+- 参考：[Live 模型定价](https://developers.openai.com/api/docs/models/gpt-live-1.2)、[语音延迟与成本](https://developers.openai.com/api/docs/guides/voice-latency-cost)、[Live 旁路协议](https://developers.openai.com/api/reference/resources/live/sideband-websocket)。
 
 ### 凭证与费用
 
 - 本地 `ek_` 不是 OpenAI 密钥，不能拿到 OpenAI、其他接口或 WS 上用。默认有效 600 秒，可配 10–7200 秒。签发不扣费；同一凭证可在有效期内多次建连，每次单独计费。不可用另一份 session 覆盖签发配置。数据通道直连后，后续会话更新由上游处理，不应把初始指令当成不可变的权限控制。
 - 凭证仅存单进程内存，重启失效，多副本要将签发与使用路由到同一进程。每用户最多 32 个、全进程最多 1024 个未过期凭证。每次建连重新查父令牌、账号、IP、分组、模型权限、渠道、价格和额度；注意应用后端与浏览器出口 IP 可能不同。撤销凭证或关渠道不能切断已直连的媒体。
-- 网关看不到后续直连媒体的完整用量。必须显式配置正的按次价格 `ModelPrice`，按现有分组/折扣计算并足额预扣，收到通过基本 SDP 格式检查的上游成功应答后结算一次；上游拒绝、协议错误等未取得应答时退回预扣，不跟随重定向。**计费点不是连通 ICE 或首次说话**：客户端断网、播放失败或通话时长不会改变该笔费用。不要依赖前端自报 token 计费；开通前按上游最长会话成本评估风险。只写按次消费记录，不记录 SDP 或临时凭证正文。
+- 其他按次 WebRTC 模型：网关看不到后续直连媒体的完整用量。必须显式配置正的按次价格 `ModelPrice`，按现有分组/折扣计算并足额预扣，收到通过基本 SDP 格式检查的上游成功应答后结算一次；上游拒绝、协议错误等未取得应答时退回预扣，不跟随重定向。**计费点不是连通 ICE 或首次说话**：客户端断网、播放失败或通话时长不会改变该笔费用。不要依赖前端自报 token 计费；开通前按上游最长会话成本评估风险。只写按次消费记录，不记录 SDP 或临时凭证正文。
 - `401` 重新签发并检查父令牌、过期及实例；`403` 检查模型权限、IP 和额度；`400/415` 核对会话与请求类型；`429` 检查速率和凭证数量；`503 webrtc_requires_call_price` 检查公开模型的正数按次价格；`503 webrtc_unavailable` 检查是否为可路由的 OpenAI 类型渠道及 HTTPS、凭证、策略覆盖等网关前置条件；`502 webrtc_upstream_error` 或 `502 invalid_sdp_answer` 表示上游拒绝或响应不符合 SDP 协议，不能据此把该上游当成已支持。
 
 ## 本机复验

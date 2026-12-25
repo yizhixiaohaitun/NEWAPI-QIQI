@@ -88,7 +88,19 @@ func relayTranscription(c *gin.Context, info *relaycommon.RelayInfo, s *openai.T
 	ctx, cancel := newRelayRequestUpstreamContext(c.Request.Context(), info, types.RelayFormatOpenAIRealtime)
 	defer cancel()
 	info.UpstreamContext = ctx
-	price, err := helper.ModelPriceHelper(c, info, 0, &types.TokenCountMeta{})
+	// Resolve once after channel mapping: pricing, metering and the upstream
+	// handshake must all use the same Live model decision.
+	s.Live = s.Model == types.LiveTranscribeModel || info.UpstreamModelName == types.LiveTranscribeModel
+	if !s.Live && (s.Model == types.LiveVoiceModel || info.UpstreamModelName == types.LiveVoiceModel) {
+		return "invalid_model"
+	}
+	var price types.PriceData
+	var err error
+	if s.Live {
+		price, err = helper.VoicePrice(c, info)
+	} else {
+		price, err = helper.ModelPriceHelper(c, info, 0, &types.TokenCountMeta{})
+	}
 	if err != nil {
 		return "invalid_model"
 	}
@@ -107,7 +119,7 @@ func relayTranscription(c *gin.Context, info *relaycommon.RelayInfo, s *openai.T
 		if reserveErr != nil && failure == "" {
 			failure = "insufficient_quota"
 		}
-		if usage.TotalTokens == 0 {
+		if usage.TotalTokens == 0 && usage.DurationSeconds == 0 {
 			if info.Billing != nil {
 				info.Billing.Refund(c)
 			}

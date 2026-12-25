@@ -126,6 +126,12 @@ func ReserveWalletForBilling(id, amount int) error {
 	if !VerifiedRegistrationReview() {
 		return DecreaseUserQuota(id, amount, false)
 	}
+	return ReserveWalletImmediate(id, amount)
+}
+
+// ReserveWalletImmediate checks and debits the same DB balance atomically.
+// A growing voice hold cannot wait for a batch flush, even outside verified mode.
+func ReserveWalletImmediate(id, amount int) error {
 	if amount <= 0 {
 		return ErrWalletReservation
 	}

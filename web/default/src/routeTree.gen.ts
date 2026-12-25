@@ -54,8 +54,8 @@ import { Route as AuthenticatedInvitationIndexRouteImport } from './routes/_auth
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
 import { Route as AuthenticatedUsageLogsSectionRouteImport } from './routes/_authenticated/usage-logs/$section'
-import { Route as AuthenticatedQiqChannelPurityRouteImport } from './routes/_authenticated/qiq/channel-purity'
 import { Route as AuthenticatedQiqContextLogsRouteImport } from './routes/_authenticated/qiq/context-logs'
+import { Route as AuthenticatedQiqChannelPurityRouteImport } from './routes/_authenticated/qiq/channel-purity'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
@@ -314,16 +314,16 @@ const AuthenticatedUsageLogsSectionRoute =
     path: '/usage-logs/$section',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedQiqChannelPurityRoute =
-  AuthenticatedQiqChannelPurityRouteImport.update({
-    id: '/qiq/channel-purity',
-    path: '/qiq/channel-purity',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 const AuthenticatedQiqContextLogsRoute =
   AuthenticatedQiqContextLogsRouteImport.update({
     id: '/qiq/context-logs',
     path: '/qiq/context-logs',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedQiqChannelPurityRoute =
+  AuthenticatedQiqChannelPurityRouteImport.update({
+    id: '/qiq/channel-purity',
+    path: '/qiq/channel-purity',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedModelsSectionRoute =
@@ -1180,18 +1180,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedUsageLogsSectionRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/qiq/channel-purity': {
-      id: '/_authenticated/qiq/channel-purity'
-      path: '/qiq/channel-purity'
-      fullPath: '/qiq/channel-purity'
-      preLoaderRoute: typeof AuthenticatedQiqChannelPurityRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
     '/_authenticated/qiq/context-logs': {
       id: '/_authenticated/qiq/context-logs'
       path: '/qiq/context-logs'
       fullPath: '/qiq/context-logs'
       preLoaderRoute: typeof AuthenticatedQiqContextLogsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/qiq/channel-purity': {
+      id: '/_authenticated/qiq/channel-purity'
+      path: '/qiq/channel-purity'
+      fullPath: '/qiq/channel-purity'
+      preLoaderRoute: typeof AuthenticatedQiqChannelPurityRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/models/$section': {

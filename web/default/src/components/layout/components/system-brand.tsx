@@ -49,6 +49,7 @@ export function SystemBrand(props: SystemBrandProps) {
   const { t } = useTranslation()
   const { status } = useStatus()
   const { logo } = useSystemConfig()
+  const displayLogo = logo || '/logo.png'
 
   const variant = props.variant ?? 'sidebar'
   const name = status?.system_name || props.defaultName || 'New API'
@@ -67,7 +68,7 @@ export function SystemBrand(props: SystemBrandProps) {
       >
         <div className='flex size-5 items-center justify-center overflow-hidden rounded-md'>
           <img
-            src={logo}
+            src={displayLogo}
             alt={t('Logo')}
             className='size-full rounded-md object-cover'
           />
@@ -87,7 +88,7 @@ export function SystemBrand(props: SystemBrandProps) {
         >
           <div className='flex aspect-square size-8 items-center justify-center overflow-hidden rounded-lg'>
             <img
-              src={logo}
+              src={displayLogo}
               alt={t('Logo')}
               className='size-full rounded-lg object-cover'
             />

@@ -20,7 +20,11 @@ import { formatCurrencyFromUSD } from '@/lib/currency'
 
 import { QUOTA_TYPE_VALUES, TOKEN_UNIT_DIVISORS } from '../constants'
 import type { PricingModel, TokenUnit, PriceType } from '../types'
-import { getConfiguredGroupRatio, getDisplayGroupRatio } from './model-helpers'
+import {
+  getConfiguredGroupRatio,
+  getDisplayGroupRatio,
+  isDurationModel,
+} from './model-helpers'
 
 // ----------------------------------------------------------------------------
 // Price Calculation Utilities
@@ -201,6 +205,63 @@ export function formatGroupPrice(
 
   const price = priceInUSD / TOKEN_UNIT_DIVISORS[tokenUnit]
   return formatCurrencyFromUSD(price, {
+    digitsLarge: 4,
+    digitsSmall: 6,
+    abbreviate: false,
+  })
+}
+
+/** Format a duration price per minute using the same currency and group rates. */
+export function formatDurationPrice(
+  model: PricingModel,
+  kind: 'active' | 'standby',
+  showWithRecharge = false,
+  priceRate = 1,
+  usdExchangeRate = 1,
+  selectedGroup?: string
+): string {
+  if (!isDurationModel(model)) return '-'
+
+  const rawPrice =
+    kind === 'standby' ? model.standby_price_per_minute : model.price_per_minute
+  if (rawPrice == null || !Number.isFinite(rawPrice)) return '-'
+
+  const priceInUSD = applyRechargeRate(
+    rawPrice * getDisplayGroupRatio(model, selectedGroup),
+    showWithRecharge,
+    priceRate,
+    usdExchangeRate
+  )
+  return formatCurrencyFromUSD(priceInUSD, {
+    digitsLarge: 4,
+    digitsSmall: 6,
+    abbreviate: false,
+  })
+}
+
+/** Format a duration price for one concrete group. */
+export function formatDurationGroupPrice(
+  model: PricingModel,
+  group: string,
+  kind: 'active' | 'standby',
+  showWithRecharge = false,
+  priceRate = 1,
+  usdExchangeRate = 1,
+  groupRatio: Record<string, number>
+): string {
+  if (!isDurationModel(model)) return '-'
+
+  const rawPrice =
+    kind === 'standby' ? model.standby_price_per_minute : model.price_per_minute
+  if (rawPrice == null || !Number.isFinite(rawPrice)) return '-'
+
+  const priceInUSD = applyRechargeRate(
+    rawPrice * getConfiguredGroupRatio(groupRatio, group),
+    showWithRecharge,
+    priceRate,
+    usdExchangeRate
+  )
+  return formatCurrencyFromUSD(priceInUSD, {
     digitsLarge: 4,
     digitsSmall: 6,
     abbreviate: false,
