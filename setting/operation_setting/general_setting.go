@@ -10,7 +10,29 @@ const (
 	QuotaDisplayTypeCustom = "CUSTOM"
 )
 
+const (
+	ResponsesOutputModeOption = "general_setting.responses_output_mode"
+	ResponsesOutputOfficial   = "official"
+	ResponsesOutputLean       = "lean"
+	ResponsesOutputRaw        = "raw"
+)
+
+func ValidResponsesOutputMode(mode string) bool {
+	return mode == ResponsesOutputOfficial || mode == ResponsesOutputLean || mode == ResponsesOutputRaw
+}
+
+func GetResponsesOutputMode() string {
+	mode := ResponsesOutputOfficial
+	config.GlobalConfig.ReadWithLock("general_setting", func(value any) {
+		if settings, ok := value.(*GeneralSetting); ok && ValidResponsesOutputMode(settings.ResponsesOutputMode) {
+			mode = settings.ResponsesOutputMode
+		}
+	})
+	return mode
+}
+
 type GeneralSetting struct {
+	ResponsesOutputMode string `json:"responses_output_mode"`
 	DocsLink            string `json:"docs_link"`
 	PingIntervalEnabled bool   `json:"ping_interval_enabled"`
 	PingIntervalSeconds int    `json:"ping_interval_seconds"`
@@ -24,6 +46,7 @@ type GeneralSetting struct {
 
 // 默认配置
 var generalSetting = GeneralSetting{
+	ResponsesOutputMode:        ResponsesOutputOfficial,
 	DocsLink:                   "https://docs.newapi.pro",
 	PingIntervalEnabled:        false,
 	PingIntervalSeconds:        60,

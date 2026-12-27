@@ -43,13 +43,15 @@ const (
 )
 
 type responsesBoundaryFixture struct {
-	a, b           string
-	holdA          bool
-	holdB          bool
-	paid           bool
-	retryDisabled  bool
-	streamRetries  int
-	failWriteBytes *int // nil: normal writer; non-nil: cap first actual write and return an error
+	clientBody, upstreamBody string
+	override                 *string
+	a, b                     string
+	holdA                    bool
+	holdB                    bool
+	paid                     bool
+	retryDisabled            bool
+	streamRetries            int
+	failWriteBytes           *int // nil: normal writer; non-nil: cap first actual write and return an error
 }
 
 type responsesBoundaryResult struct {
@@ -157,6 +159,12 @@ func runResponsesBoundaryRelay(t *testing.T, f responsesBoundaryFixture) respons
 	require.NoError(t, db.Create(&model.User{Id: responsesBoundaryUser, Username: "responses-boundary-test", Quota: responsesBoundaryBalance, Status: common.UserStatusEnabled}).Error)
 	require.NoError(t, db.Create(&model.Token{Id: responsesBoundaryToken, UserId: responsesBoundaryUser, Key: "responses-boundary-loopback", RemainQuota: responsesBoundaryBalance, Status: common.TokenStatusEnabled}).Error)
 	service.InitHttpClient()
+	if f.clientBody == "" {
+		f.clientBody = responsesBoundaryInput
+	}
+	if f.upstreamBody == "" {
+		f.upstreamBody = f.clientBody
+	}
 
 	var mu sync.Mutex
 	var calls []string
@@ -173,7 +181,7 @@ func runResponsesBoundaryRelay(t *testing.T, f responsesBoundaryFixture) respons
 			assert.Equal(t, "/v1/responses", r.URL.Path)
 			body, readErr := io.ReadAll(r.Body)
 			assert.NoError(t, readErr)
-			assert.JSONEq(t, responsesBoundaryInput, string(body))
+			assert.JSONEq(t, f.upstreamBody, string(body))
 			if f.paid {
 				var user model.User
 				var token model.Token
@@ -200,7 +208,7 @@ func runResponsesBoundaryRelay(t *testing.T, f responsesBoundaryFixture) respons
 	a, b := upstream("A", f.a, f.holdA), upstream("B", f.b, f.holdB)
 	high, low, weight := int64(10), int64(0), uint(1)
 	require.NoError(t, db.Create(&[]model.Channel{
-		{Id: responsesBoundaryA, Type: constant.ChannelTypeOpenAI, Name: "local-A", Key: "loopback-A", BaseURL: &a.URL, Group: responsesBoundaryGroup, Models: "gpt-6.1-terra", Status: common.ChannelStatusEnabled, Priority: &high, Weight: &weight},
+		{Id: responsesBoundaryA, Type: constant.ChannelTypeOpenAI, Name: "local-A", ParamOverride: f.override, Key: "loopback-A", BaseURL: &a.URL, Group: responsesBoundaryGroup, Models: "gpt-6.1-terra", Status: common.ChannelStatusEnabled, Priority: &high, Weight: &weight},
 		{Id: responsesBoundaryB, Type: constant.ChannelTypeOpenAI, Name: "local-B", Key: "loopback-B", BaseURL: &b.URL, Group: responsesBoundaryGroup, Models: "gpt-6.1-terra", Status: common.ChannelStatusEnabled, Priority: &low, Weight: &weight},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Ability{
@@ -230,7 +238,7 @@ func runResponsesBoundaryRelay(t *testing.T, f responsesBoundaryFixture) respons
 	// A bounded live client makes a missed stop visible without hanging the suite.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(responsesBoundaryInput)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(f.clientBody)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)

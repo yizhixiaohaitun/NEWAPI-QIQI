@@ -66,6 +66,8 @@ const chatCompletionsToResponsesPolicyAllChannelsExample = JSON.stringify(
   2,
 );
 
+const responsesOutputModeKey = 'general_setting.responses_output_mode';
+
 const defaultGlobalSettingInputs = {
   'global.pass_through_request_enabled': false,
   'global.auto_chat_to_responses_enabled': true,
@@ -73,6 +75,7 @@ const defaultGlobalSettingInputs = {
   'global.chat_completions_to_responses_policy': '{}',
   'general_setting.ping_interval_enabled': false,
   'general_setting.ping_interval_seconds': 60,
+  [responsesOutputModeKey]: 'official',
 };
 
 export default function SettingGlobalModel(props) {
@@ -131,6 +134,9 @@ export default function SettingGlobalModel(props) {
           if (res.includes(undefined))
             return showError(t('部分保存失败，请重试'));
         }
+        const failed = res.find((item) => item?.data?.success === false);
+        if (failed)
+          return showError(failed.data.message || t('保存失败，请重试'));
         showSuccess(t('保存成功'));
         props.refresh();
       })
@@ -166,6 +172,13 @@ export default function SettingGlobalModel(props) {
           } catch (error) {
             value = defaultGlobalSettingInputs[key];
           }
+        }
+        if (
+          key === responsesOutputModeKey &&
+          value !== 'lean' &&
+          value !== 'raw'
+        ) {
+          value = defaultGlobalSettingInputs[key];
         }
         currentInputs[key] = value;
       } else {
@@ -276,7 +289,9 @@ export default function SettingGlobalModel(props) {
                         'global.auto_chat_to_responses_enabled': value,
                       }))
                     }
-                    extraText={t('仅自动转换 OpenAI 渠道中兼容的纯文本请求，不影响已有的自定义转换规则。')}
+                    extraText={t(
+                      '仅自动转换 OpenAI 渠道中兼容的纯文本请求，不影响已有的自定义转换规则。',
+                    )}
                   />
                 </Col>
               </Row>
@@ -371,6 +386,42 @@ export default function SettingGlobalModel(props) {
                 </Col>
               </Row>
             </Form.Section>
+
+            <Row>
+              <Col span={24}>
+                <Form.Select
+                  label={t('Responses 输出模式')}
+                  field={responsesOutputModeKey}
+                  optionList={[
+                    { value: 'official', label: t('官方兼容（推荐）') },
+                    { value: 'lean', label: t('精简输出') },
+                    { value: 'raw', label: t('原始透传') },
+                  ]}
+                  // Semi delays onChange until the popup closes. Save the choice immediately.
+                  onSelect={(value) =>
+                    setInputs((prev) => ({
+                      ...prev,
+                      [responsesOutputModeKey]: value,
+                    }))
+                  }
+                  extraText={
+                    <>
+                      <div>
+                        {t(
+                          '仅适用于原生 /v1/responses 的普通和流式返回，不改变发给模型的请求或计费。',
+                        )}
+                      </div>
+                      <div>
+                        {t(
+                          '官方兼容仅回显客户端提供的指令和工具，精简输出不回显两者。两种模式均过滤非标准 Codex 心跳和输入历史。',
+                        )}
+                      </div>
+                      <div>{t('原始透传可能暴露渠道预设和内部工具。')}</div>
+                    </>
+                  }
+                />
+              </Col>
+            </Row>
 
             <Form.Section
               text={

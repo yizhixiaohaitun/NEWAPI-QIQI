@@ -709,7 +709,8 @@ func handleConfigUpdate(key, value string) bool {
 	configMap := map[string]string{
 		configKey: value,
 	}
-	if configName == "group_ratio_setting" && (configKey == "festival_discount_enabled" || configKey == "festival_discount_factor") {
+	if key == operation_setting.ResponsesOutputModeOption ||
+		(configName == "group_ratio_setting" && (configKey == "festival_discount_enabled" || configKey == "festival_discount_factor")) {
 		_ = config.GlobalConfig.UpdateRegisteredConfig(configName, configMap)
 	} else {
 		config.UpdateConfigFromMap(cfg, configMap)

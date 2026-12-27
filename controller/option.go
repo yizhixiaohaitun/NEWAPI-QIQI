@@ -318,6 +318,11 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
+	case operation_setting.ResponsesOutputModeOption:
+		if !operation_setting.ValidResponsesOutputMode(option.Value.(string)) {
+			common.ApiErrorMsg(c, "Responses 输出模式仅支持 official、lean 或 raw")
+			return
+		}
 	case "qiqi_setting.context_request_log_retention_days":
 		err = operation_setting.ValidateContextRequestLogRetentionDays(option.Value.(string))
 		if err != nil {

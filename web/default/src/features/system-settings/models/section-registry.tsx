@@ -40,32 +40,40 @@ const MODELS_SECTIONS = [
   {
     id: 'global',
     titleKey: 'Global Model Configuration',
-    build: (settings: ModelSettings) => (
-      <GlobalSettingsCard
-        defaultValues={{
-          global: {
-            pass_through_request_enabled:
-              settings['global.pass_through_request_enabled'],
-            auto_chat_to_responses_enabled:
-              settings['global.auto_chat_to_responses_enabled'],
-            thinking_model_blacklist: formatJsonForEditor(
-              settings['global.thinking_model_blacklist'],
-              '[]'
-            ),
-            chat_completions_to_responses_policy: formatJsonForEditor(
-              settings['global.chat_completions_to_responses_policy'],
-              '{}'
-            ),
-          },
-          general_setting: {
-            ping_interval_enabled:
-              settings['general_setting.ping_interval_enabled'],
-            ping_interval_seconds:
-              settings['general_setting.ping_interval_seconds'],
-          },
-        }}
-      />
-    ),
+    build: (settings: ModelSettings) => {
+      const outputMode = settings['general_setting.responses_output_mode']
+
+      return (
+        <GlobalSettingsCard
+          defaultValues={{
+            global: {
+              pass_through_request_enabled:
+                settings['global.pass_through_request_enabled'],
+              auto_chat_to_responses_enabled:
+                settings['global.auto_chat_to_responses_enabled'],
+              thinking_model_blacklist: formatJsonForEditor(
+                settings['global.thinking_model_blacklist'],
+                '[]'
+              ),
+              chat_completions_to_responses_policy: formatJsonForEditor(
+                settings['global.chat_completions_to_responses_policy'],
+                '{}'
+              ),
+            },
+            general_setting: {
+              ping_interval_enabled:
+                settings['general_setting.ping_interval_enabled'],
+              ping_interval_seconds:
+                settings['general_setting.ping_interval_seconds'],
+              responses_output_mode:
+                outputMode === 'lean' || outputMode === 'raw'
+                  ? outputMode
+                  : 'official',
+            },
+          }}
+        />
+      )
+    },
   },
   {
     id: 'routing-reliability',

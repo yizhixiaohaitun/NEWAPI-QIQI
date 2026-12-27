@@ -36,6 +36,14 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
@@ -97,6 +105,7 @@ const schema = z.object({
   general_setting: z.object({
     ping_interval_enabled: z.boolean(),
     ping_interval_seconds: z.coerce.number().min(1),
+    responses_output_mode: z.enum(['official', 'lean', 'raw']),
   }),
 })
 
@@ -110,6 +119,7 @@ type FlatGlobalModelSettings = {
   'global.chat_completions_to_responses_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
+  'general_setting.responses_output_mode': string
 }
 
 const flattenGlobalValues = (
@@ -131,6 +141,8 @@ const flattenGlobalValues = (
     values.general_setting.ping_interval_enabled,
   'general_setting.ping_interval_seconds':
     values.general_setting.ping_interval_seconds,
+  'general_setting.responses_output_mode':
+    values.general_setting.responses_output_mode,
 })
 
 function normalizeJsonText(value: string, fallback: string) {
@@ -160,6 +172,11 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
   }, [defaultValues, form])
 
   const pingEnabled = form.watch('general_setting.ping_interval_enabled')
+  const responsesOutputModes = [
+    { value: 'official', label: t('Official Compatibility (Recommended)') },
+    { value: 'lean', label: t('Lean Output') },
+    { value: 'raw', label: t('Raw Passthrough') },
+  ] as const
 
   const formatJsonField = (
     field:
@@ -295,13 +312,20 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
               render={({ field }) => (
                 <SettingsSwitchItem>
                   <SettingsSwitchContent>
-                    <FormLabel>{t('Automatically convert compatible chat requests')}</FormLabel>
+                    <FormLabel>
+                      {t('Automatically convert compatible chat requests')}
+                    </FormLabel>
                     <FormDescription>
-                      {t('Automatically convert compatible text-only requests for OpenAI channels. Existing custom conversion rules remain independent.')}
+                      {t(
+                        'Automatically convert compatible text-only requests for OpenAI channels. Existing custom conversion rules remain independent.'
+                      )}
                     </FormDescription>
                   </SettingsSwitchContent>
                   <FormControl>
-                    <Switch checked={field.value} onCheckedChange={field.onChange} />
+                    <Switch
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
                   </FormControl>
                 </SettingsSwitchItem>
               )}
@@ -373,6 +397,60 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
           </div>
 
           <Separator />
+
+          <FormField
+            control={form.control}
+            name='general_setting.responses_output_mode'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Responses Output Mode')}</FormLabel>
+                <Select
+                  items={responsesOutputModes}
+                  value={field.value}
+                  onValueChange={(value) => {
+                    if (value !== null) field.onChange(value)
+                  }}
+                >
+                  <FormControl>
+                    <SelectTrigger
+                      className='w-full sm:w-64'
+                      onBlur={field.onBlur}
+                      ref={field.ref}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                  </FormControl>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {responsesOutputModes.map(({ value, label }) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <FormDescription className='space-y-1'>
+                  <span className='block'>
+                    {t(
+                      'Applies only to non-streaming and streaming responses from native /v1/responses. It does not change requests sent to the model or billing.'
+                    )}
+                  </span>
+                  <span className='block'>
+                    {t(
+                      'Official compatibility echoes only client-provided instructions and tools. Lean output echoes neither. Both filter out nonstandard Codex heartbeats and input history.'
+                    )}
+                  </span>
+                  <span className='block'>
+                    {t(
+                      'Raw passthrough may expose channel presets and internal tools.'
+                    )}
+                  </span>
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
 
           <FormField
             control={form.control}

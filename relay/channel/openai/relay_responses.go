@@ -51,8 +51,12 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	// compute usage before writing so the public response can use the same
 	// deduction semantics while settlement retains this original value.
 	usage := normalizedResponsesUsage(responsesResponse.Usage)
-	responseBody = []byte(patchResponsesUsageForClient(string(responseBody), info, &usage, false))
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	data := patchResponsesUsageForClient(string(responseBody), info, &usage, false)
+	data, err = formatResponsesOutput(info, data, false)
+	if err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
+	service.IOCopyBytesGracefully(c, resp, []byte(data))
 	if info == nil || info.ResponsesUsageInfo == nil || info.ResponsesUsageInfo.BuiltInTools == nil {
 		return &usage, nil
 	}
@@ -122,6 +126,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if inferredEvent != "" {
 			streamResponse.Type = inferredEvent
 		}
+		if info.ResponsesOutputMode != operation_setting.ResponsesOutputRaw && isCodexKeepalive(streamResponse.Type, sr.EventName(), data) {
+			return
+		}
 		moderationFrame := streamDataContainsModerationMetadata(data)
 		if moderationFrame {
 			c.Set("upstream_moderation_committed", true)
@@ -171,6 +178,15 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				source = reportedUsage
 			}
 			data = patchResponsesUsageForClient(data, info, source, true)
+		}
+		if r := streamResponse.Response; r != nil && (r.Object == "" || r.Object == "response") {
+			formatted, err := formatResponsesOutput(info, data, true)
+			if err != nil {
+				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+				sr.Stop(streamErr)
+				return
+			}
+			data = formatted
 		}
 		err := helper.NativeResponsesChunkData(c, streamResponse.Type, inferredEvent, data)
 		if delivery.err != nil {
@@ -386,15 +402,7 @@ func responsesStreamDataCommitsOutput(event *dto.ResponsesStreamResponse, data s
 	case "response.audio.done":
 		// Some providers send this empty marker while queued, even for text.
 		// Actual audio deltas already commit. Never buffer additional payload.
-		if raw["type"] == nil {
-			return true
-		}
-		seq, present := raw["sequence_number"]
-		if !present {
-			return len(raw) != 1
-		}
-		var number *uint64
-		return len(raw) != 2 || common.Unmarshal(seq, &number) != nil || number == nil
+		return raw["type"] == nil || !emptyResponsesMarker(raw)
 	case "response.output_item.added", "response.output_item.done":
 		return responsesRawItemHasOutput(raw["item"], event.Type == "response.output_item.done")
 	case "response.content_part.added", "response.content_part.done",
