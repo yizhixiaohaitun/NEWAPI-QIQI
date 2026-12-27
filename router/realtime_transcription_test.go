@@ -46,7 +46,7 @@ const (
 // Use the registered routes (including auth, distributor and quota), never a production DB.
 func newTranscriptionGateway(t *testing.T, upstreamURL string, afterDrain ...func()) *httptest.Server {
 	t.Helper()
-	require.True(t, strings.HasPrefix(upstreamURL, "http://127.0.0.1:"))
+	require.True(t, strings.HasPrefix(upstreamURL, "http://127.0.0.1:") || strings.HasPrefix(upstreamURL, "https://127.0.0.1:"))
 	require.NoError(t, i18n.Init())
 	initSttTokenizer.Do(service.InitTokenEncoders)
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

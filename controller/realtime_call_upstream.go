@@ -240,7 +240,7 @@ func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSessi
 	if metered {
 		// The primary connection goes directly to the provider. Do not expose
 		// the answer unless a server-owned receipt channel has been attached.
-		if !liveAudioOnly(answer) || !startLiveMeter(c, info, &client, liveSessionID, release) {
+		if !startLiveMeter(c, info, &client, liveSessionID, answer, release) {
 			rtcError(c, 502, "live_meter_unavailable", "Cannot attach the provider usage channel.")
 			return
 		}

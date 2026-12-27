@@ -1,6 +1,7 @@
 package router
 
 import (
+	"crypto/tls"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -32,11 +34,51 @@ func liveRouting(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "first").Update("model_mapping", `{"talk":"gpt-live-1.2"}`).Error)
 }
 
+// Serve both protocols on one origin, as on a provider supporting HTTPS and WSS.
+func liveTLSGateway(t *testing.T, handler http.HandlerFunc, check ...func()) *httptest.Server {
+	t.Helper()
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Logf("provider %s ALPN=%s", r.Method, r.TLS.NegotiatedProtocol)
+		if r.Method == http.MethodGet {
+			assert.Equal(t, "http/1.1", r.TLS.NegotiatedProtocol)
+		} else {
+			assert.Equal(t, "h2", r.TLS.NegotiatedProtocol)
+		}
+		if r.Method != http.MethodHead {
+			handler(w, r)
+		}
+	}))
+	up.EnableHTTP2 = true
+	up.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	up.StartTLS()
+	t.Cleanup(up.Close)
+
+	// Use the fixture's trusted CA, not InsecureSkipVerify. Restore the relay
+	// transport after all detached listeners and refunds have drained.
+	client := service.GetHttpClient()
+	if client == nil {
+		client = http.DefaultClient
+	}
+	old := client.Transport
+	client.Transport = up.Client().Transport
+	t.Cleanup(func() { client.Transport = old })
+	t.Cleanup(func() {
+		// Force a new TLS handshake: the sideband must not disable HTTP/2 for
+		// other requests sharing the original transport.
+		up.Client().CloseIdleConnections()
+		resp, err := up.Client().Head(up.URL)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, 2, resp.ProtoMajor)
+	})
+	return rtcGatewayAt(t, up.URL, check...)
+}
+
 func liveGateway(t *testing.T, id string, attach http.HandlerFunc, check ...func()) *httptest.Server {
 	t.Helper()
 	answer, err := common.Marshal(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": rtcAnswer}})
 	require.NoError(t, err)
-	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+	srv := liveTLSGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
 		for _, k := range []string{"OpenAI-Organization", "Origin", "Cookie"} {
 			assert.Empty(t, r.Header.Get(k))
@@ -183,6 +225,73 @@ func TestRealtimeLiveMeterReconnect(t *testing.T) {
 	livePosting(t, 120000)
 }
 
+func TestRealtimeLiveMeterReplayedReclassification(t *testing.T) {
+	const active = `{"type":"session.usage.updated","event_id":"ev2","usage":{"seconds":60,"active_seconds":60,"paused_seconds":0}}`
+	const final = `{"type":"session.closed","event_id":"ev3","session":{"id":"live_fixture"},"usage":{"seconds":60,"active_seconds":45,"paused_seconds":15}}`
+	for _, tc := range []struct {
+		name, first, latest string
+		withFinal           bool
+		cost                int
+	}{
+		{"no_overcharge", active, liveUpdated, false, 85000},
+		{"no_undercharge", liveUpdated, active, false, 100000},
+		{"new_final_wins", liveUpdated, active, true, 85000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, peers := livePeers(t)
+			first := livePeer(t, peers)
+			sttWrite(t, first, tc.first)
+			sttWrite(t, first, tc.latest)
+			require.NoError(t, first.Close())
+			retry := livePeer(t, peers)
+			sttRead(t, retry, "session.close")
+			sttWrite(t, retry, tc.first) // Replay can stop before the latest receipt.
+			if tc.withFinal {
+				sttWrite(t, retry, final)
+			}
+			require.NoError(t, retry.Close())
+			entry := livePosting(t, tc.cost)
+			assert.Equal(t, !tc.withFinal, gjson.Get(entry.Other, "usage_incomplete").Bool())
+		})
+	}
+}
+
+func TestRealtimeLiveMeterOversizedUpdateID(t *testing.T) {
+	_, peers := livePeers(t)
+	conn := livePeer(t, peers)
+	sttWrite(t, conn, liveUpdated)
+	sttWrite(t, conn, `{"type":"session.usage.updated","event_id":"`+strings.Repeat("x", 1025)+`","usage":{"seconds":600}}`)
+	sttRead(t, conn, "session.close")
+	sttWrite(t, conn, liveFinal)
+	entry := livePosting(t, 120000)
+	assert.False(t, gjson.Get(entry.Other, "usage_incomplete").Exists())
+}
+
+func TestRealtimeLiveMeterReattachDenied(t *testing.T) {
+	var attempts atomic.Int32
+	peers := make(chan *websocket.Conn, 1)
+	srv := liveGateway(t, "live_fixture", func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) != 1 {
+			http.Error(w, "private-reattach-error", http.StatusForbidden)
+			return
+		}
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if assert.NoError(t, err) {
+			peers <- conn
+		}
+	})
+	_, header := rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", rtcLiveRequestBody(t, rtcLiveConfig), http.StatusCreated)
+	conn := livePeer(t, peers)
+	sttWrite(t, conn, liveUpdated)
+	require.NoError(t, conn.Close())
+	entry := livePosting(t, 85000) // Only the last receipt, not the extra hold.
+	assert.EqualValues(t, 2, attempts.Load())
+	assert.True(t, gjson.Get(entry.Other, "usage_incomplete").Bool())
+	assert.NotEmpty(t, header.Get(common.RequestIdKey))
+	assert.Equal(t, header.Get(common.RequestIdKey), entry.RequestId)
+	assert.NotContains(t, entry.Other+entry.Content, "private-reattach-error")
+}
+
 func TestRealtimeLiveMeterReplayWhileClosing(t *testing.T) {
 	_, peers := livePeers(t)
 	require.NoError(t, livePeer(t, peers).Close())
@@ -265,6 +374,25 @@ func TestRealtimeLiveMeterRejectUnmetered(t *testing.T) {
 	assert.Equal(t, "live_meter_unavailable", gjson.Get(result, "error.code").String())
 	assert.NotContains(t, result, "fixture-answer")
 	assert.EqualValues(t, 1, gets.Load())
+}
+
+func TestRealtimeLiveMeterRejectVideoAnswer(t *testing.T) {
+	answer, err := common.Marshal(map[string]any{
+		"session":   map[string]string{"id": "live_fixture"},
+		"transport": map[string]string{"type": "webrtc", "sdp": rtcAnswer + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"},
+	})
+	require.NoError(t, err)
+	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method, "must not attach to a video session")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write(answer)
+	}, func() { sttBalanceCheck(t, 0) })
+	liveRouting(t)
+	result, header := rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", rtcLiveRequestBody(t, rtcLiveConfig), http.StatusBadGateway)
+	assert.Equal(t, "live_meter_unavailable", gjson.Get(result, "error.code").String())
+	assert.NotContains(t, result, "fixture-answer")
+	assert.NotEmpty(t, header.Get(common.RequestIdKey))
 }
 
 func TestRealtimeLiveMeterRejectInvalidSessionID(t *testing.T) {

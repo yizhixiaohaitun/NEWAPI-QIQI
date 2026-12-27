@@ -85,7 +85,7 @@ func TestRealtimeWebRTCLiveChrome(t *testing.T) {
 	answers := make(chan string, 1)
 	defer stop()
 	peers := make(chan *websocket.Conn, 1)
-	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
+	srv := liveTLSGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
 		if r.URL.Path == rtcLiveSessions+"/live_rtc_local/attach" {
 			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)

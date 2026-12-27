@@ -36,9 +36,14 @@ func rtcGateway(t *testing.T, handler http.HandlerFunc, check ...func()) *httpte
 	t.Helper()
 	up := httptest.NewServer(handler)
 	t.Cleanup(up.Close)
+	return rtcGatewayAt(t, up.URL, check...)
+}
+
+func rtcGatewayAt(t *testing.T, upstreamURL string, check ...func()) *httptest.Server {
+	t.Helper()
 	old := ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(old)) })
-	srv := newTranscriptionGateway(t, up.URL, check...)
+	srv := newTranscriptionGateway(t, upstreamURL, check...)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"talk":0.01}`))
 	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "first").Updates(map[string]any{
 		"settings": `{"realtime_webrtc":true}`, "model_mapping": `{"talk":"vendor-chat"}`,

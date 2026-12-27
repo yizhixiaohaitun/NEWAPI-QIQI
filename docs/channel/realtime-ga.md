@@ -92,9 +92,11 @@ GPT-Live 使用独立的 Live API 会话协议，不把 `type: live` 当成 Real
 
 - 公开名或渠道映射终点精确命中 `gpt-live-1.2` 时，普通语音 **$0.05/分钟**、暂停推理的待机 **$0.02/分钟**，按秒合并后乘以实际分组倍率和活动折扣。4 倍组无折扣分别为 **$0.20、$0.08/分钟**。静音、没说话、等待后台不等于暂停。旧的按次价或 token 倍率不叠加。其他 WebRTC 模型仍按次。
 - 预留 15 秒普通语音费用（4 倍组 $0.05）。上游累计计费秒数已包含初始化抵扣，**不另加 15 秒**。例：上游报普通语音 60 秒、暂停 30 秒，4 倍组共 $0.24。网关只用服务端 `session.usage.updated` / `session.closed.usage` 的秒数，不看前端计时。`active_seconds`、`paused_seconds` 的和须等于 `seconds`，仅有总秒数视为普通语音。
-- 上游返回有效 SDP 后，网关使用同一渠道与组织通过 `wss://<上游>/v1/live/sessions/{session_id}/attach` 连接可信旁路。握手失败不返回 SDP，退回用户预扣；可能仍有上游初始化成本。上游需支持旁路、累计用量事件和 `session.close`。中途只增加预留，重复和旧回执不累加，结束只结算一笔。余额不足或 60 秒无新用量会请求关闭，断线最多再接一次请求结束。不能假设旁路断开就意味着媒体已结束。
+- 上游返回有效 SDP 后，网关使用同一渠道与组织通过 `wss://<上游>/v1/live/sessions/{session_id}/attach` 连接可信旁路。握手失败不返回 SDP，退回用户预扣；可能仍有上游初始化成本。上游需支持旁路、累计用量事件和 `session.close`。中途只增加预留，结束只结算一笔。累计秒数不会回退；总秒数不变时，用 `event_id` 识别已处理的用量回放，防止断线重连后旧的普通/待机拆分覆盖新拆分。新的有效最终回执优先。余额不足、60 秒无新用量或用量更新的去重记录异常（单个 ID 超过 1024 字节或同一总秒数超过 1024 个不同 ID）会请求关闭，断线最多再接一次请求结束。不能假设旁路断开就意味着媒体已结束。
 - 没收到最终回执时只结算已确认的累计量，释放多余预留；从未收到用量则不收费，消费记录标记 `usage_incomplete`。无法补足已发生的费用时以已预留额度为限，记录 `settlement_failed` / `unsettled_quota`。计量在进程内，正常停机请求关闭并等待结算，强制终止或上游彻底失联仍须核账。
-- 目前只接受音频、数据通道。上游秒数没有可核实的视频拆分，拒绝视频 SDP，不猜视频费。拒绝收费的 Responses/Decisions 委派及触发器；前端数据通道仅能关闭、静音/取消静音和追加指令、思考、评论，不能事后改收费配置。`502 live_meter_unavailable` 检查旁路权限、WS 转发及会话 ID。配置别名请保证所有路由使用同一计费类型，避免同名异价。
+- 目前只接受音频、数据通道。上游秒数没有可核实的视频拆分，拒绝视频 SDP，不猜视频费。拒绝收费的 Responses/Decisions 委派及触发器；前端数据通道仅能关闭、静音/取消静音和追加指令、思考、评论，不能事后改收费配置。配置别名请保证所有路由使用同一计费类型，避免同名异价。
+- 建会的 HTTPS 请求可用 HTTP/2。首次连接和重连计量旁路时，网关单独使用 HTTP/1.1 WebSocket Upgrade，沿用渠道代理和证书配置。反向代理要支持该路径的 WebSocket 升级，无需全局关闭 HTTP/2。
+- **排查 `502 live_meter_unavailable`**：用响应头 `X-Oneapi-Request-Id` 在网关日志查 `Live meter attach failed`。`handshake status=401/403` 核对上游凭据、组织、旁路权限及代理策略；`404` 核对 `/attach` 路由与会话是否仍有效；`tls_verify` 核对证书与信任链；`transport` / `timeout` 核对网络、代理与升级转发。`unsupported_media` / `invalid_session_id` / `invalid_endpoint` 表示上游应答或渠道地址未通过检查，`canceled` / `shutting_down` 分别表示请求取消或网关停机。通话中断线后重连失败查 `Live meter reattach failed`，并核对消费记录中的 `usage_incomplete`。
 - 参考：[Live 模型定价](https://developers.openai.com/api/docs/models/gpt-live-1.2)、[语音延迟与成本](https://developers.openai.com/api/docs/guides/voice-latency-cost)、[Live 旁路协议](https://developers.openai.com/api/reference/resources/live/sideband-websocket)。
 
 ### 凭证与费用
@@ -108,5 +110,5 @@ GPT-Live 使用独立的 Live API 会话协议，不把 `type: live` 当成 Real
 
 - `go test -mod=readonly -run=TestRealtime ./router ./middleware -count=1`：真实网关路由、内存 SQLite、本机模拟上游，含 GA、Live 和转写测试。
 - `go test -mod=readonly -tags=rtc_browser ./router -run '^TestRealtimeWebRTCChrome$' -count=1 -v`：可选，需要 `python`、Playwright Python 和已安装的 Chrome；用两个本机 RTCPeerConnection 验证 Realtime GA SDP、DataChannel 发图与回执，不打开摄像头或麦克风。
-- `go test -mod=readonly -tags=rtc_browser ./router -run '^TestRealtimeWebRTCLiveChrome$' -count=1 -v`：用两个本机 RTCPeerConnection 实测 Live JSON 建连、SDP answer、DataChannel 打开和 Live 关闭事件回执，不访问真实模型。
+- `go test -mod=readonly -tags=rtc_browser ./router -run '^TestRealtimeWebRTCLiveChrome$' -count=1 -v`：用两个本机 RTCPeerConnection 实测 Live JSON 建连、SDP answer、DataChannel 打开和关闭事件。模拟上游同一端口使用 HTTP/2 建会、HTTP/1.1 升级 WSS 并单独发送计量回执，不访问真实模型。
 - 参考：[官方 Realtime WebRTC 指南](https://developers.openai.com/api/docs/guides/realtime-webrtc)、[Live API 官方 Node SDK](https://github.com/openai/openai-node/blob/master/src/resources/live/live.ts)、[Realtime Calls SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/calls.ts)、[Realtime Client Secrets SDK](https://github.com/openai/openai-node/blob/master/src/resources/realtime/client-secrets.ts)。

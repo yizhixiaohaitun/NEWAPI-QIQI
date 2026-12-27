@@ -2,7 +2,11 @@ package controller
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -10,6 +14,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -47,42 +52,67 @@ type liveSideband struct {
 	dialer   websocket.Dialer
 	endpoint string
 	header   http.Header
-	id       string
 }
 
-func (s *liveSideband) connect(ctx context.Context) *websocket.Conn {
+func (s *liveSideband) connect(ctx context.Context, phase string) *websocket.Conn {
 	conn, resp, err := s.dialer.DialContext(ctx, s.endpoint, s.header)
 	if err != nil {
-		if resp != nil {
+		// A raw dial error or response may include a session URL or provider data.
+		reason := "transport"
+		var certErr *tls.CertificateVerificationError
+		var netErr net.Error
+		switch {
+		case resp != nil:
 			resp.Body.Close()
+			reason = fmt.Sprintf("handshake status=%d", resp.StatusCode)
+		case errors.As(err, &certErr):
+			reason = "tls_verify"
+		case errors.Is(err, context.Canceled):
+			reason = "canceled"
+		case errors.As(err, &netErr) && netErr.Timeout():
+			reason = "timeout"
 		}
+		logger.LogWarn(ctx, "Live meter "+phase+" failed: "+reason)
 		return nil
 	}
 	conn.SetReadLimit(2 << 20)
 	return conn
 }
 
-func startLiveMeter(c *gin.Context, info *relaycommon.RelayInfo, client *http.Client, id string, release func()) bool {
+func startLiveMeter(c *gin.Context, info *relaycommon.RelayInfo, client *http.Client, id string, answer []byte, release func()) bool {
+	if !liveAudioOnly(answer) {
+		logger.LogWarn(c, "Live meter attach failed: unsupported_media")
+		return false
+	}
 	if !liveID.MatchString(id) {
+		logger.LogWarn(c, "Live meter attach failed: invalid_session_id")
 		return false
 	}
 	endpoint := rtcURLForPath(info, rtcLiveSessionPath+"/"+id+"/attach")
 	if endpoint == "" {
+		logger.LogWarn(c, "Live meter attach failed: invalid_endpoint")
 		return false
 	}
 	side := liveSideband{
-		id: id, endpoint: "ws" + strings.TrimPrefix(endpoint, "http"),
-		dialer: websocket.Dialer{HandshakeTimeout: 5 * time.Second, Proxy: http.ProxyFromEnvironment},
-		header: http.Header{"Authorization": {"Bearer " + info.ApiKey}},
+		endpoint: "ws" + strings.TrimPrefix(endpoint, "http"),
+		dialer:   websocket.Dialer{HandshakeTimeout: 5 * time.Second, Proxy: http.ProxyFromEnvironment},
+		header:   http.Header{"Authorization": {"Bearer " + info.ApiKey}},
 	}
 	if info.Organization != "" {
 		side.header.Set("OpenAI-Organization", info.Organization)
 	}
+	tlsConfig := &tls.Config{}
 	if tr, ok := client.Transport.(*http.Transport); ok {
 		side.dialer.Proxy, side.dialer.NetDialContext = tr.Proxy, tr.DialContext
-		side.dialer.TLSClientConfig = tr.TLSClientConfig
+		if tr.TLSClientConfig != nil {
+			tlsConfig = tr.TLSClientConfig.Clone()
+		}
 	}
-	conn := side.connect(info.UpstreamContext)
+	// The session POST can enable h2 on the shared transport. Gorilla writes
+	// an HTTP/1.1 Upgrade, so restrict ALPN only on this sideband and its retry.
+	tlsConfig.NextProtos = []string{"http/1.1"}
+	side.dialer.TLSClientConfig = tlsConfig
+	conn := side.connect(info.UpstreamContext, "attach")
 	if conn == nil {
 		return false
 	}
@@ -91,6 +121,7 @@ func startLiveMeter(c *gin.Context, info *relaycommon.RelayInfo, client *http.Cl
 	case <-liveMeters.stop:
 		liveMeters.Unlock()
 		conn.Close()
+		logger.LogWarn(c, "Live meter attach failed: shutting_down")
 		return false
 	default:
 		liveMeters.workers.Add(1)
@@ -103,11 +134,11 @@ func startLiveMeter(c *gin.Context, info *relaycommon.RelayInfo, client *http.Cl
 	detached.Request.Body, detached.Request.GetBody = http.NoBody, nil
 	detached.Request.Header.Del("Authorization")
 	detached.Request.Header.Del("Cookie")
-	info.UpstreamContext = context.Background()
+	info.UpstreamContext = context.WithValue(context.Background(), common.RequestIdKey, info.RequestId)
 	gopool.Go(func() {
 		defer liveMeters.workers.Done()
 		defer release()
-		meter := liveMeter{info: info}
+		meter := liveMeter{info: info, seenAtTotal: make(map[string]struct{})}
 		defer func() {
 			service.SettleVoiceUsage(detached, info, meter.active, meter.paused, !meter.final, "Live WebRTC")
 		}()
@@ -116,7 +147,7 @@ func startLiveMeter(c *gin.Context, info *relaycommon.RelayInfo, client *http.Cl
 		}
 		// Losing a sideband socket does not hang up WebRTC. Reattach once to
 		// request closure and drain any replay/final, not to start another call.
-		if retry := side.connect(context.Background()); retry != nil {
+		if retry := side.connect(info.UpstreamContext, "reattach"); retry != nil {
 			meter.listen(retry, id, true, liveMeters.stop)
 		}
 	})
@@ -155,6 +186,7 @@ func (u liveReceipt) split() (active, paused float64, valid bool) {
 
 type liveMeterEvent struct {
 	Type    string `json:"type"`
+	EventID string `json:"event_id"`
 	Session struct {
 		ID string `json:"id"`
 	} `json:"session"`
@@ -190,6 +222,7 @@ type liveMeter struct {
 	info           *relaycommon.RelayInfo
 	active, paused float64
 	final          bool
+	seenAtTotal    map[string]struct{}
 }
 
 // listen owns every reservation. Timeouts initiate a close, never a charge.
@@ -249,6 +282,25 @@ func (m *liveMeter) listen(conn *websocket.Conn, id string, reconnect bool, stop
 			if total < previous {
 				requestClose = true
 				continue
+			}
+			// A replay may stop between two classifications of the same total.
+			// Remember even no-op updates across reattachment. Older totals are
+			// already rejected above, and a valid final always takes precedence.
+			if !final && event.EventID != "" {
+				if _, replay := m.seenAtTotal[event.EventID]; replay {
+					continue
+				}
+				// Bound per-call memory without evicting IDs that could be replayed.
+				if len(event.EventID) > 1024 || (total == previous && len(m.seenAtTotal) >= 1024) {
+					requestClose = true
+					continue
+				}
+			}
+			if total > previous {
+				clear(m.seenAtTotal)
+			}
+			if !final && event.EventID != "" {
+				m.seenAtTotal[event.EventID] = struct{}{}
 			}
 			if !final && total == previous && active == previousActive && paused == previousPaused {
 				continue
