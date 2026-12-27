@@ -574,6 +574,12 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	} else {
 		info.AdaptiveTransportDispatched = true // preserve the uninstrumented path
 	}
+	// Decisions returns the upstream status itself, including redirects.
+	if info.RelayMode == constant.RelayModeDecisions {
+		local := *client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &local
+	}
 	resp, err := client.Do(req.WithContext(ctx))
 	if !dispatch.IsZero() && (attemptedConn.Load() || resp != nil) {
 		info.AdaptiveTransportDispatched = true

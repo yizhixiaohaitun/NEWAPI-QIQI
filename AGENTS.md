@@ -25,6 +25,7 @@ controller/    — Request handlers
 service/       — Business logic
 model/         — Data models and DB access (GORM)
 relay/         — AI API relay/proxy with provider adapters
+  relay/decisions_handler.go — POST /v1/decisions from router/relay-router.go via controller/relay.go; OpenAI wire body passthrough and usage settlement (router/decisions_test.go)
   relay/channel/ — Provider-specific adapters (openai/, claude/, gemini/, aws/, etc.)
 middleware/    — Auth, rate limiting, CORS, logging, distribution
 setting/       — Configuration management (ratio, model, operation, system, performance)

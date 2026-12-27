@@ -25,6 +25,19 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 
 	switch format {
 	case types.RelayFormatOpenAI:
+		if relayMode == relayconstant.RelayModeDecisions {
+			req := &dto.DecisionsRequest{}
+			if err := common.UnmarshalBodyReusable(c, req); err != nil {
+				return nil, err
+			}
+			if req.Model == "" || req.Input == nil || len(req.Questions) == 0 {
+				return nil, errors.New("model, input and questions are required")
+			}
+			if exceedsMaxTokensLimit(req.MaxTokens, req.MaxOutputTokens, req.MaxCompletionTokens) {
+				return nil, errors.New("max_tokens is invalid")
+			}
+			return req, nil
+		}
 		request, err = GetAndValidateTextRequest(c, relayMode)
 	case types.RelayFormatGemini:
 		if strings.Contains(c.Request.URL.Path, ":embedContent") {

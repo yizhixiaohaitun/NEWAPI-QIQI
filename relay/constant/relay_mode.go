@@ -52,10 +52,14 @@ const (
 	RelayModeGemini
 
 	RelayModeResponsesCompact
+	RelayModeDecisions
 )
 
 func Path2RelayMode(path string) int {
 	relayMode := RelayModeUnknown
+	if path == "/v1/decisions" {
+		return RelayModeDecisions
+	}
 	if strings.HasPrefix(path, "/v1/chat/completions") || strings.HasPrefix(path, "/pg/chat/completions") {
 		relayMode = RelayModeChatCompletions
 	} else if strings.HasPrefix(path, "/v1/completions") {
