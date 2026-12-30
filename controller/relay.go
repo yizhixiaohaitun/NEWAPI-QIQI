@@ -744,7 +744,7 @@ func RelayTask(c *gin.Context) {
 			processChannelError(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode), relayInfo.OriginModelName)
+				taskChannelError(taskErr, requestContextErr), relayInfo.OriginModelName)
 		}
 
 		if !shouldRetryTaskRelay(c, channel.Id, taskErr, retryLimit-retryParam.GetRetry()) {
@@ -797,6 +797,16 @@ func RelayTask(c *gin.Context) {
 	if taskErr != nil {
 		respondTaskError(c, taskErr)
 	}
+}
+
+// TaskError does not carry NewAPIError's logging options. Use the same context
+// snapshot as the relay, not a provider's status or a later disconnect.
+func taskChannelError(taskErr *dto.TaskError, requestContextErr error) *types.NewAPIError {
+	var opts []types.NewAPIErrorOptions
+	if requestContextErr != nil && taskErr.StatusCode == service.StatusClientClosedRequest {
+		opts = append(opts, types.ErrOptionWithNoRecordErrorLog())
+	}
+	return types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode, opts...)
 }
 
 // respondTaskError 统一输出 Task 错误响应。用户自身额度不足保留原始提示；

@@ -45,6 +45,7 @@ func TestStreamAbnormalEmptyError_ZeroDataAbnormalEnd(t *testing.T) {
 	require.NotNil(t, err)
 	assert.Equal(t, 499, err.StatusCode)
 	assert.True(t, types.IsSkipRetryError(err))
+	assert.False(t, types.IsRecordErrorLog(err))
 
 	// scanner_error → 502 + skip retry
 	err = StreamAbnormalEmptyError(newStreamEmptyTestCtx(), newRelayInfoWithStream(relaycommon.StreamEndReasonScannerErr, 0))

@@ -131,12 +131,34 @@ func formatUserLogs(logs []*Log, startIdx int) {
 	assignDisplayLogIds(logs, startIdx)
 }
 
+// Hide only identifiable local cancellations from usage lists. Another gateway
+// can send the same 499 message and code, but its error type is not new_api_error.
+// Check RecordErrorLog's compact JSON only for candidate rows, before pagination.
+func excludeClientClosedLogs(tx *gorm.DB) *gorm.DB {
+	const other = "COALESCE(logs.other, '')"
+	code, codePattern, err := buildLogLikeCondition(other, `%"error_code":"client_closed_request"%`)
+	if err != nil {
+		tx.AddError(err)
+		return tx
+	}
+	source, sourcePattern, err := buildLogLikeCondition(other, `%"error_type":"new_api_error"%`)
+	if err != nil {
+		tx.AddError(err)
+		return tx
+	}
+	return tx.Where(`CASE WHEN logs.type = ? AND logs.content IN ?
+		THEN NOT (`+code+` AND `+source+`) ELSE 1=1 END`, LogTypeError,
+		[]string{"status_code=499, context canceled", "status_code=499, context deadline exceeded"},
+		codePattern, sourcePattern)
+}
+
 func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	order := "id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	tx := LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId)
+	err = excludeClientClosedLogs(tx).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -482,6 +504,9 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		tx = LOG_DB.Where("logs.type = ?", logType)
 	}
 
+	if !zeroReply && (logType == LogTypeUnknown || logType == LogTypeError) {
+		tx = excludeClientClosedLogs(tx)
+	}
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
 		return nil, 0, err
 	}
@@ -586,6 +611,9 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
 	}
 
+	if !zeroReply && (logType == LogTypeUnknown || logType == LogTypeError) {
+		tx = excludeClientClosedLogs(tx)
+	}
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
 		return nil, 0, err
 	}

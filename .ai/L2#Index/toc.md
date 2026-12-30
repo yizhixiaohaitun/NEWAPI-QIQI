@@ -217,6 +217,11 @@ API路径：/api/admin/users/config/levels
 - 两主题入口：default `/system-settings/models/routing-reliability`（`routing-reliability-section.tsx`、`model-removal-settings.ts`及设置类型/registry）；classic `SettingsMonitoring.jsx` 与 `modelRemovalSettings.js`。新增关键词先保存再开启，关闭先保存；关键词留空明确禁用匹配，不回填默认。
 - 回归：`model/channel_remove_model_test.go`、`model/channel_maintenance_remove_test.go`、`controller/channel_remove_model_test.go`、`controller/relay_remove_model_http_test.go`、`controller/channel_auto_remove_model_test.go`、`setting/operation_setting/remove_model_test.go`；两主题同名model-removal设置测试；default类型检查与两主题production build。
 
+### 客户端取消与使用日志
+
+- `service/client_closed_request.go`、`relay/helper/stream_empty.go`、`relay/channel/openai/relay_responses.go` 对本地断开关闭使用错误日志；任务与素材在 `controller/relay.go:taskChannelError` 按请求上下文快照保留这一决定。`processChannelError` 的运行日志照常保留。
+- `model/log.go:excludeClientClosedLogs` 在管理员、个人、令牌列表分页前隐藏可识别的历史本地取消错误，不删库、不隐藏消费或上游返回的 499。回归：`controller/log_client_closed_test.go`、`relay/helper/stream_empty_test.go`、`relay/channel/openai/relay_responses_test.go`。
+
 ### 非根管理员用户身份编号展示
 
 - `controller/user.go` 对非root的用户列表、ID搜索、详情使用响应副本投影username/display_name为十进制ID；root原样。更新已存在用户时保留真实username/display_name，不把编号写回；普通用户自身资料、登录不受影响。

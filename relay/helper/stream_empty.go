@@ -60,6 +60,7 @@ func StreamAbnormalEmptyError(c *gin.Context, info *relaycommon.RelayInfo) *type
 			types.ErrorCodeBadResponse,
 			499,
 			types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithNoRecordErrorLog(),
 		)
 	case relaycommon.StreamEndReasonTimeout:
 		return types.NewOpenAIError(

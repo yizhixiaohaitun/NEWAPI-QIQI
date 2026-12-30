@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -161,6 +162,16 @@ func TestOaiResponsesStreamHandlerDoesNotRetryAfterOutputCommit(t *testing.T) {
 	assert.False(t, info.ResponsesStreamErrorBeforeCommit)
 	assert.Contains(t, recorder.Body.String(), "partial")
 	assert.Contains(t, recorder.Body.String(), "failed after output")
+}
+
+func TestResponsesStreamClientGoneDoesNotRecordUsageError(t *testing.T) {
+	info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, nil)
+	err := responsesStreamPrematureEndError(info)
+	require.NotNil(t, err)
+	assert.Equal(t, 499, err.StatusCode)
+	assert.True(t, types.IsSkipRetryError(err))
+	assert.False(t, types.IsRecordErrorLog(err))
 }
 
 func TestOaiResponsesStreamHandlerRetriesPrematureEOFBeforeOutput(t *testing.T) {

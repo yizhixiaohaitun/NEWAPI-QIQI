@@ -397,6 +397,7 @@ func responsesStreamPrematureEndError(info *relaycommon.RelayInfo) *types.NewAPI
 				types.ErrorCodeBadResponse,
 				499,
 				types.ErrOptionWithSkipRetry(),
+				types.ErrOptionWithNoRecordErrorLog(),
 			)
 		case relaycommon.StreamEndReasonTimeout:
 			return types.NewOpenAIError(

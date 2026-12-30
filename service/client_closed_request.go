@@ -19,5 +19,6 @@ func NewClientClosedRequestError(err error) *types.NewAPIError {
 		types.ErrorCodeClientClosedRequest,
 		StatusClientClosedRequest,
 		types.ErrOptionWithSkipRetry(),
+		types.ErrOptionWithNoRecordErrorLog(),
 	)
 }
