@@ -75,8 +75,12 @@ func liveTLSGateway(t *testing.T, handler http.HandlerFunc, check ...func()) *ht
 }
 
 func liveGateway(t *testing.T, id string, attach http.HandlerFunc, check ...func()) *httptest.Server {
+	return liveGatewayWithAnswer(t, id, rtcAnswer, attach, check...)
+}
+
+func liveGatewayWithAnswer(t *testing.T, id, answerSDP string, attach http.HandlerFunc, check ...func()) *httptest.Server {
 	t.Helper()
-	answer, err := common.Marshal(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": rtcAnswer}})
+	answer, err := common.Marshal(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": answerSDP}})
 	require.NoError(t, err)
 	srv := liveTLSGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer fixtureprovider", r.Header.Get("Authorization"))
@@ -361,7 +365,7 @@ func TestRealtimeLiveMeterRejectUnmetered(t *testing.T) {
 	srv := liveGateway(t, "live_fixture", func(w http.ResponseWriter, r *http.Request) { gets.Add(1); w.WriteHeader(http.StatusForbidden) }, func() { sttBalanceCheck(t, 0) })
 	body := rtcLiveRequestBody(t, rtcLiveConfig)
 	for _, bad := range []string{
-		strings.Replace(body, `m=audio`, `m=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio`, 1),
+		strings.Replace(body, "m=audio", `m=unsupported 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio`, 1),
 		rtcLiveRequestBody(t, `{"type":"live","model":"talk","delegation":{"type":"responses"}}`),
 		rtcLiveRequestBody(t, `{"type":"live","model":"talk","triggers":[{}]}`),
 		rtcLiveRequestBody(t, `{"type":"live","model":"talk","client":{"data_channel":{"allowed_client_events":["session.update"]}}}`),
@@ -376,23 +380,29 @@ func TestRealtimeLiveMeterRejectUnmetered(t *testing.T) {
 	assert.EqualValues(t, 1, gets.Load())
 }
 
-func TestRealtimeLiveMeterRejectVideoAnswer(t *testing.T) {
-	answer, err := common.Marshal(map[string]any{
-		"session":   map[string]string{"id": "live_fixture"},
-		"transport": map[string]string{"type": "webrtc", "sdp": rtcAnswer + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"},
+func TestRealtimeLiveMeterAllowsVideoOfferAndAnswer(t *testing.T) {
+	peers := make(chan *websocket.Conn, 2)
+	answerSDP := rtcAnswer + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+	srv := liveGatewayWithAnswer(t, "live_fixture", answerSDP, func(w http.ResponseWriter, r *http.Request) {
+		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if assert.NoError(t, err) {
+			peers <- ws
+		}
 	})
-	require.NoError(t, err)
-	srv := rtcGateway(t, func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method, "must not attach to a video session")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write(answer)
-	}, func() { sttBalanceCheck(t, 0) })
-	liveRouting(t)
-	result, header := rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", rtcLiveRequestBody(t, rtcLiveConfig), http.StatusBadGateway)
-	assert.Equal(t, "live_meter_unavailable", gjson.Get(result, "error.code").String())
-	assert.NotContains(t, result, "fixture-answer")
+	body := strings.Replace(rtcLiveRequestBody(t, rtcLiveConfig), "m=audio", `m=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio`, 1)
+	result, header := rtcPost(t, srv, rtcLiveSessions, "fixturestt", "application/json", body, http.StatusCreated)
+	assert.Equal(t, "live_fixture", gjson.Get(result, "session.id").String())
+	assert.Equal(t, answerSDP, gjson.Get(result, "transport.sdp").String())
 	assert.NotEmpty(t, header.Get(common.RequestIdKey))
+	sttBalanceCheck(t, 25000) // the video does not add a video-specific hold
+
+	conn := livePeer(t, peers)
+	sttWrite(t, conn, liveUpdated)
+	sttWrite(t, conn, liveFinal)
+	entry := livePosting(t, 120000) // unchanged audio active/standby price only
+	assert.Equal(t, 90.0, gjson.Get(entry.Other, "seconds").Float())
+	assert.False(t, gjson.Get(entry.Other, "video_seconds").Exists())
+	assert.False(t, gjson.Get(entry.Other, "video_tokens").Exists())
 }
 
 func TestRealtimeLiveMeterRejectInvalidSessionID(t *testing.T) {

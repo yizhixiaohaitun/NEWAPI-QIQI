@@ -346,7 +346,7 @@ func routeRTC(c *gin.Context, raw []byte, expectedType string, serve func(*relay
 		}
 		if name == types.LiveVoiceModel || info.UpstreamModelName == types.LiveVoiceModel {
 			if rtcSessionType(session) != "live" || !restrictMeteredLiveSession(session) {
-				rtcError(c, 400, "invalid_session", "Use a Live audio session without paid delegation, triggers or unsupported data channel events.")
+				rtcError(c, 400, "invalid_session", "Use a Live session without paid delegation, triggers or unsupported data channel events.")
 				return
 			}
 			if price, err := helper.VoicePrice(c, info); err != nil || price.FreeModel {

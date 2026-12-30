@@ -80,7 +80,7 @@ func (s *liveSideband) connect(ctx context.Context, phase string) *websocket.Con
 }
 
 func startLiveMeter(c *gin.Context, info *relaycommon.RelayInfo, client *http.Client, id string, answer []byte, release func()) bool {
-	if !liveAudioOnly(answer) {
+	if !liveMediaSupported(answer) {
 		logger.LogWarn(c, "Live meter attach failed: unsupported_media")
 		return false
 	}

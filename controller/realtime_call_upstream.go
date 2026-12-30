@@ -135,8 +135,8 @@ var rtcLocationPath = regexp.MustCompile(`^/v1/realtime/calls/[a-zA-Z0-9_-]{1,16
 
 func createRTCCall(c *gin.Context, info *relaycommon.RelayInfo, session rtcSession, sdp []byte) {
 	metered := info.PriceData.Voice != nil
-	if metered && !liveAudioOnly(sdp) {
-		rtcError(c, 400, "unsupported_live_video", "This duration rate supports audio only.")
+	if metered && !liveMediaSupported(sdp) {
+		rtcError(c, 400, "unsupported_live_media", "This Live session contains an unsupported media type.")
 		return
 	}
 	addUsedChannel(c, info.ChannelId)

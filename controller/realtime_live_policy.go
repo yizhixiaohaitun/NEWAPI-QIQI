@@ -8,15 +8,21 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
-// The provider currently reports active/paused seconds but not video seconds.
-// Never infer video use (or a video surcharge) from the negotiated media.
-func liveAudioOnly(sdp []byte) bool {
+// Live usage receipts meter audio seconds only. Video is allowed but does not
+// add a separate charge, so only the media types supported by this transport
+// are accepted.
+func liveMediaSupported(sdp []byte) bool {
 	for line := range bytes.Lines(sdp) {
 		if !bytes.HasPrefix(line, []byte("m=")) {
 			continue
 		}
 		media := bytes.Fields(line[2:])
-		if len(media) == 0 || (string(media[0]) != "audio" && string(media[0]) != "application") {
+		if len(media) == 0 {
+			return false
+		}
+		switch string(media[0]) {
+		case "audio", "video", "application":
+		default:
 			return false
 		}
 	}
