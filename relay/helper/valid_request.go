@@ -24,6 +24,9 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 
 	switch format {
 	case types.RelayFormatOpenAI:
+		if relayMode == relayconstant.RelayModeDecisions {
+			return GetAndValidateDecisionsRequest(c)
+		}
 		request, err = GetAndValidateTextRequest(c, relayMode)
 	case types.RelayFormatGemini:
 		if strings.Contains(c.Request.URL.Path, ":embedContent") {
@@ -136,6 +139,78 @@ func exceedsMaxTokensLimit(values ...*uint) bool {
 		}
 	}
 	return false
+}
+
+func GetAndValidateDecisionsRequest(c *gin.Context) (*dto.DecisionsRequest, error) {
+	var req dto.DecisionsRequest
+	if err := common.UnmarshalBodyReusable(c, &req); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		return nil, errors.New("model is required")
+	}
+	if kind := common.GetJsonType(req.Input); kind != "string" && kind != "array" {
+		return nil, errors.New("input must be a string or an array")
+	}
+	if len(req.Questions) == 0 || len(req.Questions) > 400 {
+		return nil, errors.New("questions must contain between 1 and 400 items")
+	}
+	for i, question := range req.Questions {
+		if question == nil {
+			return nil, fmt.Errorf("questions[%d] must be an object", i)
+		}
+		if name, ok := question["name"]; ok {
+			if _, ok := name.(string); !ok {
+				return nil, fmt.Errorf("questions[%d].name must be a string", i)
+			}
+		}
+		questionType, ok := question["type"].(string)
+		if !ok {
+			return nil, fmt.Errorf("questions[%d].type must be a string", i)
+		}
+		if _, ok := question["instructions"].(string); !ok {
+			if _, ok := question["instructions"].([]any); !ok {
+				return nil, fmt.Errorf("questions[%d].instructions must be a string or an array", i)
+			}
+		}
+		switch questionType {
+		case "predicate":
+		case "score":
+			levels, ok := question["levels"].([]any)
+			if !ok || len(levels) == 0 {
+				return nil, fmt.Errorf("questions[%d].levels must be a non-empty array", i)
+			}
+		case "choice":
+			choices, ok := question["choices"].([]any)
+			if !ok || len(choices) < 2 || len(choices) > 255 {
+				return nil, fmt.Errorf("questions[%d].choices must contain between 2 and 255 items", i)
+			}
+			for choiceIndex, choice := range choices {
+				choiceObject, ok := choice.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("questions[%d].choices[%d] must be an object", i, choiceIndex)
+				}
+				value, ok := choiceObject["value"]
+				if !ok {
+					return nil, fmt.Errorf("questions[%d].choices[%d].value is required", i, choiceIndex)
+				}
+				switch value.(type) {
+				case string, bool:
+				default:
+					return nil, fmt.Errorf("questions[%d].choices[%d].value must be a string or boolean", i, choiceIndex)
+				}
+			}
+		default:
+			return nil, fmt.Errorf("questions[%d].type must be predicate, choice or score", i)
+		}
+	}
+	if lo.FromPtr(req.Stream) {
+		return nil, errors.New("decisions does not support streaming")
+	}
+	if exceedsMaxTokensLimit(req.MaxTokens, req.MaxOutputTokens, req.MaxCompletionTokens) {
+		return nil, errors.New("max_tokens is invalid")
+	}
+	return &req, nil
 }
 
 func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest, error) {

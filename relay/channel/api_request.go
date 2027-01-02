@@ -635,6 +635,12 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if info != nil && info.UpstreamContext != nil {
 		requestContext = info.UpstreamContext
 	}
+	// Decisions returns the upstream status itself, including redirects.
+	if info.RelayMode == constant.RelayModeDecisions {
+		local := *client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &local
+	}
 	req = req.WithContext(requestContext)
 	info.AdaptiveTransportDispatched = true
 	resp, err := client.Do(req)
