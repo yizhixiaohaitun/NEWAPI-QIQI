@@ -47,6 +47,7 @@ func TestDecisionsRelay(t *testing.T) {
 	require.NoError(t, model.InitLogDB())
 	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.User{}, &model.Channel{}, &model.Ability{}, &model.UserSubscription{}, &model.Log{}))
 	service.InitHttpClient()
+	service.InitTokenEncoders()
 	settings := model_setting.GetGlobalSettings()
 	oldAuto := settings.AutoChatToResponsesEnabled
 	settings.AutoChatToResponsesEnabled = false
@@ -57,7 +58,7 @@ func TestDecisionsRelay(t *testing.T) {
 	const sample = `{"model":"gpt-6-luna","input":"Mochi is curled up in a sunny spot, purring softly and kneading a blanket. Her ears are relaxed and her eyes are half closed.","questions":[{"type":"predicate","instructions":"Mochi the cat is relaxed and comfortable."}]}`
 	const typedInput = `{"model":"gpt-6-luna","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Choose the matching state."}]}],"questions":[{"type":"choice","instructions":"Choose true or false.","choices":[{"value":true},{"value":false}]}]}`
 	other := strings.Replace(sample, "gpt-6-luna", "other", 1)
-	const success = `{"answers":[{"type":"predicate","probability":0.98}],"model":"gpt-6-luna","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":1}}}`
+	const success = `{"answers":[{"type":"predicate","probability":0.98}],"model":"gpt-6-luna","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`
 	const typedSuccess = `{"answers":[{"type":"choice","choice":true,"confidence":0.98}],"model":"gpt-6-luna","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`
 	redirect := strings.Replace(sample, "Mochi the cat", "Redirect", 1)
 	const failure = `{"error":{"message":"invalid choice","type":"invalid_request_error","code":"invalid_choice"}}`
@@ -112,7 +113,7 @@ func TestDecisionsRelay(t *testing.T) {
 		status     int
 		response   string
 	}{
-		{"sample exact input", sample, http.StatusCreated, success},
+		{"sample exact input", sample, http.StatusCreated, ""},
 		{"array input and boolean choice", typedInput, http.StatusCreated, typedSuccess},
 		{"upstream error", other, http.StatusUnprocessableEntity, ""},
 		{"redirect is not followed", redirect, http.StatusTemporaryRedirect, ""},
@@ -141,6 +142,28 @@ func TestDecisionsRelay(t *testing.T) {
 				quota, err := model.GetUserQuota(1, true)
 				require.NoError(t, err)
 				assert.Less(t, quota, 1000000)
+
+				const answer = `[{"type":"predicate","probability":0.98}]`
+				wantOutputTokens := service.CountTextToken(answer, "gpt-6-luna")
+				assert.Positive(t, wantOutputTokens)
+				var publicResponse struct {
+					Usage struct {
+						InputTokens  int `json:"input_tokens"`
+						OutputTokens int `json:"output_tokens"`
+						TotalTokens  int `json:"total_tokens"`
+					} `json:"usage"`
+				}
+				require.NoError(t, common.Unmarshal(w.Body.Bytes(), &publicResponse))
+				assert.Equal(t, 10, publicResponse.Usage.InputTokens)
+				assert.Equal(t, wantOutputTokens, publicResponse.Usage.OutputTokens)
+				assert.Equal(t, 10+wantOutputTokens, publicResponse.Usage.TotalTokens)
+
+				var consumeLogs []model.Log
+				require.NoError(t, model.LOG_DB.Where("type = ? AND model_name = ?", model.LogTypeConsume, "gpt-6-luna").Order("id ASC").Find(&consumeLogs).Error)
+				require.Len(t, consumeLogs, 1)
+				assert.Equal(t, 10, consumeLogs[0].PromptTokens)
+				assert.Equal(t, wantOutputTokens, consumeLogs[0].CompletionTokens)
+				assert.Positive(t, consumeLogs[0].Quota)
 			}
 			if tc.response != "" {
 				assert.Equal(t, tc.response, w.Body.String())
